@@ -28,6 +28,7 @@
 
 #include <arrow/api.h>
 #include <arrow/flight/sql/server.h>
+#include "arrow/util/logging.h"
 
 #include "duckdb_sql_info.h"
 #include "duckdb_statement.h"
@@ -183,13 +184,17 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
 
                     arrow::Result<std::shared_ptr<duckdb::Connection>>
                     GetConnection(const std::string &transaction_id) {
-                        if (transaction_id.empty()) return db_conn_;
+                        if (transaction_id.empty()) {
+                            ARROW_LOG(INFO) << "Using thread local connection";
+                            return GetThreadLocalConnection();
+                        }
 
                         std::scoped_lock guard(mutex_);
                         auto it = open_transactions_.find(transaction_id);
                         if (it == open_transactions_.end()) {
                             return Status::KeyError("Unknown transaction ID: ", transaction_id);
                         }
+                        ARROW_LOG(INFO) << "Using connection for transaction " << transaction_id;
                         return it->second;
                     }
 
@@ -278,7 +283,15 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                             const ServerCallContext &context) {
                         std::string query = "SELECT DISTINCT catalog_name FROM information_schema.schemata ORDER BY catalog_name";
 
-                        return DoGetDuckDBQuery(db_conn_, query, SqlSchema::GetCatalogsSchema());
+                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetCatalogsSchema());
+                    }
+
+                    //create a thread safe local connection
+                    [[nodiscard]] std::shared_ptr<duckdb::Connection> GetThreadLocalConnection() const {
+                        ARROW_LOG(INFO) << "Creating thread local connection";
+                        auto db_conn = std::make_shared<duckdb::Connection>(
+                                *db_instance_);
+                        return db_conn;
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoSchemas(
@@ -301,17 +314,21 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                         }
                         query << " ORDER BY catalog_name, db_schema_name";
 
-                        return DoGetDuckDBQuery(db_conn_, query.str(), SqlSchema::GetDbSchemasSchema());
+                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query.str(), SqlSchema::GetDbSchemasSchema());
                     }
 
                     arrow::Result<ActionCreatePreparedStatementResult> CreatePreparedStatement(
                             const ServerCallContext &context,
                             const ActionCreatePreparedStatementRequest &request) {
-                        std::scoped_lock guard(mutex_);
                         std::shared_ptr<DuckDBStatement> statement;
-                        ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(db_conn_, request.query))
+                        ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(request.transaction_id));
+                        ARROW_LOG(INFO) << "Creating prepared statement: " << request.query;
+                        ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(db, request.query))
                         const std::string handle = GenerateRandomString();
-                        prepared_statements_[handle] = statement;
+                        {
+                            std::lock_guard<std::mutex> guard(mutex_);
+                            prepared_statements_[handle] = statement;
+                        }
 
                         ARROW_ASSIGN_OR_RAISE(auto dataset_schema, statement->GetSchema())
 
@@ -425,14 +442,14 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                             const ServerCallContext &context, const GetTables &command) {
                         std::string query = PrepareQueryForGetTables(command);
                         std::shared_ptr<DuckDBStatement> statement;
-                        ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(db_conn_, query))
+                        ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(GetThreadLocalConnection(), query))
 
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(
                                 statement, SqlSchema::GetTablesSchema()))
 
                         if (command.include_schema) {
                             auto table_schema_reader =
-                                    std::make_shared<DuckDBTablesWithSchemaBatchReader>(reader, query, db_conn_);
+                                    std::make_shared<DuckDBTablesWithSchemaBatchReader>(reader, query, GetThreadLocalConnection());
                             return std::make_unique<RecordBatchStream>(table_schema_reader);
                         } else {
                             return std::make_unique<RecordBatchStream>(reader);
@@ -473,7 +490,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                             const ServerCallContext &context) {
                         std::string query = "SELECT DISTINCT table_type FROM information_schema.tables";
 
-                        return DoGetDuckDBQuery(db_conn_, query, SqlSchema::GetTableTypesSchema());
+                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetTableTypesSchema());
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoPrimaryKeys(
@@ -513,7 +530,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
 
                         table_query << " and table_name LIKE '" << table_ref.table << "'";
 
-                        return DoGetDuckDBQuery(db_conn_, table_query.str(), SqlSchema::GetPrimaryKeysSchema());
+                        return DoGetDuckDBQuery(GetThreadLocalConnection(), table_query.str(), SqlSchema::GetPrimaryKeysSchema());
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoImportedKeys(
@@ -536,7 +553,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                         }
                         std::string query = PrepareQueryForGetImportedOrExportedKeys(filter);
 
-                        return DoGetDuckDBQuery(db_conn_, query, SqlSchema::GetImportedKeysSchema());
+                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetImportedKeysSchema());
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoExportedKeys(
@@ -558,7 +575,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                         }
                         std::string query = PrepareQueryForGetImportedOrExportedKeys(filter);
 
-                        return DoGetDuckDBQuery(db_conn_, query, SqlSchema::GetExportedKeysSchema());
+                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetExportedKeysSchema());
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoCrossReference(
@@ -590,7 +607,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                         }
                         std::string query = PrepareQueryForGetImportedOrExportedKeys(filter);
 
-                        return DoGetDuckDBQuery(db_conn_, query, SqlSchema::GetCrossReferenceSchema());
+                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetCrossReferenceSchema());
                     }
 
                     arrow::Result<ActionBeginTransactionResult> BeginTransaction(

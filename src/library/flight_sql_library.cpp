@@ -80,7 +80,7 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
 
     options.auth_handler = std::make_unique<arrow::flight::NoOpAuthHandler>();
     options.middleware.push_back({"header-auth-server", header_middleware});
-    options.middleware.push_back({"bearer-auth-server", bearer_middleware});
+    //options.middleware.push_back({"bearer-auth-server", bearer_middleware});
 
     if (!mtls_ca_cert_path.empty()) {
         std::cout << "Using mTLS CA certificate: " << mtls_ca_cert_path << std::endl;

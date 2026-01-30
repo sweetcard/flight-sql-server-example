@@ -88,7 +88,7 @@ RUN cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr/local && \
 COPY --chown=app_user:app_user ./tls ./tls
 
 # Install DuckDB CLI for troubleshooting, etc.
-ARG DUCKDB_VERSION="1.0.0"
+ARG DUCKDB_VERSION="1.4.4"
 
 RUN case ${TARGETPLATFORM} in \
          "linux/amd64")  DUCKDB_FILE=https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb_cli-linux-amd64.zip  ;; \
@@ -103,4 +103,11 @@ EXPOSE 31337
 # Run a test to ensure that the server works...
 RUN scripts/test_flight_sql.sh
 
-ENTRYPOINT scripts/start_flight_sql.sh
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD flight_sql_client --host localhost --port 31337 \
+        --username ${FLIGHT_USERNAME:-flight_username} \
+        --password ${FLIGHT_PASSWORD} \
+        --query "SELECT 1" \
+        --use-tls --tls-skip-verify 2>/dev/null || exit 1
+
+ENTRYPOINT ["scripts/start_flight_sql.sh"]

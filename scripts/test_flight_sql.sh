@@ -1,4 +1,5 @@
 #!/bin/bash
+set -e
 
 SCRIPT_DIR=$(dirname ${0})
 TLS_DIR=${SCRIPT_DIR}/../tls
@@ -37,12 +38,14 @@ if [ "${started}" != "1" ]; then
     exit 1
 fi
 
-python "${SCRIPT_DIR}/test_flight_sql.py"
+# Run pytest test suite
+cd ${SCRIPT_DIR}
+python -m pytest tests/ -v --timeout=60 --tb=short -x
 
 RC=$?
 
 # Stop the server...
-kill %1
+kill %1 2>/dev/null || true
 
 # Remove temporary TLS cert files
 pushd ${TLS_DIR}
@@ -51,8 +54,7 @@ rm -f ./*.csr \
       ./*.pkcs1 \
       ./*.pem \
       ./*.srl
-
 popd
 
-# Exit with the code of the python test...
+# Exit with the code of the test run...
 exit ${RC}

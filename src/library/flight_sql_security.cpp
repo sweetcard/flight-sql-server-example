@@ -143,7 +143,11 @@ namespace arrow {
                                                             std::shared_ptr<ServerMiddleware> *middleware) {
 
             std::string auth_header_type;
-            ARROW_RETURN_NOT_OK (SecurityUtilities::GetAuthHeaderType(incoming_headers, &auth_header_type));
+            ARROW_RETURN_NOT_OK(SecurityUtilities::GetAuthHeaderType(incoming_headers, &auth_header_type));
+            if (auth_header_type == "Bearer") {
+                // Bearer requests are handled by the BearerAuthServerMiddlewareFactory
+                return Status::OK();
+            }
             if (auth_header_type == "Basic") {
                 std::string username;
                 std::string password;
@@ -160,22 +164,45 @@ namespace arrow {
         }
 
         // ----------------------------------------
-        BearerAuthServerMiddleware::BearerAuthServerMiddleware(const std::string &secret_key,
-                                                               const CallHeaders &incoming_headers,
-                                                               std::optional<bool> *isValid)
-                : secret_key_(secret_key), incoming_headers_(incoming_headers), isValid_(isValid) {}
-
-        void BearerAuthServerMiddleware::SendingHeaders(AddCallHeaders *outgoing_headers) {
-            std::string bearer_token =
-                    SecurityUtilities::FindKeyValPrefixInCallHeaders(incoming_headers_, kAuthHeader, kBearerPrefix);
-            *isValid_ = (VerifyToken(bearer_token));
-        }
+        void BearerAuthServerMiddleware::SendingHeaders(AddCallHeaders *outgoing_headers) {}
 
         void BearerAuthServerMiddleware::CallCompleted(const Status &status) {}
 
         std::string BearerAuthServerMiddleware::name() const { return "BearerAuthServerMiddleware"; }
 
-        bool BearerAuthServerMiddleware::VerifyToken(const std::string &token) const {
+        // ----------------------------------------
+        BearerAuthServerMiddlewareFactory::BearerAuthServerMiddlewareFactory(const std::string &secret_key
+        ) : secret_key_(secret_key) {}
+
+        Status BearerAuthServerMiddlewareFactory::StartCall(const CallInfo &info, const CallHeaders &incoming_headers,
+                                                            std::shared_ptr<ServerMiddleware> *middleware) {
+
+            auto iter_pair = incoming_headers.equal_range(kAuthHeader);
+            if (iter_pair.first == iter_pair.second) {
+                // No auth header — let other middleware handle it
+                return Status::OK();
+            }
+
+            std::string auth_header_type;
+            ARROW_RETURN_NOT_OK(SecurityUtilities::GetAuthHeaderType(incoming_headers, &auth_header_type));
+            if (auth_header_type != "Bearer") {
+                // Not a Bearer request — let other middleware handle it
+                return Status::OK();
+            }
+
+            std::string bearer_token =
+                    SecurityUtilities::FindKeyValPrefixInCallHeaders(incoming_headers, kAuthHeader, kBearerPrefix);
+
+            if (!VerifyToken(bearer_token)) {
+                return MakeFlightError(FlightStatusCode::Unauthenticated,
+                                       "Invalid bearer token provided");
+            }
+
+            *middleware = std::make_shared<BearerAuthServerMiddleware>();
+            return Status::OK();
+        }
+
+        bool BearerAuthServerMiddlewareFactory::VerifyToken(const std::string &token) const {
             if (token.empty()) {
                 return false;
             }
@@ -186,7 +213,6 @@ namespace arrow {
             try {
                 auto decoded = jwt::decode(token);
                 verify.verify(decoded);
-                // If we got this far, the token verified successfully...
                 return true;
             }
             catch (const std::exception &e) {
@@ -194,36 +220,6 @@ namespace arrow {
                 return false;
             }
         }
-
-        // ----------------------------------------
-        BearerAuthServerMiddlewareFactory::BearerAuthServerMiddlewareFactory(const std::string &secret_key
-        ) : secret_key_(secret_key) {}
-
-        Status BearerAuthServerMiddlewareFactory::StartCall(const CallInfo &info, const CallHeaders &incoming_headers,
-                                                            std::shared_ptr<ServerMiddleware> *middleware) {
-
-            if (const std::pair<CallHeaders::const_iterator, CallHeaders::const_iterator> &iter_pair =
-                        incoming_headers.equal_range(kAuthHeader); iter_pair.first != iter_pair.second) {
-                std::string auth_header_type;
-                ARROW_RETURN_NOT_OK (SecurityUtilities::GetAuthHeaderType(incoming_headers, &auth_header_type));
-                if (auth_header_type == "Bearer") {
-                    *middleware =
-                            std::make_shared<BearerAuthServerMiddleware>(secret_key_,
-                                                                         incoming_headers,
-                                                                         &isValid_);
-                }
-            }
-            if (isValid_.has_value() && !*isValid_) {
-                isValid_.reset();
-
-                return MakeFlightError(FlightStatusCode::Unauthenticated,
-                                       "Invalid bearer token provided");
-            }
-
-            return Status::OK();
-        }
-
-        std::optional<bool> BearerAuthServerMiddlewareFactory::GetIsValid() { return isValid_; }
 
     }
 }

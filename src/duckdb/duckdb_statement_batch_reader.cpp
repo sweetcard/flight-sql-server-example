@@ -66,7 +66,9 @@ DuckDBStatementBatchReader::Create(const std::shared_ptr<DuckDBStatement>& state
 Status DuckDBStatementBatchReader::ReadNext(std::shared_ptr<RecordBatch>* out) {
 
   if (!already_executed_) {
-    ARROW_ASSIGN_OR_RAISE(rc_, statement_->Execute());
+    if (!statement_->IsDirectQuery()) {
+      ARROW_ASSIGN_OR_RAISE(rc_, statement_->Execute());
+    }
     already_executed_ = true;
   }
   ARROW_ASSIGN_OR_RAISE(*out, statement_->FetchResult());

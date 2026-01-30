@@ -14,7 +14,9 @@
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 
+#ifdef BUILD_SQLITE_BACKEND
 #include "sqlite_server.h"
+#endif
 #include "duckdb_server.h"
 #include "include/flight_sql_security.h"
 
@@ -80,7 +82,7 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
 
     options.auth_handler = std::make_unique<arrow::flight::NoOpAuthHandler>();
     options.middleware.push_back({"header-auth-server", header_middleware});
-    //options.middleware.push_back({"bearer-auth-server", bearer_middleware});
+    options.middleware.push_back({"bearer-auth-server", bearer_middleware});
 
     if (!mtls_ca_cert_path.empty()) {
         std::cout << "Using mTLS CA certificate: " << mtls_ca_cert_path << std::endl;
@@ -93,6 +95,9 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
 
     std::string db_type = "";
     if (backend == BackendType::sqlite) {
+#ifdef BUILD_SQLITE_BACKEND
+        std::cerr << "WARNING: SQLite backend is deprecated and will be removed in a future release. "
+                  << "Please migrate to DuckDB backend." << std::endl;
         db_type = "SQLite";
         std::shared_ptr<arrow::flight::sql::sqlite::SQLiteFlightSqlServer> sqlite_server = nullptr;
         ARROW_ASSIGN_OR_RAISE(sqlite_server,
@@ -100,6 +105,10 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
         )
         RUN_INIT_COMMANDS(sqlite_server, init_sql_commands);
         server = sqlite_server;
+#else
+        return arrow::Status::Invalid(
+            "SQLite backend is not available. Rebuild with -DBUILD_SQLITE_BACKEND=ON to enable it (deprecated).");
+#endif
     } else if (backend == BackendType::duckdb) {
         db_type = "DuckDB";
         std::shared_ptr<arrow::flight::sql::duckdbflight::DuckDBFlightSqlServer> duckdb_server = nullptr;

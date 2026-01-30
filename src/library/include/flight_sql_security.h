@@ -74,22 +74,11 @@ namespace arrow {
 
         class BearerAuthServerMiddleware : public ServerMiddleware {
         public:
-            explicit BearerAuthServerMiddleware(const std::string &secret_key,
-                                                const CallHeaders &incoming_headers,
-                                                std::optional<bool> *isValid);
-
             void SendingHeaders(AddCallHeaders *outgoing_headers) override;
 
             void CallCompleted(const Status &status) override;
 
             std::string name() const override;
-
-        private:
-            std::string secret_key_;
-            CallHeaders incoming_headers_;
-            std::optional<bool> *isValid_;
-
-            bool VerifyToken(const std::string &token) const;
         };
 
         class BearerAuthServerMiddlewareFactory : public ServerMiddlewareFactory {
@@ -99,11 +88,10 @@ namespace arrow {
             Status StartCall(const CallInfo &info, const CallHeaders &incoming_headers,
                              std::shared_ptr<ServerMiddleware> *middleware) override;
 
-            std::optional<bool> GetIsValid();
-
         private:
-            std::optional<bool> isValid_;
             std::string secret_key_;
+
+            bool VerifyToken(const std::string &token) const;
         };
 
     }

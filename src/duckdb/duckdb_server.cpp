@@ -35,7 +35,6 @@
 #include "duckdb_statement_batch_reader.h"
 #include "duckdb_tables_schema_batch_reader.h"
 #include "duckdb/main/prepared_statement.hpp"
-#include "duckdb/main/prepared_statement_data.hpp"
 
 namespace arrow {
     namespace flight {
@@ -44,44 +43,161 @@ namespace arrow {
 
                 namespace {
 
+                    struct ParameterizedQuery {
+                        std::string sql;
+                        duckdb::vector<duckdb::Value> params;
+                    };
 
-                    std::string PrepareQueryForGetTables(const GetTables &command) {
+                    /// Convert an Arrow Scalar to a DuckDB Value with proper type mapping.
+                    /// Handles NULL values correctly (as SQL NULL, not the string "null").
+                    duckdb::Value ArrowScalarToDuckDBValue(const std::shared_ptr<Scalar> &scalar) {
+                        // NULL check — all types
+                        if (!scalar->is_valid) {
+                            return duckdb::Value();  // SQL NULL
+                        }
+
+                        switch (scalar->type->id()) {
+                            // Boolean
+                            case Type::BOOL:
+                                return duckdb::Value::BOOLEAN(
+                                    std::static_pointer_cast<BooleanScalar>(scalar)->value);
+
+                            // Signed integers
+                            case Type::INT8:
+                                return duckdb::Value::TINYINT(
+                                    std::static_pointer_cast<Int8Scalar>(scalar)->value);
+                            case Type::INT16:
+                                return duckdb::Value::SMALLINT(
+                                    std::static_pointer_cast<Int16Scalar>(scalar)->value);
+                            case Type::INT32:
+                                return duckdb::Value::INTEGER(
+                                    std::static_pointer_cast<Int32Scalar>(scalar)->value);
+                            case Type::INT64:
+                                return duckdb::Value::BIGINT(
+                                    std::static_pointer_cast<Int64Scalar>(scalar)->value);
+
+                            // Unsigned integers
+                            case Type::UINT8:
+                                return duckdb::Value::UTINYINT(
+                                    std::static_pointer_cast<UInt8Scalar>(scalar)->value);
+                            case Type::UINT16:
+                                return duckdb::Value::USMALLINT(
+                                    std::static_pointer_cast<UInt16Scalar>(scalar)->value);
+                            case Type::UINT32:
+                                return duckdb::Value::UINTEGER(
+                                    std::static_pointer_cast<UInt32Scalar>(scalar)->value);
+                            case Type::UINT64:
+                                return duckdb::Value::UBIGINT(
+                                    std::static_pointer_cast<UInt64Scalar>(scalar)->value);
+
+                            // Floating point
+                            case Type::FLOAT:
+                                return duckdb::Value::FLOAT(
+                                    std::static_pointer_cast<FloatScalar>(scalar)->value);
+                            case Type::DOUBLE:
+                                return duckdb::Value::DOUBLE(
+                                    std::static_pointer_cast<DoubleScalar>(scalar)->value);
+
+                            // String types
+                            case Type::STRING:
+                                return duckdb::Value(
+                                    std::static_pointer_cast<StringScalar>(scalar)->value->ToString());
+                            case Type::LARGE_STRING:
+                                return duckdb::Value(
+                                    std::static_pointer_cast<LargeStringScalar>(scalar)->value->ToString());
+
+                            // Binary types
+                            case Type::BINARY: {
+                                auto bin = std::static_pointer_cast<BinaryScalar>(scalar);
+                                return duckdb::Value::BLOB(
+                                    reinterpret_cast<duckdb::const_data_ptr_t>(bin->value->data()),
+                                    bin->value->size());
+                            }
+                            case Type::LARGE_BINARY: {
+                                auto bin = std::static_pointer_cast<LargeBinaryScalar>(scalar);
+                                return duckdb::Value::BLOB(
+                                    reinterpret_cast<duckdb::const_data_ptr_t>(bin->value->data()),
+                                    bin->value->size());
+                            }
+
+                            // Date
+                            case Type::DATE32:
+                                return duckdb::Value::DATE(duckdb::date_t(
+                                    std::static_pointer_cast<Date32Scalar>(scalar)->value));
+
+                            // Timestamp
+                            case Type::TIMESTAMP: {
+                                auto ts = std::static_pointer_cast<TimestampScalar>(scalar);
+                                auto ts_type = std::static_pointer_cast<TimestampType>(scalar->type);
+                                switch (ts_type->unit()) {
+                                    case TimeUnit::SECOND:
+                                        return duckdb::Value::TIMESTAMPSEC(
+                                            duckdb::timestamp_sec_t(ts->value));
+                                    case TimeUnit::MILLI:
+                                        return duckdb::Value::TIMESTAMPMS(
+                                            duckdb::timestamp_ms_t(ts->value));
+                                    case TimeUnit::MICRO:
+                                        return duckdb::Value::TIMESTAMP(
+                                            duckdb::timestamp_t(ts->value));
+                                    case TimeUnit::NANO:
+                                        return duckdb::Value::TIMESTAMPNS(
+                                            duckdb::timestamp_ns_t(ts->value));
+                                }
+                                // All TimeUnit enum values are covered above; this is
+                                // unreachable but kept for compiler safety.
+                                ARROW_LOG(WARNING) << "Unknown timestamp unit for parameter; falling back to string conversion";
+                                return duckdb::Value(scalar->ToString());
+                            }
+
+                            // Fallback: use ToString() and let DuckDB attempt implicit conversion.
+                            // This handles LIST, STRUCT, MAP, and future Arrow types that don't
+                            // have a direct DuckDB Value constructor yet.
+                            default:
+                                ARROW_LOG(WARNING) << "Unsupported Arrow type for parameter binding: "
+                                                   << scalar->type->ToString()
+                                                   << "; falling back to string conversion";
+                                return duckdb::Value(scalar->ToString());
+                        }
+                    }
+
+                    ParameterizedQuery PrepareQueryForGetTables(const GetTables &command) {
                         std::stringstream table_query;
+                        duckdb::vector<duckdb::Value> params;
+                        int param_idx = 1;
 
                         table_query
                                 << "SELECT table_catalog as catalog_name, table_schema as schema_name, table_name, "
                                    "table_type FROM information_schema.tables where 1=1";
 
-                        table_query << " and table_catalog = " << (command.catalog.has_value() ? "'" +
-                                                                                                 command.catalog.value() +
-                                                                                                 "'"
-                                                                                               : "CURRENT_DATABASE()");
+                        if (command.catalog.has_value()) {
+                            table_query << " and table_catalog = $" << param_idx++;
+                            params.push_back(duckdb::Value(command.catalog.value()));
+                        } else {
+                            table_query << " and table_catalog = CURRENT_DATABASE()";
+                        }
 
                         if (command.db_schema_filter_pattern.has_value()) {
-                            table_query << " and table_schema LIKE '" << command.db_schema_filter_pattern.value()
-                                        << "'";
+                            table_query << " and table_schema LIKE $" << param_idx++;
+                            params.push_back(duckdb::Value(command.db_schema_filter_pattern.value()));
                         }
 
                         if (command.table_name_filter_pattern.has_value()) {
-                            table_query << " and table_name LIKE '" << command.table_name_filter_pattern.value()
-                                        << "'";
+                            table_query << " and table_name LIKE $" << param_idx++;
+                            params.push_back(duckdb::Value(command.table_name_filter_pattern.value()));
                         }
 
                         if (!command.table_types.empty()) {
                             table_query << " and table_type IN (";
-                            size_t size = command.table_types.size();
-                            for (size_t i = 0; i < size; i++) {
-                                table_query << "'" << command.table_types[i] << "'";
-                                if (size - 1 != i) {
-                                    table_query << ",";
-                                }
+                            for (size_t i = 0; i < command.table_types.size(); i++) {
+                                if (i > 0) table_query << ",";
+                                table_query << "$" << param_idx++;
+                                params.push_back(duckdb::Value(command.table_types[i]));
                             }
-
                             table_query << ")";
                         }
 
                         table_query << " order by table_name";
-                        return table_query.str();
+                        return {table_query.str(), std::move(params)};
                     }
 
                     Status
@@ -99,7 +215,7 @@ namespace arrow {
                                     const std::shared_ptr<Array> &column = record_batch->column(column_index);
                                     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<Scalar> scalar, column->GetScalar(row_index))
 
-                                    stmt->bind_parameters.push_back(scalar->ToString());
+                                    stmt->bind_parameters.push_back(ArrowScalarToDuckDBValue(scalar));
                                 }
                             }
                         }
@@ -120,6 +236,20 @@ namespace arrow {
                         return std::make_unique<RecordBatchStream>(reader);
                     }
 
+                    arrow::Result<std::unique_ptr<FlightDataStream>> DoGetDuckDBQuery(
+                            std::shared_ptr<duckdb::Connection> db, const ParameterizedQuery &pq,
+                            const std::shared_ptr<Schema> &schema) {
+                        std::shared_ptr<DuckDBStatement> statement;
+
+                        ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(db, pq.sql))
+                        statement->bind_parameters = pq.params;
+
+                        std::shared_ptr<DuckDBStatementBatchReader> reader;
+                        ARROW_ASSIGN_OR_RAISE(reader, DuckDBStatementBatchReader::Create(statement, schema))
+
+                        return std::make_unique<RecordBatchStream>(reader);
+                    }
+
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoForCommand(
                             const FlightDescriptor &descriptor, const std::shared_ptr<Schema> &schema) {
                         std::vector<FlightEndpoint> endpoints{FlightEndpoint{{descriptor.cmd},
@@ -130,7 +260,7 @@ namespace arrow {
                         return std::make_unique<FlightInfo>(result);
                     }
 
-                    std::string PrepareQueryForGetImportedOrExportedKeys(const std::string &filter) {
+                    std::string GetForeignKeysBaseQuery() {
                         return R"(SELECT * FROM (SELECT database_name                                                                         AS pk_catalog_name,
        schema_name                                                                           AS pk_schema_name,
        regexp_replace(constraint_text, '^FOREIGN KEY \(.*\) REFERENCES (.*)\(.*\)$', '\1')   AS pk_table_name,
@@ -155,9 +285,92 @@ namespace arrow {
        1                                                                                     AS update_rule, /* DuckDB only supports RESTRICT */
        1                                                                                     AS delete_rule /* DuckDB only supports RESTRICT */
 FROM duckdb_constraints()
-WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
-                               filter + R"( ORDER BY
-  pk_catalog_name, pk_schema_name, pk_table_name, pk_key_name, key_sequence)";
+WHERE constraint_type = 'FOREIGN KEY') WHERE )";
+                    }
+
+                    ParameterizedQuery PrepareQueryForGetImportedKeys(const TableRef &table_ref) {
+                        std::stringstream query;
+                        duckdb::vector<duckdb::Value> params;
+                        int param_idx = 1;
+
+                        query << GetForeignKeysBaseQuery();
+                        query << "fk_table_name = $" << param_idx++;
+                        params.push_back(duckdb::Value(table_ref.table));
+
+                        if (table_ref.catalog.has_value()) {
+                            query << " AND fk_catalog_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(table_ref.catalog.value()));
+                        } else {
+                            query << " AND fk_catalog_name = CURRENT_DATABASE()";
+                        }
+                        if (table_ref.db_schema.has_value()) {
+                            query << " AND fk_schema_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(table_ref.db_schema.value()));
+                        }
+                        query << " ORDER BY pk_catalog_name, pk_schema_name, pk_table_name, pk_key_name, key_sequence";
+                        return {query.str(), std::move(params)};
+                    }
+
+                    ParameterizedQuery PrepareQueryForGetExportedKeys(const TableRef &table_ref) {
+                        std::stringstream query;
+                        duckdb::vector<duckdb::Value> params;
+                        int param_idx = 1;
+
+                        query << GetForeignKeysBaseQuery();
+                        query << "pk_table_name = $" << param_idx++;
+                        params.push_back(duckdb::Value(table_ref.table));
+
+                        if (table_ref.catalog.has_value()) {
+                            query << " AND pk_catalog_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(table_ref.catalog.value()));
+                        } else {
+                            query << " AND pk_catalog_name = CURRENT_DATABASE()";
+                        }
+                        if (table_ref.db_schema.has_value()) {
+                            query << " AND pk_schema_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(table_ref.db_schema.value()));
+                        }
+                        query << " ORDER BY pk_catalog_name, pk_schema_name, pk_table_name, pk_key_name, key_sequence";
+                        return {query.str(), std::move(params)};
+                    }
+
+                    ParameterizedQuery PrepareQueryForGetCrossReference(const GetCrossReference &command) {
+                        std::stringstream query;
+                        duckdb::vector<duckdb::Value> params;
+                        int param_idx = 1;
+
+                        query << GetForeignKeysBaseQuery();
+
+                        // PK table filter
+                        query << "pk_table_name = $" << param_idx++;
+                        params.push_back(duckdb::Value(command.pk_table_ref.table));
+                        if (command.pk_table_ref.catalog.has_value()) {
+                            query << " AND pk_catalog_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(command.pk_table_ref.catalog.value()));
+                        } else {
+                            query << " AND pk_catalog_name = CURRENT_DATABASE()";
+                        }
+                        if (command.pk_table_ref.db_schema.has_value()) {
+                            query << " AND pk_schema_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(command.pk_table_ref.db_schema.value()));
+                        }
+
+                        // FK table filter
+                        query << " AND fk_table_name = $" << param_idx++;
+                        params.push_back(duckdb::Value(command.fk_table_ref.table));
+                        if (command.fk_table_ref.catalog.has_value()) {
+                            query << " AND fk_catalog_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(command.fk_table_ref.catalog.value()));
+                        } else {
+                            query << " AND fk_catalog_name = CURRENT_DATABASE()";
+                        }
+                        if (command.fk_table_ref.db_schema.has_value()) {
+                            query << " AND fk_schema_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(command.fk_table_ref.db_schema.value()));
+                        }
+
+                        query << " ORDER BY pk_catalog_name, pk_schema_name, pk_table_name, pk_key_name, key_sequence";
+                        return {query.str(), std::move(params)};
                     }
 
                 }  // namespace
@@ -169,12 +382,12 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                     bool print_queries_;
                     std::map<std::string, std::shared_ptr<DuckDBStatement>> prepared_statements_;
                     std::unordered_map<std::string, std::shared_ptr<duckdb::Connection>> open_transactions_;
-                    std::default_random_engine gen_;
-                    std::mutex mutex_;
+                    std::mutex prepared_statements_mutex_;
+                    std::mutex transactions_mutex_;
 
                     arrow::Result<std::shared_ptr<DuckDBStatement>> GetStatementByHandle(
                             const std::string &handle) {
-                        std::scoped_lock guard(mutex_);
+                        std::scoped_lock guard(prepared_statements_mutex_);
                         auto search = prepared_statements_.find(handle);
                         if (search == prepared_statements_.end()) {
                             return Status::KeyError("Prepared statement not found");
@@ -185,11 +398,11 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                     arrow::Result<std::shared_ptr<duckdb::Connection>>
                     GetConnection(const std::string &transaction_id) {
                         if (transaction_id.empty()) {
-                            ARROW_LOG(INFO) << "Using thread local connection";
-                            return GetThreadLocalConnection();
+                            ARROW_LOG(INFO) << "Creating new connection";
+                            return CreateConnection();
                         }
 
-                        std::scoped_lock guard(mutex_);
+                        std::scoped_lock guard(transactions_mutex_);
                         auto it = open_transactions_.find(transaction_id);
                         if (it == open_transactions_.end()) {
                             return Status::KeyError("Unknown transaction ID: ", transaction_id);
@@ -252,8 +465,17 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                             const FlightDescriptor &descriptor) {
                         const std::string &query = command.query;
                         ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(command.transaction_id))
-                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(db, query))
-                        ARROW_ASSIGN_OR_RAISE(auto schema, statement->GetSchema())
+
+                        std::shared_ptr<Schema> schema;
+                        auto statement_result = DuckDBStatement::Create(db, query);
+                        if (statement_result.ok()) {
+                            ARROW_ASSIGN_OR_RAISE(schema, statement_result.ValueUnsafe()->GetSchema())
+                        } else {
+                            // Prepare failed (e.g. multi-statement, PIVOT) — return empty schema.
+                            // Client can still call DoGetStatement which will use Query() fallback.
+                            schema = arrow::schema({});
+                        }
+
                         ARROW_ASSIGN_OR_RAISE(auto ticket,
                                               EncodeTransactionQuery(query, command.transaction_id))
                         std::vector<FlightEndpoint> endpoints{FlightEndpoint{std::move(ticket), {}}};
@@ -268,7 +490,16 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                         const std::string &sql = pair.first;
                         const std::string transaction_id = pair.second;
                         ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(transaction_id))
-                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(db, sql))
+
+                        std::shared_ptr<DuckDBStatement> statement;
+                        auto prepare_result = DuckDBStatement::Create(db, sql);
+                        if (prepare_result.ok()) {
+                            statement = std::move(prepare_result).ValueUnsafe();
+                        } else {
+                            // Prepare failed — fallback to direct Query() execution
+                            ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::CreateDirectQuery(db, sql))
+                        }
+
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
 
                         return std::make_unique<RecordBatchStream>(reader);
@@ -283,12 +514,12 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                             const ServerCallContext &context) {
                         std::string query = "SELECT DISTINCT catalog_name FROM information_schema.schemata ORDER BY catalog_name";
 
-                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetCatalogsSchema());
+                        return DoGetDuckDBQuery(CreateConnection(), query, SqlSchema::GetCatalogsSchema());
                     }
 
                     //create a thread safe local connection
-                    [[nodiscard]] std::shared_ptr<duckdb::Connection> GetThreadLocalConnection() const {
-                        ARROW_LOG(INFO) << "Creating thread local connection";
+                    [[nodiscard]] std::shared_ptr<duckdb::Connection> CreateConnection() const {
+                        ARROW_LOG(INFO) << "Creating new connection";
                         auto db_conn = std::make_shared<duckdb::Connection>(
                                 *db_instance_);
                         return db_conn;
@@ -303,18 +534,25 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetDbSchemas(
                             const ServerCallContext &context, const GetDbSchemas &command) {
                         std::stringstream query;
-                        query
-                                << "SELECT catalog_name, schema_name AS db_schema_name FROM information_schema.schemata WHERE 1 = 1";
+                        duckdb::vector<duckdb::Value> params;
+                        int param_idx = 1;
 
-                        query << " AND catalog_name = " << (command.catalog.has_value() ? "'" + command.catalog.value() +
-                                                                                         "'"
-                                                                                       : "CURRENT_DATABASE()");
+                        query << "SELECT catalog_name, schema_name AS db_schema_name FROM information_schema.schemata WHERE 1 = 1";
+
+                        if (command.catalog.has_value()) {
+                            query << " AND catalog_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(command.catalog.value()));
+                        } else {
+                            query << " AND catalog_name = CURRENT_DATABASE()";
+                        }
                         if (command.db_schema_filter_pattern.has_value()) {
-                            query << " AND schema_name LIKE '" << command.db_schema_filter_pattern.value() << "'";
+                            query << " AND schema_name LIKE $" << param_idx++;
+                            params.push_back(duckdb::Value(command.db_schema_filter_pattern.value()));
                         }
                         query << " ORDER BY catalog_name, db_schema_name";
 
-                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query.str(), SqlSchema::GetDbSchemasSchema());
+                        ParameterizedQuery pq{query.str(), std::move(params)};
+                        return DoGetDuckDBQuery(CreateConnection(), pq, SqlSchema::GetDbSchemasSchema());
                     }
 
                     arrow::Result<ActionCreatePreparedStatementResult> CreatePreparedStatement(
@@ -326,26 +564,28 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                         ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(db, request.query))
                         const std::string handle = GenerateRandomString();
                         {
-                            std::lock_guard<std::mutex> guard(mutex_);
+                            std::lock_guard<std::mutex> guard(prepared_statements_mutex_);
                             prepared_statements_[handle] = statement;
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto dataset_schema, statement->GetSchema())
 
                         std::shared_ptr<duckdb::PreparedStatement> stmt = statement->GetDuckDBStmt();
-                        const id_t parameter_count = stmt->n_param;
+                        auto expected_types = stmt->GetExpectedParameterTypes();
+                        const id_t parameter_count = expected_types.size();
                         FieldVector parameter_fields;
                         parameter_fields.reserve(parameter_count);
-
-                        duckdb::shared_ptr<duckdb::PreparedStatementData> parameter_data = stmt->data;
-                        auto bind_parameter_map = parameter_data->value_map;
 
                         for (id_t i = 0; i < parameter_count; i++) {
                             std::string parameter_idx_str = std::to_string(i + 1);
                             std::string parameter_name = std::string("parameter_") + parameter_idx_str;
-                            auto parameter_duckdb_type = parameter_data->GetType(parameter_idx_str);
-                            auto parameter_arrow_type = GetDataTypeFromDuckDbType(parameter_duckdb_type);
-                            parameter_fields.push_back(field(parameter_name, parameter_arrow_type));
+                            auto it = expected_types.find(parameter_idx_str);
+                            if (it != expected_types.end()) {
+                                auto parameter_arrow_type = GetDataTypeFromDuckDbType(it->second);
+                                parameter_fields.push_back(field(parameter_name, parameter_arrow_type));
+                            } else {
+                                parameter_fields.push_back(field(parameter_name, null()));
+                            }
                         }
 
                         const std::shared_ptr<Schema> &parameter_schema = arrow::schema(parameter_fields);
@@ -363,7 +603,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
 
                     Status ClosePreparedStatement(const ServerCallContext &context,
                                                   const ActionClosePreparedStatementRequest &request) {
-                        std::scoped_lock guard(mutex_);
+                        std::scoped_lock guard(prepared_statements_mutex_);
                         const std::string &prepared_statement_handle = request.prepared_statement_handle;
 
                         if (auto search = prepared_statements_.find(prepared_statement_handle); search !=
@@ -379,15 +619,16 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoPreparedStatement(
                             const ServerCallContext &context, const PreparedStatementQuery &command,
                             const FlightDescriptor &descriptor) {
-                        std::scoped_lock guard(mutex_);
-                        const std::string &prepared_statement_handle = command.prepared_statement_handle;
-
-                        auto search = prepared_statements_.find(prepared_statement_handle);
-                        if (search == prepared_statements_.end()) {
-                            return Status::Invalid("Prepared statement not found");
+                        std::shared_ptr<DuckDBStatement> statement;
+                        {
+                            std::scoped_lock guard(prepared_statements_mutex_);
+                            const std::string &prepared_statement_handle = command.prepared_statement_handle;
+                            auto search = prepared_statements_.find(prepared_statement_handle);
+                            if (search == prepared_statements_.end()) {
+                                return Status::Invalid("Prepared statement not found");
+                            }
+                            statement = search->second;
                         }
-
-                        std::shared_ptr<DuckDBStatement> statement = search->second;
 
                         ARROW_ASSIGN_OR_RAISE(auto schema, statement->GetSchema())
 
@@ -396,15 +637,16 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
 
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetPreparedStatement(
                             const ServerCallContext &context, const PreparedStatementQuery &command) {
-                        std::scoped_lock guard(mutex_);
-                        const std::string &prepared_statement_handle = command.prepared_statement_handle;
-
-                        auto search = prepared_statements_.find(prepared_statement_handle);
-                        if (search == prepared_statements_.end()) {
-                            return Status::Invalid("Prepared statement not found");
+                        std::shared_ptr<DuckDBStatement> statement;
+                        {
+                            std::scoped_lock guard(prepared_statements_mutex_);
+                            const std::string &prepared_statement_handle = command.prepared_statement_handle;
+                            auto search = prepared_statements_.find(prepared_statement_handle);
+                            if (search == prepared_statements_.end()) {
+                                return Status::Invalid("Prepared statement not found");
+                            }
+                            statement = search->second;
                         }
-
-                        std::shared_ptr<DuckDBStatement> statement = search->second;
 
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
 
@@ -440,16 +682,17 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
 
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetTables(
                             const ServerCallContext &context, const GetTables &command) {
-                        std::string query = PrepareQueryForGetTables(command);
+                        auto pq = PrepareQueryForGetTables(command);
                         std::shared_ptr<DuckDBStatement> statement;
-                        ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(GetThreadLocalConnection(), query))
+                        ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(CreateConnection(), pq.sql))
+                        statement->bind_parameters = pq.params;
 
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(
                                 statement, SqlSchema::GetTablesSchema()))
 
                         if (command.include_schema) {
                             auto table_schema_reader =
-                                    std::make_shared<DuckDBTablesWithSchemaBatchReader>(reader, query, GetThreadLocalConnection());
+                                    std::make_shared<DuckDBTablesWithSchemaBatchReader>(reader, pq.sql, CreateConnection());
                             return std::make_unique<RecordBatchStream>(table_schema_reader);
                         } else {
                             return std::make_unique<RecordBatchStream>(reader);
@@ -490,7 +733,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                             const ServerCallContext &context) {
                         std::string query = "SELECT DISTINCT table_type FROM information_schema.tables";
 
-                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetTableTypesSchema());
+                        return DoGetDuckDBQuery(CreateConnection(), query, SqlSchema::GetTableTypesSchema());
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoPrimaryKeys(
@@ -502,9 +745,9 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetPrimaryKeys(
                             const ServerCallContext &context, const GetPrimaryKeys &command) {
                         std::stringstream table_query;
+                        duckdb::vector<duckdb::Value> params;
+                        int param_idx = 1;
 
-                        // The field key_name can not be recovered by the sqlite, so it is being set
-                        // to null following the same pattern for catalog_name and schema_name.
                         table_query << "SELECT database_name AS catalog_name\n"
                                        "     , schema_name\n"
                                        "     , table_name\n"
@@ -519,18 +762,23 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                                        "        ) WHERE 1 = 1";
 
                         const TableRef &table_ref = command.table_ref;
-                        table_query << " AND catalog_name = " << (table_ref.catalog.has_value() ? "'" +
-                                                                                                 table_ref.catalog.value() +
-                                                                                                 "'"
-                                                                                               : "CURRENT_DATABASE()");
-
-                        if (table_ref.db_schema.has_value()) {
-                            table_query << " and schema_name LIKE '" << table_ref.db_schema.value() << "'";
+                        if (table_ref.catalog.has_value()) {
+                            table_query << " AND catalog_name = $" << param_idx++;
+                            params.push_back(duckdb::Value(table_ref.catalog.value()));
+                        } else {
+                            table_query << " AND catalog_name = CURRENT_DATABASE()";
                         }
 
-                        table_query << " and table_name LIKE '" << table_ref.table << "'";
+                        if (table_ref.db_schema.has_value()) {
+                            table_query << " AND schema_name LIKE $" << param_idx++;
+                            params.push_back(duckdb::Value(table_ref.db_schema.value()));
+                        }
 
-                        return DoGetDuckDBQuery(GetThreadLocalConnection(), table_query.str(), SqlSchema::GetPrimaryKeysSchema());
+                        table_query << " AND table_name LIKE $" << param_idx++;
+                        params.push_back(duckdb::Value(table_ref.table));
+
+                        ParameterizedQuery pq{table_query.str(), std::move(params)};
+                        return DoGetDuckDBQuery(CreateConnection(), pq, SqlSchema::GetPrimaryKeysSchema());
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoImportedKeys(
@@ -541,19 +789,8 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
 
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetImportedKeys(
                             const ServerCallContext &context, const GetImportedKeys &command) {
-                        const TableRef &table_ref = command.table_ref;
-                        std::string filter = "fk_table_name = '" + table_ref.table + "'";
-
-                        filter += " AND fk_catalog_name = " + (table_ref.catalog.has_value() ? "'" +
-                                                                                              table_ref.catalog.value() +
-                                                                                              "'"
-                                                                                            : "CURRENT_DATABASE()");
-                        if (table_ref.db_schema.has_value()) {
-                            filter += " AND fk_schema_name = '" + table_ref.db_schema.value() + "'";
-                        }
-                        std::string query = PrepareQueryForGetImportedOrExportedKeys(filter);
-
-                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetImportedKeysSchema());
+                        auto pq = PrepareQueryForGetImportedKeys(command.table_ref);
+                        return DoGetDuckDBQuery(CreateConnection(), pq, SqlSchema::GetImportedKeysSchema());
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoExportedKeys(
@@ -564,18 +801,8 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
 
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetExportedKeys(
                             const ServerCallContext &context, const GetExportedKeys &command) {
-                        const TableRef &table_ref = command.table_ref;
-                        std::string filter = "pk_table_name = '" + table_ref.table + "'";
-                        filter += " AND pk_catalog_name = " + (table_ref.catalog.has_value() ? "'" +
-                                                                                              table_ref.catalog.value() +
-                                                                                              "'"
-                                                                                            : "CURRENT_DATABASE()");
-                        if (table_ref.db_schema.has_value()) {
-                            filter += " AND pk_schema_name = '" + table_ref.db_schema.value() + "'";
-                        }
-                        std::string query = PrepareQueryForGetImportedOrExportedKeys(filter);
-
-                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetExportedKeysSchema());
+                        auto pq = PrepareQueryForGetExportedKeys(command.table_ref);
+                        return DoGetDuckDBQuery(CreateConnection(), pq, SqlSchema::GetExportedKeysSchema());
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoCrossReference(
@@ -586,28 +813,8 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
 
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetCrossReference(
                             const ServerCallContext &context, const GetCrossReference &command) {
-                        const TableRef &pk_table_ref = command.pk_table_ref;
-                        std::string filter = "pk_table_name = '" + pk_table_ref.table + "'";
-                        filter += " AND pk_catalog_name = " + (pk_table_ref.catalog.has_value() ? "'" +
-                                                                                                 pk_table_ref.catalog.value() +
-                                                                                                 "'"
-                                                                                               : "CURRENT_DATABASE()");
-                        if (pk_table_ref.db_schema.has_value()) {
-                            filter += " AND pk_schema_name = '" + pk_table_ref.db_schema.value() + "'";
-                        }
-
-                        const TableRef &fk_table_ref = command.fk_table_ref;
-                        filter += " AND fk_table_name = '" + fk_table_ref.table + "'";
-                        filter += " AND fk_catalog_name = " + (fk_table_ref.catalog.has_value() ? "'" +
-                                                                                                 fk_table_ref.catalog.value() +
-                                                                                                 "'"
-                                                                                               : "CURRENT_DATABASE()");
-                        if (fk_table_ref.db_schema.has_value()) {
-                            filter += " AND fk_schema_name = '" + fk_table_ref.db_schema.value() + "'";
-                        }
-                        std::string query = PrepareQueryForGetImportedOrExportedKeys(filter);
-
-                        return DoGetDuckDBQuery(GetThreadLocalConnection(), query, SqlSchema::GetCrossReferenceSchema());
+                        auto pq = PrepareQueryForGetCrossReference(command);
+                        return DoGetDuckDBQuery(CreateConnection(), pq, SqlSchema::GetCrossReferenceSchema());
                     }
 
                     arrow::Result<ActionBeginTransactionResult> BeginTransaction(
@@ -617,35 +824,37 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )" +
                                 *db_instance_);
                         ARROW_RETURN_NOT_OK(ExecuteSql(new_db, "BEGIN TRANSACTION"));
 
-                        std::scoped_lock guard(mutex_);
+                        std::scoped_lock guard(transactions_mutex_);
                         open_transactions_[handle] = new_db;
                         return ActionBeginTransactionResult{std::move(handle)};
                     }
 
                     Status EndTransaction(const ServerCallContext &context,
                                           const ActionEndTransactionRequest &request) {
-                        Status status;
-                        std::shared_ptr<duckdb::Connection> transaction = nullptr;
+                        std::shared_ptr<duckdb::Connection> transaction;
                         {
-                            std::scoped_lock guard(mutex_);
+                            std::scoped_lock guard(transactions_mutex_);
                             auto it = open_transactions_.find(request.transaction_id);
                             if (it == open_transactions_.end()) {
                                 return Status::KeyError("Unknown transaction ID: ", request.transaction_id);
                             }
-
-                            if (request.action == ActionEndTransactionRequest::kCommit) {
-                                status = ExecuteSql(it->second, "COMMIT");
-                            } else {
-                                status = ExecuteSql(it->second, "ROLLBACK");
-                            }
                             transaction = it->second;
                             open_transactions_.erase(it);
                         }
-                        transaction.reset();
+                        // Execute COMMIT/ROLLBACK outside the lock
+                        Status status;
+                        if (request.action == ActionEndTransactionRequest::kCommit) {
+                            status = ExecuteSql(transaction, "COMMIT");
+                        } else {
+                            status = ExecuteSql(transaction, "ROLLBACK");
+                        }
                         return status;
                     }
 
-                    Status ExecuteSql(const std::string &sql) { return ExecuteSql(db_conn_, sql); }
+                    Status ExecuteSql(const std::string &sql) {
+                        auto conn = std::make_shared<duckdb::Connection>(*db_instance_);
+                        return ExecuteSql(conn, sql);
+                    }
 
                     Status ExecuteSql(std::shared_ptr<duckdb::Connection> db_conn, const std::string &sql) {
                         if (std::unique_ptr<duckdb::MaterializedQueryResult> result = db_conn->Query(

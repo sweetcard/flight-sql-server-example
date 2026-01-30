@@ -3,6 +3,8 @@ project(flight_sql)
 
 set(CMAKE_CXX_STANDARD 17)
 
+option(BUILD_SQLITE_BACKEND "Build SQLite backend (deprecated)" OFF)
+
 # Function to retrieve the latest Git tag
 function(get_latest_git_tag OUTPUT_VARIABLE)
     execute_process(
@@ -42,21 +44,25 @@ find_package(Arrow REQUIRED PATHS ${ARROW_INSTALL_DIR} NO_DEFAULT_PATH)
 find_package(ArrowFlight REQUIRED PATHS ${ARROW_INSTALL_DIR} NO_DEFAULT_PATH)
 find_package(ArrowFlightSql REQUIRED PATHS ${ARROW_INSTALL_DIR} NO_DEFAULT_PATH)
 
-# --------------------- SQLite ---------------------
+# --------------------- SQLite (deprecated) ---------------------
 
-configure_file(third_party/SQLite_CMakeLists.txt.in sqlite/CMakeLists.txt)
-execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" .
-        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sqlite"
-)
-execute_process(COMMAND "${CMAKE_COMMAND}" --build .
-        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sqlite"
-)
+if(BUILD_SQLITE_BACKEND)
+    message(WARNING "SQLite backend is deprecated and will be removed in a future release.")
 
-set(SQLITE_INCLUDE_DIR "${CMAKE_BINARY_DIR}/third_party/sqlite/src/sqlite_project")
-set(SQLITE_LIBRARY_PATH "${CMAKE_BINARY_DIR}/third_party/sqlite/src/sqlite_project-build/sqlite3-sqlite3.o")
+    configure_file(third_party/SQLite_CMakeLists.txt.in sqlite/CMakeLists.txt)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" .
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sqlite"
+    )
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build .
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sqlite"
+    )
 
-add_library(sqlite STATIC IMPORTED)
-set_property(TARGET sqlite PROPERTY IMPORTED_LOCATION ${SQLITE_LIBRARY_PATH})
+    set(SQLITE_INCLUDE_DIR "${CMAKE_BINARY_DIR}/third_party/sqlite/src/sqlite_project")
+    set(SQLITE_LIBRARY_PATH "${CMAKE_BINARY_DIR}/third_party/sqlite/src/sqlite_project-build/sqlite3-sqlite3.o")
+
+    add_library(sqlite STATIC IMPORTED)
+    set_property(TARGET sqlite PROPERTY IMPORTED_LOCATION ${SQLITE_LIBRARY_PATH})
+endif()
 
 # --------------------- DuckDB ---------------------
 
@@ -90,7 +96,9 @@ target_link_libraries(duckdb
         "${DUCKDB_INSTALL_DIR}/lib/libduckdb_skiplistlib.a"
         "${DUCKDB_INSTALL_DIR}/lib/libduckdb_utf8proc.a"
         "${DUCKDB_INSTALL_DIR}/lib/libduckdb_yyjson.a"
+        "${DUCKDB_INSTALL_DIR}/lib/libduckdb_zstd.a"
         "${DUCKDB_INSTALL_DIR}/lib/libparquet_extension.a"
+        "${DUCKDB_INSTALL_DIR}/lib/libcore_functions_extension.a"
 )
 
 # Only link jemalloc_extension on Linux x86_64 and i386 (not arm64)
@@ -120,14 +128,17 @@ find_package(Threads REQUIRED)
 set(Boost_USE_STATIC_LIBS ON)
 find_package(Boost COMPONENTS program_options REQUIRED)
 
-set(ARROW_FLIGHT_SQL_SQLITE_SERVER_SRCS
-        src/sqlite/sqlite_sql_info.cc
-        src/sqlite/sqlite_type_info.cc
-        src/sqlite/sqlite_statement.cc
-        src/sqlite/sqlite_statement_batch_reader.cc
-        src/sqlite/sqlite_server.cc
-        src/sqlite/sqlite_tables_schema_batch_reader.cc)
-
+if(BUILD_SQLITE_BACKEND)
+    set(ARROW_FLIGHT_SQL_SQLITE_SERVER_SRCS
+            src/sqlite/sqlite_sql_info.cc
+            src/sqlite/sqlite_type_info.cc
+            src/sqlite/sqlite_statement.cc
+            src/sqlite/sqlite_statement_batch_reader.cc
+            src/sqlite/sqlite_server.cc
+            src/sqlite/sqlite_tables_schema_batch_reader.cc)
+else()
+    set(ARROW_FLIGHT_SQL_SQLITE_SERVER_SRCS "")
+endif()
 
 set(ARROW_FLIGHT_SQL_DUCKDB_SERVER_SRCS
         src/duckdb/duckdb_sql_info.cpp
@@ -150,22 +161,31 @@ add_library(flightsqlserver STATIC
 set_target_properties(flightsqlserver PROPERTIES PUBLIC_HEADER ${HEADER_FILES})
 
 target_include_directories(flightsqlserver PRIVATE
-        src/sqlite
         src/duckdb
-        ${SQLITE_INCLUDE_DIR}
         ${DUCKDB_INCLUDE_DIR}
         ${JWT_CPP_INCLUDE_DIR}
 )
+
+if(BUILD_SQLITE_BACKEND)
+    target_include_directories(flightsqlserver PRIVATE
+            src/sqlite
+            ${SQLITE_INCLUDE_DIR}
+    )
+    target_compile_definitions(flightsqlserver PRIVATE BUILD_SQLITE_BACKEND)
+endif()
 
 target_link_libraries(flightsqlserver
         PRIVATE
         Threads::Threads
         ArrowFlightSql::arrow_flight_sql_static
-        sqlite
         duckdb
         ${Boost_LIBRARIES}
         "-lresolv"
 )
+
+if(BUILD_SQLITE_BACKEND)
+    target_link_libraries(flightsqlserver PRIVATE sqlite)
+endif()
 
 if (APPLE)
     # macOS-specific libraries and options

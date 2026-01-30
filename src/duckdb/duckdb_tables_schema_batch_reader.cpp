@@ -66,10 +66,22 @@ Status DuckDBTablesWithSchemaBatchReader::ReadNext(std::shared_ptr<RecordBatch>*
       for (int table_name_index = 0; table_name_index < table_name_array->length(); table_name_index++) {
           const std::string &table_name = string_array->GetString(table_name_index);
 
-          // Just get the schema from a prepared statement
+          // Quote the table name to prevent SQL injection.
+          // table_name comes from information_schema results, but we still
+          // quote it defensively.  DuckDB uses double-quote escaping for
+          // identifiers (embedded " becomes "").
+          std::string quoted_name;
+          quoted_name.reserve(table_name.size() + 4);
+          quoted_name += '"';
+          for (char c : table_name) {
+              if (c == '"') quoted_name += '"';  // escape embedded double-quote
+              quoted_name += c;
+          }
+          quoted_name += '"';
+
           std::shared_ptr<DuckDBStatement> table_schema_statement;
           ARROW_ASSIGN_OR_RAISE(table_schema_statement,
-                                DuckDBStatement::Create(db_conn_, "SELECT * FROM " + table_name + " WHERE 1 = 0"));
+                                DuckDBStatement::Create(db_conn_, "SELECT * FROM " + quoted_name + " WHERE 1 = 0"));
 
           ARROW_ASSIGN_OR_RAISE(auto table_schema, table_schema_statement->GetSchema());
 

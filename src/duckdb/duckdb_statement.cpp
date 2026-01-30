@@ -19,6 +19,7 @@
 
 #include <duckdb.h>
 #include <duckdb/common/arrow/arrow_converter.hpp>
+#include <duckdb/common/arrow/arrow_type_extension.hpp>
 #include <iostream>
 
 #include <boost/algorithm/string.hpp>
@@ -84,16 +85,18 @@ namespace arrow {
                         case duckdb::LogicalTypeId::UINTEGER:
                             return uint32();
                         case duckdb::LogicalTypeId::UBIGINT:
-                            return int64();
+                            return uint64();
+                        case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+                            return timestamp(arrow::TimeUnit::MICRO);
+                        case duckdb::LogicalTypeId::HUGEINT:
+                            return decimal128(38, 0);
                         case duckdb::LogicalTypeId::INVALID:
                         case duckdb::LogicalTypeId::SQLNULL:
                         case duckdb::LogicalTypeId::UNKNOWN:
                         case duckdb::LogicalTypeId::ANY:
                         case duckdb::LogicalTypeId::USER:
-                        case duckdb::LogicalTypeId::TIMESTAMP_TZ:
                         case duckdb::LogicalTypeId::TIME_TZ:
-                        case duckdb::LogicalTypeId::HUGEINT:
-                            return decimal128(38, 0);
+                            return null();
                         case duckdb::LogicalTypeId::POINTER:
                         case duckdb::LogicalTypeId::VALIDITY:
                         case duckdb::LogicalTypeId::UUID:
@@ -123,10 +126,29 @@ namespace arrow {
                     return result;
                 }
 
+                arrow::Result<std::shared_ptr<DuckDBStatement>> DuckDBStatement::CreateDirectQuery(
+                        std::shared_ptr<duckdb::Connection> con, const std::string &sql) {
+
+                    std::shared_ptr<DuckDBStatement> result(new DuckDBStatement(con));
+                    result->query_result_ = con->Query(sql);
+
+                    if (result->query_result_->HasError()) {
+                        std::string err_msg =
+                                "Can't execute query: '" + sql + "' - Error: " + result->query_result_->GetError();
+                        return Status::Invalid(err_msg);
+                    }
+
+                    return result;
+                }
+
                 DuckDBStatement::~DuckDBStatement() {
                 }
 
                 arrow::Result<int> DuckDBStatement::Execute() {
+                    if (is_direct_query_) {
+                        // Already executed in CreateDirectQuery
+                        return 0;
+                    }
                     query_result_ = stmt_->Execute(bind_parameters);
 
                     return 0;
@@ -136,8 +158,7 @@ namespace arrow {
                     std::shared_ptr<RecordBatch> record_batch;
                     ArrowArray res_arr;
                     ArrowSchema res_schema;
-                    duckdb::ClientProperties res_options;
-                    res_options.time_zone = query_result_->client_properties.time_zone;
+                    auto res_options = query_result_->client_properties;
 
                     duckdb::ArrowConverter::ToArrowSchema(&res_schema, query_result_->types, query_result_->names,
                                                           res_options);
@@ -150,7 +171,8 @@ namespace arrow {
                     }
 
                     if (data_chunk != nullptr) {
-                        duckdb::ArrowConverter::ToArrowArray(*data_chunk, &res_arr, res_options);
+                        duckdb::unordered_map<duckdb::idx_t, const duckdb::shared_ptr<duckdb::ArrowTypeExtensionData>> empty_ext;
+                        duckdb::ArrowConverter::ToArrowArray(*data_chunk, &res_arr, res_options, empty_ext);
                         ARROW_ASSIGN_OR_RAISE(record_batch, arrow::ImportRecordBatch(&res_arr, &res_schema));
                     }
 
@@ -168,6 +190,18 @@ namespace arrow {
                 }
 
                 arrow::Result<std::shared_ptr<Schema>> DuckDBStatement::GetSchema() const {
+                    if (is_direct_query_ && query_result_) {
+                        // For direct queries, get schema from the query result
+                        auto &names = query_result_->names;
+                        auto &types = query_result_->types;
+                        auto res_options = query_result_->client_properties;
+
+                        ArrowSchema arrow_schema;
+                        duckdb::ArrowConverter::ToArrowSchema(&arrow_schema, types, names, res_options);
+
+                        return arrow::ImportSchema(&arrow_schema);
+                    }
+
                     // get the names and types of the result schema
                     auto names = stmt_->GetNames();
                     auto types = stmt_->GetTypes();

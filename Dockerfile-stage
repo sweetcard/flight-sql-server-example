@@ -91,6 +91,20 @@ RUN case ${TARGETPLATFORM} in \
     unzip /tmp/duckdb.zip -d /usr/local/bin && \
     rm /tmp/duckdb.zip
 
+# Pre-install DuckDB extensions to avoid runtime downloads
+RUN duckdb -c " \
+    INSTALL httpfs; \
+    INSTALL aws; \
+    INSTALL iceberg; \
+    INSTALL icu; \
+    INSTALL json; \
+    INSTALL spatial; \
+    INSTALL fts; \
+    INSTALL inet; \
+    INSTALL excel; \
+    INSTALL delta; \
+    "
+
 # Copy the scripts directory into the image (we copy directory-by-directory in order to maximize Docker caching)
 COPY --chown=app_user:app_user scripts scripts
 

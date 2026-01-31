@@ -98,6 +98,20 @@ RUN case ${TARGETPLATFORM} in \
     unzip /tmp/duckdb.zip -d /usr/local/bin && \
     rm /tmp/duckdb.zip
 
+# Pre-install DuckDB extensions to avoid runtime downloads
+RUN duckdb -c " \
+    INSTALL httpfs; \
+    INSTALL aws; \
+    INSTALL iceberg; \
+    INSTALL icu; \
+    INSTALL json; \
+    INSTALL spatial; \
+    INSTALL fts; \
+    INSTALL inet; \
+    INSTALL excel; \
+    INSTALL delta; \
+    "
+
 EXPOSE 31337
 
 # Run a test to ensure that the server works...

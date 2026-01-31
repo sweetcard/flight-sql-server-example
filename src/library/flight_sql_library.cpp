@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <csignal>
+#include <iomanip>
 #include <iostream>
 #include <filesystem>
 #include <regex>
@@ -13,6 +14,21 @@
 #include <boost/algorithm/string.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
+
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#include <mach/mach.h>
+#endif
+#ifdef __linux__
+#include <sys/sysinfo.h>
+#include <fstream>
+#endif
+#include <sys/utsname.h>
+#include <thread>
+
+#ifdef HAS_GRPC_REFLECTION
+#include <grpcpp/ext/proto_server_reflection_plugin.h>
+#endif
 
 #ifdef BUILD_SQLITE_BACKEND
 #include "sqlite_server.h"
@@ -35,12 +51,60 @@ const int port = 31337;
             while (iter != end) { \
                 std::string init_sql_command = *iter; \
                 if (init_sql_command.empty()) continue; \
-                std::cout << "Running Init SQL command: " << std::endl << init_sql_command << ";" << std::endl; \
+                ARROW_LOG(INFO) << "Running Init SQL command: " << init_sql_command << ";"; \
                 ARROW_RETURN_NOT_OK(serverType->ExecuteSql(init_sql_command)); \
                 ++iter; \
             } \
         } \
     } while (false)
+
+/// Print system information at startup (OS, CPU, memory)
+void PrintSystemInfo() {
+    struct utsname sys_info;
+    if (uname(&sys_info) == 0) {
+        ARROW_LOG(INFO) << "System: " << sys_info.sysname << " " << sys_info.release
+                        << " " << sys_info.machine;
+        std::cout << "System: " << sys_info.sysname << " " << sys_info.release
+                  << " " << sys_info.machine << std::endl;
+    }
+
+    unsigned int cpu_count = std::thread::hardware_concurrency();
+    ARROW_LOG(INFO) << "CPU cores: " << cpu_count;
+    std::cout << "CPU cores: " << cpu_count << std::endl;
+
+#ifdef __APPLE__
+    int64_t memsize;
+    size_t len = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
+        double gb = static_cast<double>(memsize) / (1024.0 * 1024.0 * 1024.0);
+        ARROW_LOG(INFO) << "Total memory: " << std::fixed << std::setprecision(1) << gb << " GB";
+        std::cout << "Total memory: " << std::fixed << std::setprecision(1) << gb << " GB" << std::endl;
+    }
+#endif
+#ifdef __linux__
+    struct sysinfo si;
+    if (sysinfo(&si) == 0) {
+        double gb = static_cast<double>(si.totalram) * si.mem_unit / (1024.0 * 1024.0 * 1024.0);
+        ARROW_LOG(INFO) << "Total memory: " << std::fixed << std::setprecision(1) << gb << " GB";
+        std::cout << "Total memory: " << std::fixed << std::setprecision(1) << gb << " GB" << std::endl;
+    }
+#endif
+}
+
+/// Set Arrow log level from string
+void SetLogLevel(const std::string &level) {
+    arrow::util::ArrowLogLevel severity = arrow::util::ArrowLogLevel::ARROW_INFO;
+    if (level == "debug") {
+        severity = arrow::util::ArrowLogLevel::ARROW_DEBUG;
+    } else if (level == "info") {
+        severity = arrow::util::ArrowLogLevel::ARROW_INFO;
+    } else if (level == "warn" || level == "warning") {
+        severity = arrow::util::ArrowLogLevel::ARROW_WARNING;
+    } else if (level == "error") {
+        severity = arrow::util::ArrowLogLevel::ARROW_ERROR;
+    }
+    arrow::util::ArrowLog::StartArrowLog("flight_sql_server", severity);
+}
 
 arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQLServerBuilder(
         const BackendType backend,
@@ -54,7 +118,9 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
         const fs::path &tls_key_path,
         const fs::path &mtls_ca_cert_path,
         const std::string &init_sql_commands,
-        const bool &print_queries
+        const bool &print_queries,
+        const bool &read_only,
+        const int &query_timeout
 ) {
     ARROW_ASSIGN_OR_RAISE(auto location,
                           (!tls_cert_path.empty())
@@ -63,6 +129,7 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
                           : arrow::flight::Location::ForGrpcTcp(
                                   hostname, port));
 
+    ARROW_LOG(INFO) << "Apache Arrow version: " << ARROW_VERSION_STRING;
     std::cout << "Apache Arrow version: " << ARROW_VERSION_STRING << std::endl;
 
     arrow::flight::FlightServerOptions options(location);
@@ -71,6 +138,7 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
         ARROW_CHECK_OK(arrow::flight::SecurityUtilities::FlightServerTlsCertificates(tls_cert_path, tls_key_path,
                                                                                      &options.tls_certificates));
     } else {
+        ARROW_LOG(WARNING) << "TLS is disabled for the Flight SQL server - this is insecure.";
         std::cout << "WARNING - TLS is disabled for the Flight SQL server - this is insecure." << std::endl;
     }
 
@@ -85,11 +153,19 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
     options.middleware.push_back({"bearer-auth-server", bearer_middleware});
 
     if (!mtls_ca_cert_path.empty()) {
+        ARROW_LOG(INFO) << "Using mTLS CA certificate: " << mtls_ca_cert_path;
         std::cout << "Using mTLS CA certificate: " << mtls_ca_cert_path << std::endl;
         ARROW_CHECK_OK(arrow::flight::SecurityUtilities::FlightServerMtlsCACertificate(mtls_ca_cert_path,
                                                                                        &options.root_certificates));
         options.verify_client = true;
     }
+
+#ifdef HAS_GRPC_REFLECTION
+    // Enable gRPC server reflection for service discovery
+    grpc::reflection::InitProtoReflectionServerBuilderPlugin();
+    ARROW_LOG(INFO) << "gRPC server reflection enabled";
+    std::cout << "gRPC server reflection enabled" << std::endl;
+#endif
 
     std::shared_ptr<arrow::flight::sql::FlightSqlServerBase> server = nullptr;
 
@@ -115,31 +191,49 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
         duckdb::DBConfig config;
         ARROW_ASSIGN_OR_RAISE(duckdb_server,
                               arrow::flight::sql::duckdbflight::DuckDBFlightSqlServer::Create(database_filename, config,
-                                                                                              print_queries)
+                                                                                              print_queries,
+                                                                                              read_only,
+                                                                                              query_timeout)
         )
         // Run additional commands (first) for the DuckDB back-end...
-        auto duckdb_init_sql_commands =
+        std::string duckdb_init_sql_commands =
             "SET autoinstall_known_extensions = true; SET autoload_known_extensions = true;"
             "INSTALL httpfs; LOAD httpfs; INSTALL aws; LOAD aws;"
             "INSTALL iceberg; LOAD iceberg; INSTALL icu; LOAD icu;"
             "INSTALL json; LOAD json; INSTALL spatial; LOAD spatial;"
             "INSTALL fts; LOAD fts; INSTALL inet; LOAD inet;"
-            "INSTALL excel; LOAD excel; INSTALL delta; LOAD delta;"
-            + init_sql_commands;
+            "INSTALL excel; LOAD excel; INSTALL delta; LOAD delta;";
+
+        duckdb_init_sql_commands += init_sql_commands;
         RUN_INIT_COMMANDS(duckdb_server, duckdb_init_sql_commands);
         server = duckdb_server;
     }
 
+    ARROW_LOG(INFO) << "Using database file: " << database_filename;
     std::cout << "Using database file: " << database_filename << std::endl;
 
+    ARROW_LOG(INFO) << "Print Queries option is set to: " << std::boolalpha << print_queries;
     std::cout << "Print Queries option is set to: " << std::boolalpha << print_queries << std::endl;
+
+    if (read_only) {
+        ARROW_LOG(INFO) << "Read-only mode: enabled";
+        std::cout << "Read-only mode: enabled" << std::endl;
+    }
+
+    if (query_timeout > 0) {
+        ARROW_LOG(INFO) << "Query timeout: " << query_timeout << " seconds";
+        std::cout << "Query timeout: " << query_timeout << " seconds" << std::endl;
+    }
 
     if (server != nullptr) {
         ARROW_CHECK_OK(server->Init(options));
 
-        // Exit with a clean error code (0) on SIGTERM
-        ARROW_CHECK_OK(server->SetShutdownOnSignals({SIGTERM}));
+        // Exit with a clean error code (0) on SIGTERM and SIGINT
+        ARROW_CHECK_OK(server->SetShutdownOnSignals({SIGTERM, SIGINT}));
 
+        ARROW_LOG(INFO) << "Apache Arrow Flight SQL server version: " << FLIGHT_SQL_SERVER_VERSION
+                        << " - with engine: " << db_type
+                        << " - will listen on " << server->location().ToString();
         std::cout << "Apache Arrow Flight SQL server version: " << FLIGHT_SQL_SERVER_VERSION << " - with engine: " << db_type << " - will listen on "
                   << server->location().ToString() << std::endl;
 
@@ -172,7 +266,9 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> CreateFl
         fs::path mtls_ca_cert_path,
         std::string init_sql_commands,
         fs::path init_sql_commands_file,
-        const bool &print_queries
+        const bool &print_queries,
+        const bool &read_only,
+        const int &query_timeout
 ) {
     // Validate and default the arguments to env var values where applicable
     if (database_filename.empty()) {
@@ -258,7 +354,7 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> CreateFl
 
     return FlightSQLServerBuilder(backend, database_filename, hostname, port, username, password, secret_key,
                                   tls_cert_path, tls_key_path, mtls_ca_cert_path, init_sql_commands,
-                                  print_queries);
+                                  print_queries, read_only, query_timeout);
 }
 
 arrow::Status StartFlightSQLServer(std::shared_ptr<arrow::flight::sql::FlightSqlServerBase> server) {
@@ -279,19 +375,31 @@ int RunFlightSQLServer(
         fs::path mtls_ca_cert_path,
         std::string init_sql_commands,
         fs::path init_sql_commands_file,
-        const bool &print_queries
+        const bool &print_queries,
+        const bool &read_only,
+        const int &query_timeout,
+        const std::string &log_level
 ) {
+    // Configure logging
+    SetLogLevel(log_level);
+
+    // Print system information
+    PrintSystemInfo();
+
     auto create_server_result = CreateFlightSQLServer(backend, database_filename, hostname, port, username, password,
                                                       secret_key, tls_cert_path, tls_key_path, mtls_ca_cert_path,
-                                                      init_sql_commands, init_sql_commands_file, print_queries);
+                                                      init_sql_commands, init_sql_commands_file, print_queries,
+                                                      read_only, query_timeout);
 
     if (create_server_result.ok()) {
         auto server_ptr = create_server_result.ValueOrDie();
+        ARROW_LOG(INFO) << "Flight SQL server - started";
         std::cout << "Flight SQL server - started" << std::endl;
         ARROW_CHECK_OK(server_ptr->Serve());
         return EXIT_SUCCESS;
     } else {
         // Handle the error
+        ARROW_LOG(ERROR) << "Error: " << create_server_result.status().ToString();
         std::cerr << "Error: " << create_server_result.status().ToString() << std::endl;
         return EXIT_FAILURE;
     }

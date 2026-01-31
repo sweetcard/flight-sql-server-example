@@ -9,7 +9,7 @@ This is an Apache Arrow Flight SQL server implementation that supports both Duck
 **Key Technologies:**
 - C++17 with CMake build system
 - Apache Arrow Flight SQL (v16.1.0+)
-- DuckDB v1.4.1 (primary backend)
+- DuckDB v1.4.4 (primary backend)
 - SQLite 3.x (alternative backend)
 - JWT-based authentication with Bearer tokens
 - TLS/mTLS support for secure connections
@@ -140,7 +140,7 @@ src/
 
 ### Important Implementation Details
 
-- **DuckDB Version Pinning:** Currently pinned to v1.4.1 in `third_party/DuckDB_CMakeLists.txt.in:12`
+- **DuckDB Version Pinning:** Currently pinned to v1.4.4 in `third_party/DuckDB_CMakeLists.txt.in:12`
 - **Auto-init for DuckDB:** Server automatically runs `SET autoinstall_known_extensions = true; SET autoload_known_extensions = true;` for DuckDB backend
 - **Init SQL Commands:** Support both inline commands (semicolon-separated) and file-based init via `INIT_SQL_COMMANDS` or `INIT_SQL_COMMANDS_FILE` env vars
 - **TLS Certificate Generation:** `tls/gen-certs.sh` creates self-signed certs for testing (requires OpenSSL)
@@ -183,6 +183,6 @@ Key variables respected by the server:
 
 ## Branch and Git Context
 
-- **Current Branch:** `duckdb_v1.4.1` - Working branch for DuckDB v1.4.1 upgrade
+- **Current Branch:** `duckdb_v1.4.4_gizmosql` - Working branch for DuckDB v1.4.4 upgrade with enterprise features
 - **Main Branch:** `main` - Use for pull requests
-- **Recent Work:** DuckDB v1.4.1 upgrade with comprehensive fixes: API compatibility, bearer auth refactor, transaction/concurrency improvements, SQL injection prevention, type mapping fixes, direct query fallback, type-aware parameter binding, SQLite deprecation, and full integration test suite
+- **Recent Work:** DuckDB v1.4.4 upgrade with enterprise features: readonly mode, query timeout (Interrupt API), structured logging, system info, GeoArrow, SIGINT handling, bearer auth race condition fix, CMake build robustness, and comprehensive test suite (114 tests)

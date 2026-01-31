@@ -43,7 +43,9 @@ namespace arrow {
 
                     static arrow::Result<std::shared_ptr<DuckDBFlightSqlServer>> Create(const std::string &path,
                                                                                         const duckdb::DBConfig &config,
-                                                                                        const bool &print_queries);
+                                                                                        const bool &print_queries,
+                                                                                        const bool &read_only = false,
+                                                                                        const int &query_timeout = 0);
 
                     /// \brief Auxiliary method used to execute an arbitrary SQL statement on the underlying
                     ///        SQLite database.

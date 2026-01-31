@@ -25,6 +25,10 @@
 #include <sstream>
 #include <iostream>
 #include <mutex>
+#include <future>
+#include <chrono>
+#include <thread>
+#include <atomic>
 
 #include <arrow/api.h>
 #include <arrow/flight/sql/server.h>
@@ -433,13 +437,16 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         return std::make_pair(std::move(query), std::move(transaction_id));
                     }
 
+                    int query_timeout_;
+
                 public:
                     explicit Impl(
                             std::shared_ptr<duckdb::DuckDB> db_instance,
                             std::shared_ptr<duckdb::Connection> db_connection,
-                            const bool &print_queries
+                            const bool &print_queries,
+                            const int &query_timeout = 0
                     ) : db_instance_(std::move(db_instance)), db_conn_(std::move(db_connection)),
-                        print_queries_(print_queries) {}
+                        print_queries_(print_queries), query_timeout_(query_timeout) {}
 
                     ~Impl() = default;
 
@@ -491,6 +498,30 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         const std::string transaction_id = pair.second;
                         ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(transaction_id))
 
+                        // Set up cancellable query timeout using DuckDB's Interrupt() API.
+                        // We use a shared atomic flag so the timeout thread can be
+                        // cancelled once the query completes, avoiding thread accumulation.
+                        auto query_done = std::make_shared<std::atomic<bool>>(false);
+                        if (query_timeout_ > 0) {
+                            auto timeout_seconds = query_timeout_;
+                            auto conn_ptr = db;
+                            auto done_flag = query_done;
+                            std::thread([conn_ptr, timeout_seconds, done_flag]() {
+                                auto deadline = std::chrono::steady_clock::now()
+                                    + std::chrono::seconds(timeout_seconds);
+                                // Check flag every 100ms to allow early exit
+                                while (std::chrono::steady_clock::now() < deadline) {
+                                    if (done_flag->load(std::memory_order_relaxed)) return;
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                                }
+                                if (!done_flag->load(std::memory_order_relaxed)) {
+                                    ARROW_LOG(WARNING) << "Query timeout (" << timeout_seconds
+                                        << "s) exceeded, interrupting query";
+                                    conn_ptr->Interrupt();
+                                }
+                            }).detach();
+                        }
+
                         std::shared_ptr<DuckDBStatement> statement;
                         auto prepare_result = DuckDBStatement::Create(db, sql);
                         if (prepare_result.ok()) {
@@ -501,6 +532,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
+                        query_done->store(true, std::memory_order_relaxed);
 
                         return std::make_unique<RecordBatchStream>(reader);
                     }
@@ -648,7 +680,29 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             statement = search->second;
                         }
 
+                        // Set up cancellable query timeout using DuckDB's Interrupt() API
+                        auto query_done = std::make_shared<std::atomic<bool>>(false);
+                        if (query_timeout_ > 0) {
+                            auto timeout_seconds = query_timeout_;
+                            auto conn_ptr = statement->GetConnection();
+                            auto done_flag = query_done;
+                            std::thread([conn_ptr, timeout_seconds, done_flag]() {
+                                auto deadline = std::chrono::steady_clock::now()
+                                    + std::chrono::seconds(timeout_seconds);
+                                while (std::chrono::steady_clock::now() < deadline) {
+                                    if (done_flag->load(std::memory_order_relaxed)) return;
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                                }
+                                if (!done_flag->load(std::memory_order_relaxed)) {
+                                    ARROW_LOG(WARNING) << "Query timeout (" << timeout_seconds
+                                        << "s) exceeded, interrupting prepared statement";
+                                    conn_ptr->Interrupt();
+                                }
+                            }).detach();
+                        }
+
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
+                        query_done->store(true, std::memory_order_relaxed);
 
                         return std::make_unique<RecordBatchStream>(reader);
                     }
@@ -871,20 +925,35 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                 arrow::Result<std::shared_ptr<DuckDBFlightSqlServer>> DuckDBFlightSqlServer::Create(
                         const std::string &path,
                         const duckdb::DBConfig &config,
-                        const bool &print_queries
+                        const bool &print_queries,
+                        const bool &read_only,
+                        const int &query_timeout
                 ) {
+                    ARROW_LOG(INFO) << "DuckDB version: " << duckdb_library_version();
                     std::cout << "DuckDB version: " << duckdb_library_version() << std::endl;
 
                     std::shared_ptr<duckdb::DuckDB> db;
                     std::shared_ptr<duckdb::Connection> con;
 
-                    db = std::make_shared<duckdb::DuckDB>(path);
+                    duckdb::DBConfig db_config;
+                    if (read_only) {
+                        db_config.options.access_mode = duckdb::AccessMode::READ_ONLY;
+                        ARROW_LOG(INFO) << "DuckDB read-only mode enabled";
+                        std::cout << "DuckDB read-only mode enabled" << std::endl;
+                    }
+
+                    db = std::make_shared<duckdb::DuckDB>(path, &db_config);
                     con = std::make_shared<duckdb::Connection>(*db);
 
-                    auto impl = std::make_shared<Impl>(db, con, print_queries);
+                    if (query_timeout > 0) {
+                        ARROW_LOG(INFO) << "Query timeout set to " << query_timeout << " seconds";
+                        std::cout << "Query timeout: " << query_timeout << " seconds" << std::endl;
+                    }
+
+                    auto impl = std::make_shared<Impl>(db, con, print_queries, query_timeout);
                     std::shared_ptr<DuckDBFlightSqlServer> result(new DuckDBFlightSqlServer(impl));
 
-                    for (const auto &id_to_result: GetSqlInfoResultMap()) {
+                    for (const auto &id_to_result: GetSqlInfoResultMap(read_only)) {
                         result->RegisterSqlInfo(id_to_result.first, id_to_result.second);
                     }
                     return result;
@@ -1053,7 +1122,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                     return impl_->EndTransaction(context, request);
                 }
 
-            }  // namespace sqlite
+            }  // namespace duckdbflight
         }  // namespace sql
     }  // namespace flight
 }  // namespace arrow

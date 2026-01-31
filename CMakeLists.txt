@@ -4,6 +4,7 @@ project(flight_sql)
 set(CMAKE_CXX_STANDARD 17)
 
 option(BUILD_SQLITE_BACKEND "Build SQLite backend (deprecated)" OFF)
+option(BUILD_TESTS "Build C++ integration tests" OFF)
 
 # Function to retrieve the latest Git tag
 function(get_latest_git_tag OUTPUT_VARIABLE)
@@ -33,9 +34,11 @@ configure_file(
 configure_file(third_party/Arrow_CMakeLists.txt.in arrow/CMakeLists.txt)
 execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" .
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/arrow"
+        COMMAND_ERROR_IS_FATAL ANY
 )
 execute_process(COMMAND "${CMAKE_COMMAND}" --build .
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/arrow"
+        COMMAND_ERROR_IS_FATAL ANY
 )
 
 set(ARROW_INSTALL_DIR "${CMAKE_BINARY_DIR}/third_party/arrow")
@@ -43,6 +46,27 @@ set(ARROW_INSTALL_DIR "${CMAKE_BINARY_DIR}/third_party/arrow")
 find_package(Arrow REQUIRED PATHS ${ARROW_INSTALL_DIR} NO_DEFAULT_PATH)
 find_package(ArrowFlight REQUIRED PATHS ${ARROW_INSTALL_DIR} NO_DEFAULT_PATH)
 find_package(ArrowFlightSql REQUIRED PATHS ${ARROW_INSTALL_DIR} NO_DEFAULT_PATH)
+
+# --------------------- Abseil (bundled with Arrow) ---------------------
+# Arrow 23 bundles abseil but may not export all targets; find them from Arrow's install
+set(ABSL_LIB_DIR "${ARROW_INSTALL_DIR}/lib")
+file(GLOB ABSL_LIBRARIES "${ABSL_LIB_DIR}/libabsl_*.a")
+
+# --------------------- gRPC Reflection ---------------------
+# Arrow bundles gRPC; find the reflection library
+set(GRPC_REFLECTION_LIB "${ARROW_INSTALL_DIR}/lib/libgrpc++_reflection.a")
+if(NOT EXISTS "${GRPC_REFLECTION_LIB}")
+    # Try alternative path
+    set(GRPC_REFLECTION_LIB "")
+    message(STATUS "gRPC reflection library not found - reflection support disabled")
+else()
+    message(STATUS "Found gRPC reflection library: ${GRPC_REFLECTION_LIB}")
+endif()
+
+# --------------------- gRPC Health Check ---------------------
+set(GRPC_LIB_DIR "${ARROW_INSTALL_DIR}/lib")
+file(GLOB GRPC_LIBRARIES "${GRPC_LIB_DIR}/libgrpc*.a")
+set(GRPC_INCLUDE_DIR "${ARROW_INSTALL_DIR}/include")
 
 # --------------------- SQLite (deprecated) ---------------------
 
@@ -52,9 +76,11 @@ if(BUILD_SQLITE_BACKEND)
     configure_file(third_party/SQLite_CMakeLists.txt.in sqlite/CMakeLists.txt)
     execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" .
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sqlite"
+            COMMAND_ERROR_IS_FATAL ANY
     )
     execute_process(COMMAND "${CMAKE_COMMAND}" --build .
             WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/sqlite"
+            COMMAND_ERROR_IS_FATAL ANY
     )
 
     set(SQLITE_INCLUDE_DIR "${CMAKE_BINARY_DIR}/third_party/sqlite/src/sqlite_project")
@@ -69,9 +95,11 @@ endif()
 configure_file(third_party/DuckDB_CMakeLists.txt.in duckdb/CMakeLists.txt)
 execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" .
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/duckdb"
+        COMMAND_ERROR_IS_FATAL ANY
 )
 execute_process(COMMAND "${CMAKE_COMMAND}" --build .
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/duckdb"
+        COMMAND_ERROR_IS_FATAL ANY
 )
 
 set(DUCKDB_INSTALL_DIR "${CMAKE_BINARY_DIR}/third_party/duckdb")
@@ -114,9 +142,11 @@ endif()
 configure_file(third_party/JWTCPP_CMakeLists.txt.in jwt-cpp/CMakeLists.txt)
 execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" .
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/jwt-cpp"
+        COMMAND_ERROR_IS_FATAL ANY
 )
 execute_process(COMMAND "${CMAKE_COMMAND}" --build .
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/jwt-cpp"
+        COMMAND_ERROR_IS_FATAL ANY
 )
 
 set(JWT_CPP_INCLUDE_DIR "${CMAKE_BINARY_DIR}/third_party/jwt-cpp/include")
@@ -164,6 +194,7 @@ target_include_directories(flightsqlserver PRIVATE
         src/duckdb
         ${DUCKDB_INCLUDE_DIR}
         ${JWT_CPP_INCLUDE_DIR}
+        ${GRPC_INCLUDE_DIR}
 )
 
 if(BUILD_SQLITE_BACKEND)
@@ -182,6 +213,17 @@ target_link_libraries(flightsqlserver
         ${Boost_LIBRARIES}
         "-lresolv"
 )
+
+# Link abseil libraries if found (required by Arrow 23+)
+if(ABSL_LIBRARIES)
+    target_link_libraries(flightsqlserver PRIVATE ${ABSL_LIBRARIES})
+endif()
+
+# Link gRPC reflection if available
+if(GRPC_REFLECTION_LIB)
+    target_link_libraries(flightsqlserver PRIVATE ${GRPC_REFLECTION_LIB})
+    target_compile_definitions(flightsqlserver PRIVATE HAS_GRPC_REFLECTION)
+endif()
 
 if(BUILD_SQLITE_BACKEND)
     target_link_libraries(flightsqlserver PRIVATE sqlite)
@@ -228,6 +270,11 @@ target_link_libraries(flight_sql_client PRIVATE
         "-lresolv"
 )
 
+# Link abseil for client too
+if(ABSL_LIBRARIES)
+    target_link_libraries(flight_sql_client PRIVATE ${ABSL_LIBRARIES})
+endif()
+
 if (APPLE)
     # macOS-specific libraries and options
     target_link_libraries(flight_sql_client PRIVATE "-framework CoreFoundation")
@@ -240,3 +287,9 @@ target_compile_options(flight_sql_client PRIVATE "-static")
 install(TARGETS flight_sql_client
         DESTINATION bin
 )
+
+# ------------ Tests section ------------
+if(BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

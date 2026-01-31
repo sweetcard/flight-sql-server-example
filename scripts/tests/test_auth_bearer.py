@@ -84,6 +84,78 @@ def test_invalid_bearer_rejected():
         client.get_flight_info(descriptor, options)
 
 
+def test_forged_token_rejected():
+    """A forged JWT token (valid structure, wrong signature) should be rejected."""
+    import pyarrow.flight as flight
+    import base64
+    import json
+
+    client = _get_flight_client()
+
+    # Create a valid-looking JWT with wrong signature
+    header = base64.urlsafe_b64encode(
+        json.dumps({"alg": "HS256", "typ": "JWT"}).encode()
+    ).rstrip(b"=")
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"sub": "flight_username", "exp": 9999999999}).encode()
+    ).rstrip(b"=")
+    signature = base64.urlsafe_b64encode(b"forged_signature_data").rstrip(b"=")
+    forged_jwt = header + b"." + payload + b"." + signature
+
+    fake_token = (b"authorization", b"Bearer " + forged_jwt)
+    options = flight.FlightCallOptions(headers=[fake_token])
+
+    sql = "SELECT 1"
+    sql_bytes = sql.encode("utf-8")
+    cmd = b"\x0a" + _encode_varint(len(sql_bytes)) + sql_bytes
+    type_url = b"type.googleapis.com/arrow.flight.protocol.sql.CommandStatementQuery"
+    any_msg = (
+        b"\x0a" + _encode_varint(len(type_url)) + type_url
+        + b"\x12" + _encode_varint(len(cmd)) + cmd
+    )
+
+    descriptor = flight.FlightDescriptor.for_command(any_msg)
+
+    with pytest.raises(flight.FlightUnauthenticatedError):
+        client.get_flight_info(descriptor, options)
+
+
+def test_expired_token_rejected():
+    """An expired JWT token should be rejected."""
+    import pyarrow.flight as flight
+    import base64
+    import json
+
+    client = _get_flight_client()
+
+    # Create a JWT with an expired timestamp (year 2000)
+    header = base64.urlsafe_b64encode(
+        json.dumps({"alg": "HS256", "typ": "JWT"}).encode()
+    ).rstrip(b"=")
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"sub": "flight_username", "exp": 946684800}).encode()
+    ).rstrip(b"=")
+    signature = base64.urlsafe_b64encode(b"expired_signature").rstrip(b"=")
+    expired_jwt = header + b"." + payload + b"." + signature
+
+    fake_token = (b"authorization", b"Bearer " + expired_jwt)
+    options = flight.FlightCallOptions(headers=[fake_token])
+
+    sql = "SELECT 1"
+    sql_bytes = sql.encode("utf-8")
+    cmd = b"\x0a" + _encode_varint(len(sql_bytes)) + sql_bytes
+    type_url = b"type.googleapis.com/arrow.flight.protocol.sql.CommandStatementQuery"
+    any_msg = (
+        b"\x0a" + _encode_varint(len(type_url)) + type_url
+        + b"\x12" + _encode_varint(len(cmd)) + cmd
+    )
+
+    descriptor = flight.FlightDescriptor.for_command(any_msg)
+
+    with pytest.raises(flight.FlightUnauthenticatedError):
+        client.get_flight_info(descriptor, options)
+
+
 def _encode_varint(value):
     """Encode an integer as a protobuf varint."""
     result = b""

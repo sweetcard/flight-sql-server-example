@@ -68,6 +68,9 @@ class DuckDBStatement {
 
   std::shared_ptr<duckdb::PreparedStatement> GetDuckDBStmt() const;
 
+  /// \brief Returns the underlying DuckDB connection.
+  std::shared_ptr<duckdb::Connection> GetConnection() const { return con_; }
+
   /// \brief Executes an UPDATE, INSERT or DELETE statement.
   /// \return              The number of rows changed by execution.
   arrow::Result<int64_t> ExecuteUpdate();

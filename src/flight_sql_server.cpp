@@ -42,7 +42,13 @@ int main(int argc, char **argv) {
              "If not set, we will use env var: 'INIT_SQL_COMMANDS_FILE'.")
             ("mtls-ca-cert-filename,M", po::value<std::string>()->default_value(""),
              "Specify an optional mTLS CA certificate path used to verify clients.  The certificate MUST be in PEM format.")
-            ("print-queries,Q", po::bool_switch()->default_value(false), "Print queries run by clients to stdout");
+            ("print-queries,Q", po::bool_switch()->default_value(false), "Print queries run by clients to stdout")
+            ("readonly", po::bool_switch()->default_value(false),
+             "Open the database in read-only mode. Also controllable via READONLY=1 env var.")
+            ("query-timeout", po::value<int>()->default_value(0),
+             "Query timeout in seconds (0 = no timeout). Also controllable via QUERY_TIMEOUT env var.")
+            ("log-level", po::value<std::string>()->default_value("info"),
+             "Log level: debug, info, warn, error");
 
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
@@ -121,8 +127,31 @@ int main(int argc, char **argv) {
     }
 
     bool print_queries = vm["print-queries"].as<bool>();
+    bool read_only = vm["readonly"].as<bool>();
+    int query_timeout = vm["query-timeout"].as<int>();
+    std::string log_level = vm["log-level"].as<std::string>();
+
+    // Check environment variables for readonly and query-timeout
+    if (!read_only) {
+        auto readonly_env = std::getenv("READONLY");
+        if (readonly_env && std::string(readonly_env) == "1") {
+            read_only = true;
+        }
+    }
+
+    if (query_timeout == 0) {
+        auto timeout_env = std::getenv("QUERY_TIMEOUT");
+        if (timeout_env) {
+            try {
+                query_timeout = std::stoi(std::string(timeout_env));
+            } catch (...) {
+                std::cerr << "Invalid QUERY_TIMEOUT env var value" << std::endl;
+            }
+        }
+    }
 
     return RunFlightSQLServer(backend, database_filename, hostname, port, username, password, secret_key,
                                      tls_cert_path, tls_key_path, mtls_ca_cert_path,
-                                     init_sql_commands, init_sql_commands_file, print_queries);
+                                     init_sql_commands, init_sql_commands_file, print_queries,
+                                     read_only, query_timeout, log_level);
 }

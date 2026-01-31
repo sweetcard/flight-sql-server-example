@@ -26,7 +26,7 @@ namespace duckdbflight {
 
 /// \brief Gets the mapping from SQL info ids to SqlInfoResult instances.
 /// \return the cache.
-SqlInfoResultMap GetSqlInfoResultMap() {
+SqlInfoResultMap GetSqlInfoResultMap(bool read_only) {
   return {
       {SqlInfoOptions::SqlInfo::FLIGHT_SQL_SERVER_NAME,
        SqlInfoResult(std::string("db_name"))},
@@ -34,7 +34,7 @@ SqlInfoResultMap GetSqlInfoResultMap() {
        SqlInfoResult(std::string("duckdb"))},
       {SqlInfoOptions::SqlInfo::FLIGHT_SQL_SERVER_ARROW_VERSION,
        SqlInfoResult(std::string("8.0.0-SNAPSHOT" /* Only an sqlite */))},
-      {SqlInfoOptions::SqlInfo::FLIGHT_SQL_SERVER_READ_ONLY, SqlInfoResult(false)},
+      {SqlInfoOptions::SqlInfo::FLIGHT_SQL_SERVER_READ_ONLY, SqlInfoResult(read_only)},
       {SqlInfoOptions::SqlInfo::FLIGHT_SQL_SERVER_SQL, SqlInfoResult(true)},
       {SqlInfoOptions::SqlInfo::FLIGHT_SQL_SERVER_SUBSTRAIT, SqlInfoResult(true)},
       {SqlInfoOptions::SqlInfo::FLIGHT_SQL_SERVER_TRANSACTION,
@@ -650,7 +650,7 @@ SqlInfoResultMap GetSqlInfoResultMap() {
                  {SqlInfoOptions::SqlSupportsConvert::SQL_CONVERT_INTEGER})}}))}};
 }
 
-}  // namespace sqlite
+}  // namespace duckdbflight
 }  // namespace sql
 }  // namespace flight
 }  // namespace arrow

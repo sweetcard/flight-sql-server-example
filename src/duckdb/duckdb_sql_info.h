@@ -25,10 +25,11 @@ namespace sql {
 namespace duckdbflight {
 
 /// \brief Gets the mapping from SQL info ids to SqlInfoResult instances.
+/// \param read_only Whether the server is in read-only mode.
 /// \return the cache.
-SqlInfoResultMap GetSqlInfoResultMap();
+SqlInfoResultMap GetSqlInfoResultMap(bool read_only = false);
 
-}  // namespace sqlite
+}  // namespace duckdbflight
 }  // namespace sql
 }  // namespace flight
 }  // namespace arrow

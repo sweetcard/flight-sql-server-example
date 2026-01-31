@@ -73,3 +73,13 @@ def test_error_invalid_table(cur):
     with pytest.raises(Exception):
         cur.execute("SELECT * FROM nonexistent_table_xyz")
         cur.fetch_arrow_table()
+
+
+def test_spatial_extension_loaded(cur):
+    """Verify the spatial extension is loaded (supports GeoArrow)."""
+    cur.execute(
+        "SELECT extension_name FROM duckdb_extensions() "
+        "WHERE loaded = true AND extension_name = 'spatial'"
+    )
+    table = cur.fetch_arrow_table()
+    assert table.num_rows > 0, "Spatial extension should be loaded"

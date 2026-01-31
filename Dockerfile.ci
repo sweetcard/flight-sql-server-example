@@ -110,4 +110,9 @@ EXPOSE 31337
 # Run a test to ensure that the server works...
 RUN scripts/test_flight_sql.sh
 
+# New feature env vars (optional, override at runtime)
+ENV READONLY=0
+ENV QUERY_TIMEOUT=0
+ENV LOG_LEVEL=""
+
 ENTRYPOINT ["scripts/start_flight_sql.sh"]

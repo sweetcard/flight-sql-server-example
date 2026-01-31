@@ -36,4 +36,25 @@ then
   PRINT_QUERIES_FLAG="--print-queries"
 fi
 
-exec flight_sql_server --backend="${L_DATABASE_BACKEND}" --database-filename="${L_DATABASE_FILENAME}" ${TLS_ARG} ${PRINT_QUERIES_FLAG}
+# Setup readonly option
+READONLY_FLAG=""
+if [ "${READONLY:-0}" == "1" ]
+then
+  READONLY_FLAG="--readonly"
+fi
+
+# Setup query timeout option
+QUERY_TIMEOUT_FLAG=""
+if [ -n "${QUERY_TIMEOUT}" ] && [ "${QUERY_TIMEOUT}" != "0" ]
+then
+  QUERY_TIMEOUT_FLAG="--query-timeout=${QUERY_TIMEOUT}"
+fi
+
+# Setup log level option
+LOG_LEVEL_FLAG=""
+if [ -n "${LOG_LEVEL}" ]
+then
+  LOG_LEVEL_FLAG="--log-level=${LOG_LEVEL}"
+fi
+
+exec flight_sql_server --backend="${L_DATABASE_BACKEND}" --database-filename="${L_DATABASE_FILENAME}" ${TLS_ARG} ${PRINT_QUERIES_FLAG} ${READONLY_FLAG} ${QUERY_TIMEOUT_FLAG} ${LOG_LEVEL_FLAG}

@@ -23,7 +23,6 @@
 #include <map>
 #include <random>
 #include <sstream>
-#include <iostream>
 #include <mutex>
 #include <future>
 #include <chrono>
@@ -627,7 +626,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                 .prepared_statement_handle = handle};
 
                         if (print_queries_) {
-                            std::cout << "Client running SQL command: \n" << request.query << ";\n" << std::endl;
+                            ARROW_LOG(INFO) << "Client running SQL command: " << request.query;
                         }
 
                         return result;
@@ -930,7 +929,6 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         const int &query_timeout
                 ) {
                     ARROW_LOG(INFO) << "DuckDB version: " << duckdb_library_version();
-                    std::cout << "DuckDB version: " << duckdb_library_version() << std::endl;
 
                     std::shared_ptr<duckdb::DuckDB> db;
                     std::shared_ptr<duckdb::Connection> con;
@@ -939,7 +937,6 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                     if (read_only) {
                         db_config.options.access_mode = duckdb::AccessMode::READ_ONLY;
                         ARROW_LOG(INFO) << "DuckDB read-only mode enabled";
-                        std::cout << "DuckDB read-only mode enabled" << std::endl;
                     }
 
                     db = std::make_shared<duckdb::DuckDB>(path, &db_config);
@@ -947,7 +944,6 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
 
                     if (query_timeout > 0) {
                         ARROW_LOG(INFO) << "Query timeout set to " << query_timeout << " seconds";
-                        std::cout << "Query timeout: " << query_timeout << " seconds" << std::endl;
                     }
 
                     auto impl = std::make_shared<Impl>(db, con, print_queries, query_timeout);

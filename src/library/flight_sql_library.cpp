@@ -3,7 +3,6 @@
 #include <cstdlib>
 #include <csignal>
 #include <iomanip>
-#include <iostream>
 #include <filesystem>
 #include <regex>
 #include <vector>
@@ -64,13 +63,10 @@ void PrintSystemInfo() {
     if (uname(&sys_info) == 0) {
         ARROW_LOG(INFO) << "System: " << sys_info.sysname << " " << sys_info.release
                         << " " << sys_info.machine;
-        std::cout << "System: " << sys_info.sysname << " " << sys_info.release
-                  << " " << sys_info.machine << std::endl;
     }
 
     unsigned int cpu_count = std::thread::hardware_concurrency();
     ARROW_LOG(INFO) << "CPU cores: " << cpu_count;
-    std::cout << "CPU cores: " << cpu_count << std::endl;
 
 #ifdef __APPLE__
     int64_t memsize;
@@ -78,7 +74,6 @@ void PrintSystemInfo() {
     if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
         double gb = static_cast<double>(memsize) / (1024.0 * 1024.0 * 1024.0);
         ARROW_LOG(INFO) << "Total memory: " << std::fixed << std::setprecision(1) << gb << " GB";
-        std::cout << "Total memory: " << std::fixed << std::setprecision(1) << gb << " GB" << std::endl;
     }
 #endif
 #ifdef __linux__
@@ -86,7 +81,6 @@ void PrintSystemInfo() {
     if (sysinfo(&si) == 0) {
         double gb = static_cast<double>(si.totalram) * si.mem_unit / (1024.0 * 1024.0 * 1024.0);
         ARROW_LOG(INFO) << "Total memory: " << std::fixed << std::setprecision(1) << gb << " GB";
-        std::cout << "Total memory: " << std::fixed << std::setprecision(1) << gb << " GB" << std::endl;
     }
 #endif
 }
@@ -130,7 +124,6 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
                                   hostname, port));
 
     ARROW_LOG(INFO) << "Apache Arrow version: " << ARROW_VERSION_STRING;
-    std::cout << "Apache Arrow version: " << ARROW_VERSION_STRING << std::endl;
 
     arrow::flight::FlightServerOptions options(location);
 
@@ -139,7 +132,6 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
                                                                                      &options.tls_certificates));
     } else {
         ARROW_LOG(WARNING) << "TLS is disabled for the Flight SQL server - this is insecure.";
-        std::cout << "WARNING - TLS is disabled for the Flight SQL server - this is insecure." << std::endl;
     }
 
     // Setup authentication middleware (using the same TLS certificate keypair)
@@ -154,7 +146,6 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
 
     if (!mtls_ca_cert_path.empty()) {
         ARROW_LOG(INFO) << "Using mTLS CA certificate: " << mtls_ca_cert_path;
-        std::cout << "Using mTLS CA certificate: " << mtls_ca_cert_path << std::endl;
         ARROW_CHECK_OK(arrow::flight::SecurityUtilities::FlightServerMtlsCACertificate(mtls_ca_cert_path,
                                                                                        &options.root_certificates));
         options.verify_client = true;
@@ -164,7 +155,6 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
     // Enable gRPC server reflection for service discovery
     grpc::reflection::InitProtoReflectionServerBuilderPlugin();
     ARROW_LOG(INFO) << "gRPC server reflection enabled";
-    std::cout << "gRPC server reflection enabled" << std::endl;
 #endif
 
     std::shared_ptr<arrow::flight::sql::FlightSqlServerBase> server = nullptr;
@@ -172,8 +162,8 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
     std::string db_type = "";
     if (backend == BackendType::sqlite) {
 #ifdef BUILD_SQLITE_BACKEND
-        std::cerr << "WARNING: SQLite backend is deprecated and will be removed in a future release. "
-                  << "Please migrate to DuckDB backend." << std::endl;
+        ARROW_LOG(WARNING) << "SQLite backend is deprecated and will be removed in a future release. "
+                          << "Please migrate to DuckDB backend.";
         db_type = "SQLite";
         std::shared_ptr<arrow::flight::sql::sqlite::SQLiteFlightSqlServer> sqlite_server = nullptr;
         ARROW_ASSIGN_OR_RAISE(sqlite_server,
@@ -210,19 +200,14 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
     }
 
     ARROW_LOG(INFO) << "Using database file: " << database_filename;
-    std::cout << "Using database file: " << database_filename << std::endl;
-
     ARROW_LOG(INFO) << "Print Queries option is set to: " << std::boolalpha << print_queries;
-    std::cout << "Print Queries option is set to: " << std::boolalpha << print_queries << std::endl;
 
     if (read_only) {
         ARROW_LOG(INFO) << "Read-only mode: enabled";
-        std::cout << "Read-only mode: enabled" << std::endl;
     }
 
     if (query_timeout > 0) {
         ARROW_LOG(INFO) << "Query timeout: " << query_timeout << " seconds";
-        std::cout << "Query timeout: " << query_timeout << " seconds" << std::endl;
     }
 
     if (server != nullptr) {
@@ -234,8 +219,6 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
         ARROW_LOG(INFO) << "Apache Arrow Flight SQL server version: " << FLIGHT_SQL_SERVER_VERSION
                         << " - with engine: " << db_type
                         << " - will listen on " << server->location().ToString();
-        std::cout << "Apache Arrow Flight SQL server version: " << FLIGHT_SQL_SERVER_VERSION << " - with engine: " << db_type << " - will listen on "
-                  << server->location().ToString() << std::endl;
 
         return server;
     } else {
@@ -394,13 +377,11 @@ int RunFlightSQLServer(
     if (create_server_result.ok()) {
         auto server_ptr = create_server_result.ValueOrDie();
         ARROW_LOG(INFO) << "Flight SQL server - started";
-        std::cout << "Flight SQL server - started" << std::endl;
         ARROW_CHECK_OK(server_ptr->Serve());
         return EXIT_SUCCESS;
     } else {
         // Handle the error
         ARROW_LOG(ERROR) << "Error: " << create_server_result.status().ToString();
-        std::cerr << "Error: " << create_server_result.status().ToString() << std::endl;
         return EXIT_FAILURE;
     }
 }

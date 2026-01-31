@@ -2,6 +2,7 @@
 // Created by Philip Moore on 11/14/22.
 //
 #include "include/flight_sql_security.h"
+#include <arrow/util/logging.h>
 
 namespace fs = std::filesystem;
 
@@ -19,8 +20,8 @@ namespace arrow {
         Status SecurityUtilities::FlightServerTlsCertificates(const fs::path &cert_path,
                                                               const fs::path &key_path,
                                                               std::vector<CertKeyPair> *out) {
-            std::cout << "Using TLS Cert file: " << cert_path << std::endl;
-            std::cout << "Using TLS Key file: " << key_path << std::endl;
+            ARROW_LOG(INFO) << "Using TLS Cert file: " << cert_path.string();
+            ARROW_LOG(INFO) << "Using TLS Key file: " << key_path.string();
 
             *out = std::vector<CertKeyPair>();
             try {
@@ -216,7 +217,7 @@ namespace arrow {
                 return true;
             }
             catch (const std::exception &e) {
-                std::cout << "Bearer Token verification failed with exception: " << e.what() << std::endl;
+                ARROW_LOG(WARNING) << "Bearer Token verification failed: " << e.what();
                 return false;
             }
         }

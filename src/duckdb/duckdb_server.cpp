@@ -470,6 +470,11 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             const ServerCallContext &context, const StatementQuery &command,
                             const FlightDescriptor &descriptor) {
                         const std::string &query = command.query;
+
+                        if (print_queries_) {
+                            ARROW_LOG(INFO) << "Client executing query: " << query;
+                        }
+
                         ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(command.transaction_id))
 
                         std::shared_ptr<Schema> schema;
@@ -755,6 +760,11 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                     arrow::Result<int64_t> DoPutCommandStatementUpdate(const ServerCallContext &context,
                                                                        const StatementUpdate &command) {
                         const std::string &sql = command.query;
+
+                        if (print_queries_) {
+                            ARROW_LOG(INFO) << "Client executing update: " << sql;
+                        }
+
                         ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(command.transaction_id))
                         ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(db, sql))
                         return statement->ExecuteUpdate();

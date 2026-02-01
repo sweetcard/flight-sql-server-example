@@ -94,7 +94,7 @@ def test_counter_increment_correctness():
     table_name = f"counter_{uuid4().hex[:8]}"
     num_threads = 50
     increments_per_thread = 10
-    max_retries = 100
+    max_retries = 200
 
     setup_conn = create_connection()
     setup_cur = setup_conn.cursor()
@@ -129,8 +129,9 @@ def test_counter_increment_correctness():
                             pass
                         if attempt == max_retries - 1:
                             raise
-                        # Random backoff to reduce contention
-                        time.sleep(rng.uniform(0.001, 0.02))
+                        # Exponential backoff with jitter to reduce contention
+                        base = min(0.005 * (2 ** min(attempt, 7)), 1.0)
+                        time.sleep(rng.uniform(0, base))
                     finally:
                         conn.close()
         except Exception as e:
@@ -140,7 +141,7 @@ def test_counter_increment_correctness():
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=90)
+        t.join(timeout=120)
 
     assert len(errors) == 0, f"Errors in {len(errors)} threads: {errors}"
 

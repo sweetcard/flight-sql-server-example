@@ -169,7 +169,7 @@ namespace arrow {
                         int param_idx = 1;
 
                         table_query
-                                << "SELECT table_catalog as catalog_name, table_schema as schema_name, table_name, "
+                                << "SELECT table_catalog as catalog_name, table_schema as db_schema_name, table_name, "
                                    "table_type FROM information_schema.tables where 1=1";
 
                         if (command.catalog.has_value()) {
@@ -256,7 +256,7 @@ namespace arrow {
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoForCommand(
                             const FlightDescriptor &descriptor, const std::shared_ptr<Schema> &schema) {
                         std::vector<FlightEndpoint> endpoints{FlightEndpoint{{descriptor.cmd},
-                                                                             {}}};
+                                                                             {}, std::nullopt, ""}};
                         ARROW_ASSIGN_OR_RAISE(auto result,
                                               FlightInfo::Make(*schema, descriptor, endpoints, -1, -1))
 
@@ -489,7 +489,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
 
                         ARROW_ASSIGN_OR_RAISE(auto ticket,
                                               EncodeTransactionQuery(query, command.transaction_id))
-                        std::vector<FlightEndpoint> endpoints{FlightEndpoint{std::move(ticket), {}}};
+                        std::vector<FlightEndpoint> endpoints{FlightEndpoint{std::move(ticket), {}, std::nullopt, ""}};
                         ARROW_ASSIGN_OR_RAISE(auto result,
                                               FlightInfo::Make(*schema, descriptor, endpoints, -1, -1))
                         return std::make_unique<FlightInfo>(result);
@@ -774,7 +774,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             const ServerCallContext &context, const GetTables &command,
                             const FlightDescriptor &descriptor) {
                         std::vector<FlightEndpoint> endpoints{FlightEndpoint{{descriptor.cmd},
-                                                                             {}}};
+                                                                             {}, std::nullopt, ""}};
 
                         bool include_schema = command.include_schema;
 

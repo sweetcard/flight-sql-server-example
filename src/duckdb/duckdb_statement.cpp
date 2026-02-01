@@ -46,7 +46,7 @@ namespace arrow {
                             uint8_t width = 0;
                             uint8_t scale = 0;
                             bool dec_properties = duckdb_type.GetDecimalProperties(width, scale);
-                            return decimal(scale, width);
+                            return decimal128(scale, width);
                         }
                         case duckdb::LogicalTypeId::FLOAT:
                             return float32();

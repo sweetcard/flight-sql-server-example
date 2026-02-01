@@ -63,7 +63,7 @@ namespace arrow {
                                               const std::string &password,
                                               const std::string &secret_key);
 
-            Status StartCall(const CallInfo &info, const CallHeaders &incoming_headers,
+            Status StartCall(const CallInfo &info, const ServerCallContext &context,
                              std::shared_ptr<ServerMiddleware> *middleware) override;
 
         private:
@@ -85,7 +85,7 @@ namespace arrow {
         public:
             explicit BearerAuthServerMiddlewareFactory(const std::string &secret_key);
 
-            Status StartCall(const CallInfo &info, const CallHeaders &incoming_headers,
+            Status StartCall(const CallInfo &info, const ServerCallContext &context,
                              std::shared_ptr<ServerMiddleware> *middleware) override;
 
         private:

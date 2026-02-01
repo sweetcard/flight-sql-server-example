@@ -140,8 +140,9 @@ namespace arrow {
                                                                              const std::string &secret_key)
                 : username_(username), password_(password), secret_key_(secret_key) {}
 
-        Status HeaderAuthServerMiddlewareFactory::StartCall(const CallInfo &info, const CallHeaders &incoming_headers,
+        Status HeaderAuthServerMiddlewareFactory::StartCall(const CallInfo &info, const ServerCallContext &context,
                                                             std::shared_ptr<ServerMiddleware> *middleware) {
+            const CallHeaders &incoming_headers = context.incoming_headers();
 
             std::string auth_header_type;
             ARROW_RETURN_NOT_OK(SecurityUtilities::GetAuthHeaderType(incoming_headers, &auth_header_type));
@@ -175,8 +176,9 @@ namespace arrow {
         BearerAuthServerMiddlewareFactory::BearerAuthServerMiddlewareFactory(const std::string &secret_key
         ) : secret_key_(secret_key) {}
 
-        Status BearerAuthServerMiddlewareFactory::StartCall(const CallInfo &info, const CallHeaders &incoming_headers,
+        Status BearerAuthServerMiddlewareFactory::StartCall(const CallInfo &info, const ServerCallContext &context,
                                                             std::shared_ptr<ServerMiddleware> *middleware) {
+            const CallHeaders &incoming_headers = context.incoming_headers();
 
             auto iter_pair = incoming_headers.equal_range(kAuthHeader);
             if (iter_pair.first == iter_pair.second) {

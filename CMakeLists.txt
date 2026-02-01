@@ -3,6 +3,11 @@ project(flight_sql)
 
 set(CMAKE_CXX_STANDARD 17)
 
+# Default to Release if no build type specified (Arrow 23 requires a non-empty build type)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 option(BUILD_SQLITE_BACKEND "Build SQLite backend (deprecated)" OFF)
 option(BUILD_TESTS "Build C++ integration tests" OFF)
 
@@ -32,12 +37,18 @@ configure_file(
 
 # --------------------- Arrow ---------------------
 configure_file(third_party/Arrow_CMakeLists.txt.in arrow/CMakeLists.txt)
-execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" .
+execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" . -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/arrow"
         COMMAND_ERROR_IS_FATAL ANY
 )
 execute_process(COMMAND "${CMAKE_COMMAND}" --build .
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/arrow"
+        COMMAND_ERROR_IS_FATAL ANY
+)
+
+# Arrow 23 doesn't build grpc++_reflection by default, but we need it
+execute_process(COMMAND "${CMAKE_COMMAND}" --build . --target grpc++_reflection
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/third_party/src/arrow_project-build"
         COMMAND_ERROR_IS_FATAL ANY
 )
 
@@ -48,15 +59,27 @@ find_package(ArrowFlight REQUIRED PATHS ${ARROW_INSTALL_DIR} NO_DEFAULT_PATH)
 find_package(ArrowFlightSql REQUIRED PATHS ${ARROW_INSTALL_DIR} NO_DEFAULT_PATH)
 
 # --------------------- Abseil (bundled with Arrow) ---------------------
-# Arrow 23 bundles abseil but may not export all targets; find them from Arrow's install
-set(ABSL_LIB_DIR "${ARROW_INSTALL_DIR}/lib")
-file(GLOB ABSL_LIBRARIES "${ABSL_LIB_DIR}/libabsl_*.a")
+# Arrow 23's bundled_dependencies archive doesn't include all abseil symbols.
+# We need to link the abseil libraries that Arrow built separately.
+# On Linux, abseil libraries have circular dependencies, so we use link groups.
+set(ABSL_BUILD_DIR "${CMAKE_BINARY_DIR}/third_party/src/arrow_project-build/_deps/absl-build")
+file(GLOB_RECURSE ABSL_LIBRARIES "${ABSL_BUILD_DIR}/absl/*.a")
+
+add_library(arrow_absl INTERFACE)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Use linker groups to handle circular dependencies in abseil
+    target_link_libraries(arrow_absl INTERFACE
+            -Wl,--start-group ${ABSL_LIBRARIES} -Wl,--end-group
+    )
+else()
+    target_link_libraries(arrow_absl INTERFACE ${ABSL_LIBRARIES})
+endif()
 
 # --------------------- gRPC Reflection ---------------------
-# Arrow bundles gRPC; find the reflection library
-set(GRPC_REFLECTION_LIB "${ARROW_INSTALL_DIR}/lib/libgrpc++_reflection.a")
+# Arrow 23 uses FetchContent internally; gRPC libs are in the build dir
+set(ARROW_BUILD_DIR "${CMAKE_BINARY_DIR}/third_party/src/arrow_project-build")
+set(GRPC_REFLECTION_LIB "${ARROW_BUILD_DIR}/_deps/grpc-build/libgrpc++_reflection.a")
 if(NOT EXISTS "${GRPC_REFLECTION_LIB}")
-    # Try alternative path
     set(GRPC_REFLECTION_LIB "")
     message(STATUS "gRPC reflection library not found - reflection support disabled")
 else()
@@ -66,7 +89,9 @@ endif()
 # --------------------- gRPC Health Check ---------------------
 set(GRPC_LIB_DIR "${ARROW_INSTALL_DIR}/lib")
 file(GLOB GRPC_LIBRARIES "${GRPC_LIB_DIR}/libgrpc*.a")
-set(GRPC_INCLUDE_DIR "${ARROW_INSTALL_DIR}/include")
+# Arrow 23 doesn't install gRPC headers to its install dir; use FetchContent source dirs
+set(GRPC_INCLUDE_DIR "${ARROW_BUILD_DIR}/_deps/grpc-src/include")
+set(PROTOBUF_INCLUDE_DIR "${ARROW_BUILD_DIR}/_deps/protobuf-src/src")
 
 # --------------------- SQLite (deprecated) ---------------------
 
@@ -93,7 +118,7 @@ endif()
 # --------------------- DuckDB ---------------------
 
 configure_file(third_party/DuckDB_CMakeLists.txt.in duckdb/CMakeLists.txt)
-execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" .
+execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" . -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/duckdb"
         COMMAND_ERROR_IS_FATAL ANY
 )
@@ -140,7 +165,7 @@ endif()
 # --------------------- JWT-CPP ---------------------
 
 configure_file(third_party/JWTCPP_CMakeLists.txt.in jwt-cpp/CMakeLists.txt)
-execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" .
+execute_process(COMMAND "${CMAKE_COMMAND}" -G "${CMAKE_GENERATOR}" . -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
         WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/jwt-cpp"
         COMMAND_ERROR_IS_FATAL ANY
 )
@@ -195,6 +220,7 @@ target_include_directories(flightsqlserver PRIVATE
         ${DUCKDB_INCLUDE_DIR}
         ${JWT_CPP_INCLUDE_DIR}
         ${GRPC_INCLUDE_DIR}
+        ${PROTOBUF_INCLUDE_DIR}
 )
 
 if(BUILD_SQLITE_BACKEND)
@@ -214,10 +240,8 @@ target_link_libraries(flightsqlserver
         "-lresolv"
 )
 
-# Link abseil libraries if found (required by Arrow 23+)
-if(ABSL_LIBRARIES)
-    target_link_libraries(flightsqlserver PRIVATE ${ABSL_LIBRARIES})
-endif()
+# Link abseil libraries (required by Arrow 23+)
+target_link_libraries(flightsqlserver PRIVATE arrow_absl)
 
 # Link gRPC reflection if available
 if(GRPC_REFLECTION_LIB)
@@ -263,6 +287,12 @@ add_executable(flight_sql_client
         src/flight_sql_client.cpp
 )
 
+# gflags for flight_sql_client CLI
+find_package(gflags QUIET)
+if(NOT gflags_FOUND)
+    find_library(GFLAGS_LIBRARY gflags)
+endif()
+
 target_link_libraries(flight_sql_client PRIVATE
         Threads::Threads
         ArrowFlightSql::arrow_flight_sql_static
@@ -270,10 +300,16 @@ target_link_libraries(flight_sql_client PRIVATE
         "-lresolv"
 )
 
-# Link abseil for client too
-if(ABSL_LIBRARIES)
-    target_link_libraries(flight_sql_client PRIVATE ${ABSL_LIBRARIES})
+if(gflags_FOUND)
+    target_link_libraries(flight_sql_client PRIVATE gflags)
+elseif(GFLAGS_LIBRARY)
+    target_link_libraries(flight_sql_client PRIVATE ${GFLAGS_LIBRARY})
+else()
+    message(WARNING "gflags not found - flight_sql_client may fail to link")
 endif()
+
+# Link abseil for client too
+target_link_libraries(flight_sql_client PRIVATE arrow_absl)
 
 if (APPLE)
     # macOS-specific libraries and options

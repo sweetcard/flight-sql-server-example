@@ -40,6 +40,7 @@ DuckDBStatementBatchReader::DuckDBStatementBatchReader(
     std::shared_ptr<DuckDBStatement> statement, std::shared_ptr<Schema> schema)
     : statement_(std::move(statement)),
       schema_(std::move(schema)),
+      query_done_(nullptr),
       rc_(DuckDBSuccess),
       already_executed_(false),
       results_read_(false) {}
@@ -63,15 +64,45 @@ DuckDBStatementBatchReader::Create(const std::shared_ptr<DuckDBStatement>& state
   return result;
 }
 
+void DuckDBStatementBatchReader::SetQueryDone(
+    std::shared_ptr<std::atomic<bool>> flag) {
+  query_done_ = std::move(flag);
+}
+
 Status DuckDBStatementBatchReader::ReadNext(std::shared_ptr<RecordBatch>* out) {
 
   if (!already_executed_) {
     if (!statement_->IsDirectQuery()) {
-      ARROW_ASSIGN_OR_RAISE(rc_, statement_->Execute());
+      auto execute_result = statement_->Execute();
+      if (!execute_result.ok()) {
+        if (query_done_) query_done_->store(true, std::memory_order_relaxed);
+        return execute_result.status();
+      }
+      rc_ = std::move(execute_result).ValueUnsafe();
     }
     already_executed_ = true;
   }
-  ARROW_ASSIGN_OR_RAISE(*out, statement_->FetchResult());
+
+  auto fetch_result = statement_->FetchResult();
+  if (!fetch_result.ok()) {
+    if (query_done_) query_done_->store(true, std::memory_order_relaxed);
+    return fetch_result.status();
+  }
+  *out = std::move(fetch_result).ValueUnsafe();
+
+  // Signal query done when there are no more results
+  if (*out == nullptr) {
+    if (query_done_) query_done_->store(true, std::memory_order_relaxed);
+  }
+
+  // Re-stamp the batch with the declared schema to ensure field names and
+  // nullability flags match what Arrow Flight SQL expects (e.g. for metadata
+  // endpoints like GetTables/GetTableTypes where DuckDB's schema from
+  // information_schema may differ in nullability or field naming).
+  if (*out != nullptr && schema_ != nullptr &&
+      !(*out)->schema()->Equals(*schema_, /*check_metadata=*/false)) {
+    *out = RecordBatch::Make(schema_, (*out)->num_rows(), (*out)->columns());
+  }
 
   return Status::OK();
 }

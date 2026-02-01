@@ -18,6 +18,7 @@
 #pragma once
 
 #include <duckdb.hpp>
+#include <atomic>
 #include <memory>
 #include <arrow/record_batch.h>
 #include "duckdb_statement.h"
@@ -47,9 +48,15 @@ class DuckDBStatementBatchReader : public RecordBatchReader {
 
   Status ReadNext(std::shared_ptr<RecordBatch>* out) override;
 
+  /// \brief Set a shared flag that will be set to true when the query finishes
+  ///        (all results consumed or error). Used by timeout threads to know
+  ///        when the query is done so they can exit early.
+  void SetQueryDone(std::shared_ptr<std::atomic<bool>> flag);
+
  private:
   std::shared_ptr<DuckDBStatement> statement_;
   std::shared_ptr<Schema> schema_;
+  std::shared_ptr<std::atomic<bool>> query_done_;
   int rc_;
   bool already_executed_;
   bool results_read_;

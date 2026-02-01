@@ -536,7 +536,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
-                        query_done->store(true, std::memory_order_relaxed);
+                        reader->SetQueryDone(query_done);
 
                         return std::make_unique<RecordBatchStream>(reader);
                     }
@@ -706,7 +706,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
-                        query_done->store(true, std::memory_order_relaxed);
+                        reader->SetQueryDone(query_done);
 
                         return std::make_unique<RecordBatchStream>(reader);
                     }

@@ -105,11 +105,9 @@ RUN duckdb -c " \
     INSTALL iceberg; \
     INSTALL icu; \
     INSTALL json; \
-    INSTALL spatial; \
     INSTALL fts; \
     INSTALL inet; \
     INSTALL excel; \
-    INSTALL delta; \
     "
 
 EXPOSE 31337

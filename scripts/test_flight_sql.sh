@@ -53,7 +53,6 @@ if [ ${RC} -eq 0 ]; then
         tests/test_readonly.py \
         tests/test_query_timeout.py \
         tests/test_automated_verification.py \
-        tests/test_geoarrow.py \
         -v --timeout=120 --tb=short
     RC=$?
 fi

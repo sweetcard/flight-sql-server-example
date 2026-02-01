@@ -70,22 +70,6 @@ def test_duckdb_extensions_loaded():
         conn.close()
 
 
-def test_spatial_extension_loaded():
-    """Verify the spatial extension is loaded."""
-    conn = create_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT extension_name FROM duckdb_extensions() "
-            "WHERE extension_name = 'spatial' AND loaded = true"
-        )
-        table = cur.fetch_arrow_table()
-        assert table.num_rows > 0, "Spatial extension should be loaded"
-        cur.close()
-    finally:
-        conn.close()
-
-
 def test_health_check_serving():
     """Health check: server responds to a simple query (SELECT 1)."""
     conn = create_connection()

@@ -13,7 +13,8 @@ PROJECT_DIR="${SCRIPT_DIR}/.."
 source "${PROJECT_DIR}/versions.env"
 
 # Defaults (overridable via environment variables)
-REGISTRY="${REGISTRY:-192.168.0.216:8080/rockettable/feibiao-sc-engine}"
+REGISTRY="${REGISTRY:-192.168.0.216:8080/rockettable}"
+IMAGE_NAME="${IMAGE_NAME:-feibiao-sc-engine}"
 IMAGE_TAG="${IMAGE_TAG:-${PROJECT_VERSION}}"
 DOCKERFILE="Dockerfile-stage"
 BUILDER_NAME="localbuilder"
@@ -49,8 +50,12 @@ Options:
   -h, --help  Show this help message
 
 Environment variables:
-  REGISTRY    Override default registry (default: 192.168.0.216:8080/rockettable/feibiao-sc-engine)
+  REGISTRY    Override registry prefix (default: 192.168.0.216:8080/rockettable)
+  IMAGE_NAME  Override image name (default: feibiao-sc-engine)
   IMAGE_TAG   Override image tag (default: \${PROJECT_VERSION} from versions.env)
+
+Note: 'local' mode tags as IMAGE_NAME:TAG only (no registry prefix),
+      to avoid overwriting remote multi-arch images with a local single-arch build.
 
 Available Dockerfiles:
   Dockerfile            Standard image (Python, TLS tools, sample data)
@@ -66,7 +71,7 @@ Examples:
   $(basename "$0") local -f Dockerfile      # local build with standard Dockerfile
   $(basename "$0") push -f Dockerfile.ci    # push using CI Dockerfile
   $(basename "$0") --dry-run push           # show command without executing
-  REGISTRY=ghcr.io/myorg/myimage IMAGE_TAG=latest $(basename "$0") push
+  REGISTRY=ghcr.io/myorg IMAGE_NAME=myimage IMAGE_TAG=latest $(basename "$0") push
 EOF
 }
 
@@ -151,7 +156,12 @@ ensure_builder() {
 # ============================================================================
 # Build
 # ============================================================================
-IMAGE="${REGISTRY}:${IMAGE_TAG}"
+# local mode: tag without registry to avoid overwriting remote multi-arch images
+if [[ "${MODE}" == "local" ]]; then
+    IMAGE="${IMAGE_NAME}:${IMAGE_TAG}"
+else
+    IMAGE="${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+fi
 
 log_info "Mode:       ${MODE}"
 log_info "Dockerfile: ${DOCKERFILE}"

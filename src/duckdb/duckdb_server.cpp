@@ -203,9 +203,11 @@ namespace arrow {
                         return {table_query.str(), std::move(params)};
                     }
 
-                    Status
-                    SetParametersOnDuckDBStatement(std::shared_ptr<DuckDBStatement> stmt, FlightMessageReader *reader) {
-                        stmt->bind_parameters.clear();
+                    // Read parameter values from a Flight stream into a local vector.
+                    // Decoupled from statement mutation to allow lock-protected assignment.
+                    arrow::Result<duckdb::vector<duckdb::Value>>
+                    ReadParametersFromStream(FlightMessageReader *reader) {
+                        duckdb::vector<duckdb::Value> params;
                         while (true) {
                             ARROW_ASSIGN_OR_RAISE(FlightStreamChunk chunk, reader->Next())
                             const std::shared_ptr<RecordBatch> &record_batch = chunk.data;
@@ -219,12 +221,12 @@ namespace arrow {
                                     const std::shared_ptr<Array> &column = record_batch->column(column_index);
                                     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<Scalar> scalar, column->GetScalar(row_index))
 
-                                    stmt->bind_parameters.push_back(ArrowScalarToDuckDBValue(scalar));
+                                    params.push_back(ArrowScalarToDuckDBValue(scalar));
                                 }
                             }
                         }
 
-                        return Status::OK();
+                        return params;
                     }
 
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetDuckDBQuery(
@@ -384,7 +386,11 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                     std::shared_ptr<duckdb::DuckDB> db_instance_;
                     std::shared_ptr<duckdb::Connection> db_conn_;
                     bool print_queries_;
-                    std::map<std::string, std::shared_ptr<DuckDBStatement>> prepared_statements_;
+                    struct PreparedStatementEntry {
+                        std::shared_ptr<DuckDBStatement> statement;
+                        std::string transaction_id;
+                    };
+                    std::map<std::string, PreparedStatementEntry> prepared_statements_;
                     std::unordered_map<std::string, std::shared_ptr<duckdb::Connection>> open_transactions_;
                     std::mutex prepared_statements_mutex_;
                     std::mutex transactions_mutex_;
@@ -396,7 +402,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         if (search == prepared_statements_.end()) {
                             return Status::KeyError("Prepared statement not found");
                         }
-                        return search->second;
+                        return search->second.statement;
                     }
 
                     arrow::Result<std::shared_ptr<duckdb::Connection>>
@@ -602,7 +608,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         const std::string handle = GenerateRandomString();
                         {
                             std::lock_guard<std::mutex> guard(prepared_statements_mutex_);
-                            prepared_statements_[handle] = statement;
+                            prepared_statements_[handle] = {statement, request.transaction_id};
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto dataset_schema, statement->GetSchema())
@@ -664,7 +670,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             if (search == prepared_statements_.end()) {
                                 return Status::Invalid("Prepared statement not found");
                             }
-                            statement = search->second;
+                            statement = search->second.statement;
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto schema, statement->GetSchema())
@@ -674,11 +680,12 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
 
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetPreparedStatement(
                             const ServerCallContext &context, const PreparedStatementQuery &command) {
-                        // Clone the statement's SQL and parameters under the lock,
-                        // then create a fresh statement for execution to avoid
-                        // concurrent access to shared mutable state (C05 fix).
+                        // Clone the statement's SQL, parameters, and transaction context
+                        // under the lock, then create a fresh statement for execution
+                        // to avoid concurrent access to shared mutable state (C05 fix).
                         std::string sql;
                         duckdb::vector<duckdb::Value> params;
+                        std::string txn_id;
                         {
                             std::scoped_lock guard(prepared_statements_mutex_);
                             const std::string &prepared_statement_handle = command.prepared_statement_handle;
@@ -686,13 +693,15 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             if (search == prepared_statements_.end()) {
                                 return Status::Invalid("Prepared statement not found");
                             }
-                            auto &orig = search->second;
-                            sql = orig->GetDuckDBStmt()->query;
-                            params = orig->bind_parameters;
+                            auto &entry = search->second;
+                            sql = entry.statement->GetDuckDBStmt()->query;
+                            params = entry.statement->bind_parameters;
+                            txn_id = entry.transaction_id;
                         }
 
-                        // Create a fresh connection and statement for this execution
-                        auto exec_conn = CreateConnection();
+                        // Use the original transaction connection if within a transaction,
+                        // otherwise create a fresh autocommit connection.
+                        ARROW_ASSIGN_OR_RAISE(auto exec_conn, GetConnection(txn_id));
                         ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(exec_conn, sql))
                         statement->bind_parameters = std::move(params);
 
@@ -728,11 +737,19 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                                        FlightMessageReader *reader,
                                                        FlightMetadataWriter *writer) {
                         const std::string &prepared_statement_handle = command.prepared_statement_handle;
-                        ARROW_ASSIGN_OR_RAISE(
-                                auto statement,
-                                GetStatementByHandle(prepared_statement_handle))
 
-                        ARROW_RETURN_NOT_OK(SetParametersOnDuckDBStatement(statement, reader));
+                        // Read parameters from client stream without holding any lock
+                        ARROW_ASSIGN_OR_RAISE(auto params, ReadParametersFromStream(reader));
+
+                        // Assign parameters under lock to prevent concurrent write races
+                        {
+                            std::scoped_lock guard(prepared_statements_mutex_);
+                            auto search = prepared_statements_.find(prepared_statement_handle);
+                            if (search == prepared_statements_.end()) {
+                                return Status::KeyError("Prepared statement not found");
+                            }
+                            search->second.statement->bind_parameters = std::move(params);
+                        }
 
                         return Status::OK();
                     }
@@ -741,11 +758,28 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             const ServerCallContext &context, const PreparedStatementUpdate &command,
                             FlightMessageReader *reader) {
                         const std::string &prepared_statement_handle = command.prepared_statement_handle;
-                        ARROW_ASSIGN_OR_RAISE(
-                                auto statement,
-                                GetStatementByHandle(prepared_statement_handle))
 
-                        ARROW_RETURN_NOT_OK(SetParametersOnDuckDBStatement(statement, reader));
+                        // Read parameters from client stream without holding any lock
+                        ARROW_ASSIGN_OR_RAISE(auto params, ReadParametersFromStream(reader));
+
+                        // Clone SQL and transaction context under lock, then execute
+                        // on a fresh statement to avoid concurrent mutation (C05 pattern).
+                        std::string sql;
+                        std::string txn_id;
+                        {
+                            std::scoped_lock guard(prepared_statements_mutex_);
+                            auto search = prepared_statements_.find(prepared_statement_handle);
+                            if (search == prepared_statements_.end()) {
+                                return Status::KeyError("Prepared statement not found");
+                            }
+                            auto &entry = search->second;
+                            sql = entry.statement->GetDuckDBStmt()->query;
+                            txn_id = entry.transaction_id;
+                        }
+
+                        ARROW_ASSIGN_OR_RAISE(auto exec_conn, GetConnection(txn_id));
+                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(exec_conn, sql))
+                        statement->bind_parameters = std::move(params);
 
                         return statement->ExecuteUpdate();
                     }

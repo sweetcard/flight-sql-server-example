@@ -1,9 +1,59 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
+**最后更新：** 2026-02-14（专家审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
+**审核状态：** 5 维专家审核完成（DuckDB/OLAP、分布式系统、K8s/基础设施、安全架构、Flight SQL 协议）
+
+---
+
+## 〇、专家审核摘要
+
+### 审核维度与结论
+
+本方案经过 5 个维度的专家审核，共发现约 50 项问题，按严重度分类如下：
+
+| 维度 | 审核专家 | CRITICAL | HIGH | MEDIUM | LOW |
+|------|---------|----------|------|--------|-----|
+| DuckDB/OLAP 引擎 | DuckDB 专家 | 1 | 4 | 3 | 2 |
+| 分布式系统 | 分布式系统专家 | 2 | 2 | 3 | 2 |
+| K8s/基础设施 | K8s 专家 | 1 | 4 | 3 | 3 |
+| 安全架构 | 安全架构师 | 2 | 3 | 3 | 2 |
+| Flight SQL 协议 | 协议专家 | 1 | 1 | 3 | 2 |
+| **合计** | | **7** | **14** | **15** | **11** |
+
+### CRITICAL 问题清单（必须在生产上线前解决）
+
+| 编号 | 问题 | 来源 | 影响 | 修复要点 |
+|------|------|------|------|---------|
+| **RC-01** | `fs::absolute(":memory:")` 将 `:memory:` 变为 `/cwd/:memory:` | DuckDB + 协议 | 内存模式完全不可用，阻塞整个无状态架构 | `flight_sql_library.cpp:270`：对 `:memory:` 跳过 `fs::absolute()` |
+| **RC-02** | Catalog 双对象写入非原子（views.sql + version 分两次写 MinIO） | 分布式系统 | 其他实例看到新 version 但拉到旧 views.sql | 改为单对象写入（version 嵌入 views.sql 头部），或使用 MinIO 的 `If-Match` ETag 条件写入 |
+| **RC-03** | DDL 本地执行成功但 MinIO 持久化失败时，catalog 丢失 | 分布式系统 | 执行实例有 VIEW 但集群其他实例永远同步不到 | 方案：本地 WAL → 异步重试持久化；或 MinIO 写入成功才向客户端返回成功 |
+| **RC-04** | 任意 SQL 执行无限制，用户可绕过 VIEW 直接 `read_parquet('s3://any-bucket/')` | 安全 | 数据越权读取，MinIO 上任意桶数据泄露 | SQL 白名单/审计层：仅允许 SELECT（拒绝 `read_parquet` / `read_csv` 等函数调用），或 DuckDB `READONLY` 模式 + catalog 同步走独立管理连接 |
+| **RC-05** | S3 凭证可通过 `SELECT * FROM duckdb_settings()` 查询泄露 | 安全 | 任何认证用户可获取 MinIO access key/secret key | 拦截 `duckdb_settings` / `duckdb_secrets` 等系统函数查询；或使用 DuckDB Secret Manager 替代 SET 命令注入凭证 |
+| **RC-06** | 新 Pod 通过 readinessProbe 前 catalog 未加载完毕 | K8s | 新扩容实例返回空结果（无 VIEW） | readinessProbe 检查改为验证 catalog 已加载：`SELECT count(*) FROM duckdb_views()` 须 > 0；或实现专用 `/ready` 端点 |
+| **RC-07** | Catalog 同步线程执行 DDL 时与用户查询事务冲突 | 协议 | 同步 DROP VIEW + CREATE VIEW 期间用户查询可能失败 | 同步使用独立 DuckDB Connection；或原子化 VIEW 替换（`CREATE OR REPLACE VIEW`） |
+
+### HIGH 问题清单
+
+| 编号 | 问题 | 来源 | 修复要点 |
+|------|------|------|---------|
+| **RH-01** | 性能估算偏乐观 5-10x（远程 Parquet over S3 的网络延迟未充分考虑） | DuckDB | 第七节性能模型下调，增加网络延迟因子 |
+| **RH-02** | Extension `LOAD` 在无 `INSTALL` 的新容器中会失败 | DuckDB | Dockerfile 中预安装扩展，或使用 `INSTALL ... FROM 'path'` |
+| **RH-03** | `INIT_SQL_COMMANDS` 不支持 `${VAR}` 环境变量替换 | DuckDB | 已在 Phase 1 计划中（P1-05），需前置到 P1-02 同期实现 |
+| **RH-04** | `READONLY` 模式与 catalog 同步（DDL 执行）互斥 | DuckDB | 移除 READONLY 依赖，改用 SQL 审计层实现读保护 |
+| **RH-05** | S3 乐观并发控制（OCC）在标准 S3 协议上无法实现 | 分布式 | MinIO 支持 `If-Match` / `If-None-Match` 条件写入；标准 S3 需改用 DynamoDB 做分布式锁或 leader election |
+| **RH-06** | CPU-only HPA 不适合 OLAP（瓶颈通常是内存和 IO） | K8s | 增加自定义 metrics（活跃查询数、MinIO 请求延迟）作为 HPA 指标 |
+| **RH-07** | exec probe 开销大且 password 暴露在进程列表 | K8s | 改为 gRPC health check（`grpc_health_v1.Health`）或 HTTP `/healthz` 端点 |
+| **RH-08** | 未定义 PodDisruptionBudget | K8s | 添加 PDB `minAvailable: 1` 防止滚动更新/驱逐导致全部实例不可用 |
+| **RH-09** | 未定义 Pod 反亲和规则 | K8s | 添加 `podAntiAffinity` 确保实例分布在不同节点 |
+| **RH-10** | DDL 无访问控制，任何认证用户可 CREATE/DROP VIEW | 安全 | 区分只读用户和管理员角色（至少两级：query / admin） |
+| **RH-11** | JWT SECRET_KEY 全实例共享且无轮转机制 | 安全 | Phase 4 中 P4-06 已规划，但需在 Phase 2 加入密钥通过 K8s Secret 统一管理 |
+| **RH-12** | 认证限流是 per-instance 而非 cluster-wide | 安全 | 单实例限流已有价值，集群级限流可通过 Redis 计数器在 Phase 3 实现 |
+| **RH-13** | Catalog 同步线程无存活监控 | 分布式 | 添加 watchdog：同步线程死亡时标记实例为 not-ready |
+| **RH-14** | 无外部访问路径定义（Ingress / Gateway） | K8s | 添加 gRPC-compatible Ingress 配置（如 nginx-ingress with `backend-protocol: GRPC`） |
 
 ---
 
@@ -38,6 +88,20 @@
 ```
 
 **关键洞察**：DI 已经通过 JDBC 将 `CREATE VIEW` 发送给 Flight SQL。Flight SQL 是 DDL 的直接接收者，理应自行管理 catalog 传播，而非依赖外部系统反向同步。
+
+### 1.3 代码级前置条件
+
+> **⚠ RC-01 阻塞项**：当前 `flight_sql_library.cpp:270` 对数据库路径调用 `fs::absolute(database_filename)`，会将 `:memory:` 转换为 `/当前目录/:memory:`，导致 DuckDB 创建一个名为 `:memory:` 的物理文件而非内存数据库。这是整个无状态架构的阻塞项，必须首先修复：
+>
+> ```cpp
+> // 修复前（当前代码）
+> database_filename = fs::absolute(database_filename);  // ":memory:" → "/cwd/:memory:"
+>
+> // 修复后
+> if (database_filename != ":memory:") {
+>     database_filename = fs::absolute(database_filename);
+> }
+> ```
 
 ### 1.3 架构本质
 
@@ -95,6 +159,10 @@ CREATE VIEW lineitem AS
 | **DuckDB 内存压力** | 远程 Parquet 元数据/数据缓存占用 | **MEDIUM** |
 | **MinIO 凭证管理** | S3 access key 需安全分发到各实例 | **HIGH** |
 | **Parquet 文件组织** | 分区策略直接影响查询裁剪效果 | **MEDIUM** |
+| **SQL 执行权限控制** | 用户可绕过 VIEW 直接访问 S3 数据（RC-04） | **CRITICAL** |
+| **凭证泄露风险** | S3 凭证可通过 `duckdb_settings()` 查询（RC-05） | **CRITICAL** |
+| **DDL 访问控制** | 任何认证用户可执行 DDL 修改 VIEW（RH-10） | **HIGH** |
+| **Catalog 写入原子性** | 双对象写入 MinIO 存在一致性窗口（RC-02） | **CRITICAL** |
 
 ---
 
@@ -116,13 +184,18 @@ CREATE VIEW lineitem AS
         │        │        │
   ┌─────┘        │        └─────┐
   ↓              ↓              ↓
-┌──────────┐  ┌──────────┐  ┌──────────┐
-│ Flight   │  │ Flight   │  │ Flight   │
-│ SQL #1   │  │ SQL #2   │  │ SQL #N   │
-│          │  │          │  │          │
-│ DuckDB   │  │ DuckDB   │  │ DuckDB   │
-│ (memory) │  │ (memory) │  │ (memory) │
-└────┬─────┘  └────┬─────┘  └────┬─────┘
+┌────────────┐  ┌────────────┐  ┌────────────┐
+│ Flight     │  │ Flight     │  │ Flight     │
+│ SQL #1     │  │ SQL #2     │  │ SQL #N     │
+│            │  │            │  │            │
+│ ┌────────┐ │  │ ┌────────┐ │  │ ┌────────┐ │
+│ │SQL 审计│ │  │ │SQL 审计│ │  │ │SQL 审计│ │  ← [RC-04/05] 安全层
+│ └────────┘ │  │ └────────┘ │  │ └────────┘ │
+│ DuckDB     │  │ DuckDB     │  │ DuckDB     │
+│ (memory)   │  │ (memory)   │  │ (memory)   │
+│ /healthz   │  │ /healthz   │  │ /healthz   │  ← [RH-07] HTTP 探针
+│ /ready     │  │ /ready     │  │ /ready     │  ← [RC-06] catalog 就绪检查
+└────┬───────┘  └────┬───────┘  └────┬───────┘
      │              │              │
      │  ┌───── DDL 自同步 ─────┐  │
      │  │ 执行 DDL 的实例：     │  │
@@ -160,12 +233,14 @@ CREATE VIEW lineitem AS
 
 | 决策 | 选择 | 理由 |
 |------|------|------|
-| DuckDB 运行模式 | 纯内存（`:memory:`） | 无需本地文件，实例无状态 |
+| DuckDB 运行模式 | 纯内存（`:memory:`），需修复 `fs::absolute` 问题（RC-01） | 无需本地文件，实例无状态 |
 | 数据访问方式 | `read_parquet('s3://...')` 的 VIEW | 解耦存储与计算 |
-| 实例间状态 | 仅 catalog 共享（MinIO） | 数据无状态，catalog 通过 MinIO 自同步 |
-| VIEW 定义来源 | Flight SQL 自管理 | DDL 经 Flight SQL 执行后自动持久化到 MinIO |
+| 实例间状态 | 仅 catalog 共享（MinIO），单对象原子写入（RC-02） | 数据无状态，catalog 通过 MinIO 自同步 |
+| VIEW 定义来源 | Flight SQL 自管理，DDL 失败回滚（RC-03） | DDL 经 Flight SQL 执行后自动持久化到 MinIO |
 | 写入路径 | DI → MinIO（Parquet）+ DI → Flight SQL（DDL） | 数据和元数据分离 |
-| 扩缩策略 | K8s HPA（基于 CPU / 请求数） | 无状态，秒级扩缩 |
+| 读保护方式 | SQL 审计层（非 DuckDB READONLY 模式，RH-04） | READONLY 与 catalog DDL 互斥 |
+| 扩缩策略 | K8s HPA（CPU + memory + 自定义 metrics，RH-06） | 无状态，秒级扩缩 |
+| 安全边界 | SQL 审计层 + 两级角色（query/admin） | 防止越权访问和凭证泄露（RC-04/05, RH-10） |
 
 ---
 
@@ -226,20 +301,31 @@ DI ──JDBC CREATE VIEW──→ [Flight SQL #1]（LB 选中）
 
 **DDL 拦截点**（`DoPutCommandStatementUpdate` 中）：
 
+> **⚠ RC-03 修正**：原设计先执行 DDL 再持久化，如果 MinIO 写入失败则 DDL 丢失。修正后采用"写前确认"策略：MinIO 持久化成功才向客户端返回成功。如果持久化失败，回滚本地 DDL 并返回错误。
+
 ```cpp
-// 伪代码
+// 伪代码（修正后）
 arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
     auto sql = update.query;
 
-    // 正常执行 DDL/DML
-    auto result = ExecuteSql(connection, sql);
+    if (IsViewDDL(sql)) {
+        // 1. 本地执行 DDL
+        auto result = ExecuteSql(connection, sql);
+        if (!result.ok()) return result;
 
-    // 如果是 VIEW 相关 DDL，触发 catalog 持久化
-    if (IsViewDDL(sql)) {      // CREATE VIEW / DROP VIEW / ALTER VIEW
-        PersistCatalogToMinIO();
+        // 2. 持久化到 MinIO（原子单对象写入）
+        auto persist_status = PersistCatalogToMinIO();
+        if (!persist_status.ok()) {
+            // 3. MinIO 失败 → 回滚本地 DDL
+            RollbackViewDDL(sql);  // DROP 则 re-CREATE，CREATE 则 DROP
+            return Status::IOError("Catalog 持久化失败，DDL 已回滚: ",
+                                   persist_status.message());
+        }
+        return result;
     }
 
-    return result;
+    // 非 VIEW DDL/DML 正常执行
+    return ExecuteSql(connection, sql);
 }
 ```
 
@@ -250,39 +336,79 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
 SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main';
 ```
 
-导出为幂等 SQL 文件写入 MinIO：
+> **⚠ RC-02 修正**：原设计将 version 和 views.sql 作为两个独立对象写入 MinIO，存在非原子性窗口。修正后将版本号嵌入 views.sql 头部，实现单对象原子写入。读取方从 views.sql 头部解析版本号。
+
+导出为幂等 SQL 文件写入 MinIO（**单对象，原子写入**）：
 
 ```sql
--- catalog version: 47
+-- catalog_version: 47
 -- generated: 2026-02-14T10:30:00Z
 -- source_instance: flight-sql-7b8f9-xk2pz
+-- checksum: sha256:a1b2c3d4...
 
-DROP VIEW IF EXISTS orders;
-CREATE VIEW orders AS SELECT * FROM read_parquet('s3://warehouse/orders/**/*.parquet', hive_partitioning=true);
+CREATE OR REPLACE VIEW orders AS SELECT * FROM read_parquet('s3://warehouse/orders/**/*.parquet', hive_partitioning=true);
 
-DROP VIEW IF EXISTS customers;
-CREATE VIEW customers AS SELECT * FROM read_parquet('s3://warehouse/customers/*.parquet');
+CREATE OR REPLACE VIEW customers AS SELECT * FROM read_parquet('s3://warehouse/customers/*.parquet');
 ```
 
+> **变更说明**：
+> - 使用 `CREATE OR REPLACE VIEW` 替代 `DROP + CREATE`，避免 VIEW 瞬间不存在的窗口（RC-07）
+> - 增加 `checksum` 头部，读取方可校验完整性
+> - `version` 文件仍保留作为轻量级变更检测（仅含版本号整数），但其与 views.sql 的一致性由写入方保证（先写 views.sql，再写 version）。即使 version 写入失败，下次 DDL 会重新写入
+
 **其他实例同步线程**：
+
+> **⚠ RC-07 修正**：同步线程必须使用**独立的 DuckDB Connection**执行 DDL，避免与用户查询事务冲突。使用 `CREATE OR REPLACE VIEW` 消除 DROP+CREATE 之间的不可用窗口。
+
+> **⚠ RH-13 修正**：增加 watchdog 机制，同步线程死亡时标记实例为 not-ready。
 
 ```cpp
 // 后台线程，每 5-10s 执行
 void CatalogSyncThread() {
+    // 使用独立连接，不干扰用户查询
+    auto sync_connection = CreateDedicatedConnection();
+    catalog_sync_alive_ = true;  // 供 readinessProbe 检查
+
     while (running_) {
-        auto remote_version = ReadS3Object("s3://warehouse/_catalog/version");
-        if (remote_version != local_version_) {
-            auto views_sql = ReadS3Object("s3://warehouse/_catalog/views.sql");
-            ApplyDelta(views_sql);  // diff 当前 VIEW 与远端，增量应用
-            local_version_ = remote_version;
-            ARROW_LOG(INFO) << "Catalog synced to version " << remote_version;
+        try {
+            // 轻量检测：仅读取 version 文件（几字节）
+            auto remote_version = ReadS3Object("s3://warehouse/_catalog/version");
+            if (remote_version != local_version_) {
+                auto views_sql = ReadS3Object("s3://warehouse/_catalog/views.sql");
+                // 校验 checksum
+                if (!VerifyChecksum(views_sql)) {
+                    ARROW_LOG(WARNING) << "Catalog checksum mismatch, skipping";
+                    continue;
+                }
+                // 使用 CREATE OR REPLACE VIEW，无需 DROP（原子化）
+                ApplyViews(sync_connection, views_sql);
+                local_version_ = remote_version;
+                ARROW_LOG(INFO) << "Catalog synced to version " << remote_version;
+            }
+            last_sync_time_ = now();  // watchdog 心跳
+        } catch (const std::exception& e) {
+            ARROW_LOG(ERROR) << "Catalog sync error: " << e.what();
+            // 不退出循环，下次重试
         }
         sleep(sync_interval_);  // 5-10s
     }
+    catalog_sync_alive_ = false;  // 标记线程死亡
 }
 ```
 
-**新实例冷启动**：同步线程第一次运行时 `local_version_=0 != remote_version`，自动拉取全量 catalog 并应用。不需要任何额外的 initContainer 或启动脚本。
+> **⚠ RC-06 修正**：readinessProbe 必须验证 catalog 已加载完毕，新 Pod 在首次同步完成前不接收流量。
+
+**就绪检查逻辑**：
+```cpp
+// readinessProbe 端点检查
+bool IsReady() {
+    return catalog_sync_alive_          // 同步线程存活
+        && local_version_ > 0           // 首次 catalog 加载完成
+        && (now() - last_sync_time_) < 60s;  // 最近 60s 内有过同步心跳
+}
+```
+
+**新实例冷启动**：同步线程第一次运行时 `local_version_=0 != remote_version`，自动拉取全量 catalog 并应用。readinessProbe 在 `local_version_ > 0` 之前返回 false，确保新实例在 catalog 加载完毕前不接收流量。不需要任何额外的 initContainer 或启动脚本。
 
 #### 4.1.4 并发 DDL 安全性
 
@@ -298,13 +424,22 @@ T=0  DI 请求 B → Instance #2: CREATE VIEW bar ...
 
 **解决方案：乐观并发控制**
 
+> **⚠ RH-05 修正**：标准 S3 不支持条件写入（`If-Match`），但 MinIO 支持。以下方案基于 MinIO 的 `If-Match` ETag 条件写入。如果未来迁移到标准 S3，需改用 DynamoDB 乐观锁或 leader election。
+
 ```
-1. 读取当前 version = N
+1. 读取当前 views.sql 及其 ETag
 2. 本地执行 DDL
-3. 写入 MinIO 时携带条件：仅当 version 仍为 N 时写入
-   - 成功 → version = N+1
-   - 冲突 → 重新读取远端最新 catalog，merge 本地变更，重试
+3. 导出新的 views.sql（版本号 +1）
+4. 写入 MinIO 时携带条件：If-Match: <原 ETag>
+   - 成功 → 再更新 version 文件
+   - 412 Precondition Failed → 冲突：
+     a. 重新读取远端最新 views.sql
+     b. 应用远端 catalog 到本地
+     c. 重新执行本地 DDL
+     d. 重试写入（最多 3 次）
 ```
+
+> **MinIO ETag 支持**：MinIO 完整实现 S3 `PutObject` 的 `If-Match` / `If-None-Match` 条件头，可用于实现 compare-and-swap 语义。
 
 实际上 DDL 频率很低（一天几次到几十次），冲突概率接近于零。
 
@@ -312,14 +447,18 @@ T=0  DI 请求 B → Instance #2: CREATE VIEW bar ...
 
 ```
 s3://warehouse/_catalog/
-├── version                # 纯数字文件（如 "47"），用于快速变更检测
-├── views.sql              # 当前全量 VIEW 定义（幂等 SQL）
+├── version                # 纯数字文件（如 "47"），轻量级变更检测（轮询仅读此文件）
+├── views.sql              # 当前全量 VIEW 定义（幂等 SQL，含版本号 + checksum 头部）
 ├── init_settings.sql      # DuckDB 全局设置（memory_limit, threads 等）
 └── history/               # 历史版本（可选，用于回滚和审计）
     ├── views_v45.sql
     ├── views_v46.sql
     └── views_v47.sql
 ```
+
+> **写入顺序**：先写 `views.sql`（主体，含版本号头部），再写 `version`（轻量标记）。
+> 即使 `version` 写入失败，views.sql 已包含版本号，下次 DDL 或重启可恢复。
+> `version` 文件的存在仅用于避免每次轮询都下载完整 views.sql。
 
 #### 4.1.6 与 MySQL 备份的关系
 
@@ -372,7 +511,91 @@ SET s3_secret_access_key = '${MINIO_SECRET_KEY}';
 
 ---
 
-### 4.3 DuckDB 性能调优（MinIO 场景）
+### 4.3 SQL 执行权限与安全加固
+
+> 本节基于安全审核发现的 CRITICAL 和 HIGH 级问题新增。
+
+#### 4.3.1 SQL 执行白名单（RC-04）
+
+**问题**：当前任何认证用户可执行任意 SQL，包括：
+- `SELECT * FROM read_parquet('s3://任意桶/任意路径/*.parquet')` — 越权读取
+- `SELECT * FROM read_csv('s3://...')` — 读取非 Parquet 数据
+- `COPY ... TO 's3://...'` — 写入数据到 S3
+- `CALL system(...)` 等潜在危险函数
+
+**解决方案：SQL 审计层**
+
+在 `DoPutCommandStatementUpdate` 和 `GetFlightInfoStatement` 入口处增加 SQL 审计：
+
+```
+用户 SQL 请求
+    ↓
+┌─────────────────────────────────────────┐
+│ SQL 审计层（新增）                        │
+│                                          │
+│ 1. 解析 SQL 类型（SELECT/DDL/DML/其他）   │
+│ 2. 检查用户角色                           │
+│    - query 角色：仅允许 SELECT            │
+│    - admin 角色：允许 SELECT + VIEW DDL    │
+│ 3. SELECT 语句检查：                      │
+│    - 禁止直接调用 read_parquet/read_csv   │
+│    - 禁止访问 duckdb_settings()           │
+│    - 禁止访问 duckdb_secrets()            │
+│    - 仅允许查询已注册的 VIEW              │
+│ 4. 记录审计日志                           │
+└─────────────────────────────────────────┘
+    ↓ 通过
+DuckDB 执行
+```
+
+**实现策略（渐进式）**：
+
+| 阶段 | 策略 | 复杂度 | 安全性 |
+|------|------|--------|--------|
+| Phase 1 | **黑名单**：拦截已知危险函数（`read_parquet`, `read_csv`, `duckdb_settings`, `duckdb_secrets`, `COPY`, `CALL`） | 低 | 中（可能遗漏） |
+| Phase 2 | **白名单**：仅允许 `SELECT FROM <已注册 VIEW>` 和已授权的 DDL | 中 | 高 |
+| Phase 4 | **完整 RBAC**：per-user 权限，VIEW 级别访问控制 | 高 | 最高 |
+
+#### 4.3.2 凭证隐藏（RC-05）
+
+**问题**：S3 凭证通过 `SET s3_access_key_id = '...'` 注入后，可通过 `SELECT * FROM duckdb_settings()` 查询泄露。
+
+**解决方案（多层防护）**：
+
+1. **SQL 审计层拦截**（Phase 1）：在上述审计层中禁止查询 `duckdb_settings`、`duckdb_secrets`、`pragma_` 等系统函数
+2. **DuckDB Secret Manager**（Phase 2）：使用 DuckDB 的 Secret Manager 替代 SET 命令注入凭证：
+   ```sql
+   CREATE SECRET minio_secret (
+       TYPE S3,
+       KEY_ID '${MINIO_ACCESS_KEY}',
+       SECRET '${MINIO_SECRET_KEY}',
+       ENDPOINT 'minio.internal:9000',
+       USE_SSL false,
+       URL_STYLE 'path'
+   );
+   ```
+   Secret Manager 的凭证不通过 `duckdb_settings()` 暴露。
+3. **MinIO STS 临时凭证**（Phase 4）：使用 Security Token Service 生成短期凭证，过期自动失效
+
+#### 4.3.3 DDL 访问控制（RH-10）
+
+**问题**：任何认证用户可执行 `CREATE VIEW` / `DROP VIEW`，可能破坏 catalog。
+
+**解决方案**：引入两级角色：
+
+| 角色 | 允许操作 | 典型用户 |
+|------|---------|---------|
+| `query` | SELECT（仅 VIEW） | 业务用户、BI 工具 |
+| `admin` | SELECT + VIEW DDL + 系统查询 | DI 服务、运维人员 |
+
+**实现**：
+- Phase 1：通过 username 区分角色（如 `flight_username` = query, `flight_admin` = admin）
+- Phase 2：JWT claims 中携带角色信息，认证中间件解析后传递给 SQL 审计层
+- Phase 4：完整 RBAC + per-user 权限矩阵
+
+---
+
+### 4.4 DuckDB 性能调优（MinIO 场景）
 
 #### 关键参数
 
@@ -383,7 +606,7 @@ SET memory_limit = '2GB';
 -- 线程数（与 Pod CPU 限制对齐）
 SET threads = 4;
 
--- S3/MinIO 连接参数
+-- S3/MinIO 连接参数（Phase 2 后改用 Secret Manager，见 4.3.2）
 SET s3_endpoint = 'minio.internal:9000';
 SET s3_use_ssl = false;
 SET s3_url_style = 'path';
@@ -392,10 +615,18 @@ SET s3_region = 'us-east-1';
 -- httpfs 并行度（提升远程 Parquet 扫描吞吐）
 SET httpfs_threads = 8;
 
--- 扩展自动加载
-SET autoinstall_known_extensions = true;
+-- 扩展加载（注意：不要设置 autoinstall = true，见下方说明）
+SET autoinstall_known_extensions = false;
 SET autoload_known_extensions = true;
 ```
+
+> **⚠ RH-02 修正**：容器环境中 `LOAD httpfs` 等命令要求扩展已预安装。当前 Dockerfile 已包含 `INSTALL` 步骤，但需确保所有使用的扩展都在构建时预安装。如果容器中扩展不存在且 `autoinstall=false`，`LOAD` 会失败。**Dockerfile 中应显式安装所有需要的扩展**：
+> ```dockerfile
+> RUN flight_sql_server --install-extensions httpfs,aws,iceberg,icu,json,fts,inet,excel
+> # 或在构建阶段通过 DuckDB CLI 安装
+> ```
+
+> **⚠ RH-04 修正**：`READONLY` 模式与 catalog 同步（需执行 DDL）互斥。**不使用 DuckDB 的 READONLY 模式**，改用 SQL 审计层（4.3.1 节）实现用户层面的只读保护。DuckDB 实例本身需要可读写（用于 CREATE VIEW 等 DDL）。
 
 #### Parquet 文件组织建议
 
@@ -576,74 +807,90 @@ Instance #2 被 K8s 杀掉
 
 ## 五、修订后的升级路线图
 
-### Phase 1：可运行的多实例架构（2 周）
+### Phase 1：可运行的多实例架构（2-3 周）
 
-**目标：多实例部署，基础查询能力，VIEW catalog 管理**
+**目标：多实例部署，基础查询能力，VIEW catalog 管理，基础安全**
 
-| 编号 | 任务 | 涉及文件 | 优先级 |
-|------|------|---------|--------|
-| P1-01 | DuckDB 内存模式支持（`:memory:` + 无本地文件） | `duckdb_server.cpp`, `flight_sql_library.cpp` | **CRITICAL** |
-| P1-02 | MinIO/S3 连接配置通过 INIT_SQL 注入 | `flight_sql_library.cpp`, 启动脚本 | **CRITICAL** |
-| P1-03 | DDL 拦截 + MinIO catalog 持久化（VIEW DDL 执行后自动导出到 MinIO） | `duckdb_server.cpp`, 新增 `catalog_sync.cpp` | **CRITICAL** |
-| P1-04 | Catalog 同步线程（启动冷加载 + 运行时版本号轮询 + 增量应用） | 新增 `catalog_sync.cpp` | **CRITICAL** |
-| P1-05 | INIT_SQL 支持环境变量替换（`${VAR}` 语法） | `flight_sql_library.cpp` | **HIGH** |
-| P1-06 | K8s Deployment + Service YAML（无状态多副本） | 新增 `k8s/` | **HIGH** |
-| P1-07 | 健康检查改进（不暴露密码） | Dockerfile, K8s probes | **HIGH** |
-| P1-08 | DuckDB 资源限制参数化（memory_limit, threads） | `flight_sql_library.cpp` | **MEDIUM** |
+> 审核后变更：新增 P1-05（SQL 审计层）和 P1-09（扩展预安装），P1-05（环境变量替换）前置与 P1-02 同期。
+
+| 编号 | 任务 | 涉及文件 | 优先级 | 对应审核项 |
+|------|------|---------|--------|-----------|
+| P1-01 | 修复 `:memory:` 路径处理（跳过 `fs::absolute`） | `flight_sql_library.cpp:270` | **CRITICAL** | RC-01 |
+| P1-02 | MinIO/S3 连接配置注入 + 环境变量替换（`${VAR}` 语法） | `flight_sql_library.cpp` | **CRITICAL** | RH-03 |
+| P1-03 | DDL 拦截 + MinIO catalog 持久化（单对象原子写入 + 回滚机制） | `duckdb_server.cpp`, 新增 `catalog_sync.cpp` | **CRITICAL** | RC-02, RC-03 |
+| P1-04 | Catalog 同步线程（独立 Connection + 冷加载 + 版本轮询 + watchdog） | 新增 `catalog_sync.cpp` | **CRITICAL** | RC-06, RC-07, RH-13 |
+| P1-05 | SQL 审计层 Phase 1（黑名单：拦截 `read_parquet`/`duckdb_settings` 等） | `duckdb_server.cpp`, 新增 `sql_audit.cpp` | **CRITICAL** | RC-04, RC-05 |
+| P1-06 | 两级角色（query/admin）基于 username 区分 | `flight_sql_security.cpp`, `duckdb_server.cpp` | **HIGH** | RH-10 |
+| P1-07 | HTTP 健康检查端点（`/healthz` + `/ready` 含 catalog 状态检查） | 新增 `health_check.cpp`, K8s YAML | **HIGH** | RH-07, RC-06 |
+| P1-08 | K8s Deployment + Service + PDB（含反亲和 + startupProbe） | 新增 `k8s/` | **HIGH** | RH-08, RH-09 |
+| P1-09 | Dockerfile 预安装 DuckDB 扩展 | `Dockerfile`, `Dockerfile-slim.ci` | **HIGH** | RH-02 |
+| P1-10 | DuckDB 资源限制参数化（memory_limit, threads） | `flight_sql_library.cpp` | **MEDIUM** | — |
 
 ### Phase 2：可靠 + 可观测（2-3 周）
 
 **目标：生产可运维，查询缓存，安全加固**
 
-| 编号 | 任务 | 涉及文件 | 优先级 |
-|------|------|---------|--------|
-| P2-01 | Prometheus metrics endpoint | 新增 `metrics.cpp`, `flight_sql_library.cpp` | **CRITICAL** |
-| P2-02 | 核心指标：请求计数/延迟/错误率/PS 数量/MinIO 延迟 | 各 server 文件 | **CRITICAL** |
-| P2-03 | 结构化 JSON 日志 + 请求 correlation ID | `flight_sql_library.cpp`, 所有 server 文件 | **HIGH** |
-| P2-04 | 查询结果缓存 L1（实例内 LRU） | `duckdb_server.cpp` | **HIGH** |
-| P2-05 | 认证限流（令牌桶，5 次失败锁 5 分钟） | `flight_sql_security.cpp` | **HIGH** |
-| P2-06 | 常量时间密码比较 | `flight_sql_security.cpp` | **HIGH** |
-| P2-07 | PS TTL（30min）+ 最大数量（10000）+ 后台清理 | `duckdb_server.cpp` | **HIGH** |
-| P2-08 | 事务 idle timeout（5min 自动 ROLLBACK） | `duckdb_server.cpp` | **MEDIUM** |
-| P2-09 | 超时监控线程池化（单线程 + priority_queue） | `duckdb_server.cpp` | **MEDIUM** |
-| P2-10 | CI 集成测试 + 镜像漏洞扫描 | `.github/workflows/` | **HIGH** |
+> 审核后变更：新增 P2-10（Secret Manager）、P2-11（SQL 白名单），JWT 密钥管理提前。
+
+| 编号 | 任务 | 涉及文件 | 优先级 | 对应审核项 |
+|------|------|---------|--------|-----------|
+| P2-01 | Prometheus metrics endpoint | 新增 `metrics.cpp`, `flight_sql_library.cpp` | **CRITICAL** | — |
+| P2-02 | 核心指标：请求计数/延迟/错误率/PS 数量/MinIO 延迟/catalog 版本 | 各 server 文件 | **CRITICAL** | — |
+| P2-03 | 结构化 JSON 日志 + 请求 correlation ID | `flight_sql_library.cpp`, 所有 server 文件 | **HIGH** | — |
+| P2-04 | 查询结果缓存 L1（实例内 LRU） | `duckdb_server.cpp` | **HIGH** | — |
+| P2-05 | 认证限流（令牌桶，5 次失败锁 5 分钟） | `flight_sql_security.cpp` | **HIGH** | RH-12 |
+| P2-06 | 常量时间密码比较 | `flight_sql_security.cpp` | **HIGH** | — |
+| P2-07 | PS TTL（30min）+ 最大数量（10000）+ 后台清理 | `duckdb_server.cpp` | **HIGH** | — |
+| P2-08 | 事务 idle timeout（5min 自动 ROLLBACK） | `duckdb_server.cpp` | **MEDIUM** | — |
+| P2-09 | 超时监控线程池化（单线程 + priority_queue） | `duckdb_server.cpp` | **MEDIUM** | — |
+| P2-10 | DuckDB Secret Manager 替代 SET 凭证注入 | `flight_sql_library.cpp`, `catalog_sync.cpp` | **HIGH** | RC-05 |
+| P2-11 | SQL 审计层 Phase 2（白名单：仅允许 SELECT FROM VIEW） | `sql_audit.cpp` | **HIGH** | RC-04 |
+| P2-12 | JWT SECRET_KEY 通过 K8s Secret 统一管理 | `flight_sql_security.cpp`, K8s YAML | **HIGH** | RH-11 |
+| P2-13 | CI 集成测试 + 镜像漏洞扫描 | `.github/workflows/` | **HIGH** | — |
 
 ### Phase 3：弹性 + 热更新（2-3 周）
 
 **目标：自动扩缩，VIEW 热更新，完善运维工具**
 
-| 编号 | 任务 | 涉及文件 | 优先级 |
-|------|------|---------|--------|
-| P3-01 | Helm Chart（参数化多环境部署） | 新增 `helm/` | **HIGH** |
-| P3-02 | HPA 自动扩缩（基于 CPU / 请求数） | `k8s/hpa.yaml` | **HIGH** |
-| P3-03 | Catalog 并发 DDL 乐观锁（多实例同时执行 DDL 的冲突解决） | `catalog_sync.cpp` | **MEDIUM** |
-| P3-04 | 实例定期轮替（maxLifetime + 优雅退出） | K8s 配置 + 应用逻辑 | **MEDIUM** |
-| P3-05 | 连接池（实例内 DuckDB Connection Pool） | `duckdb_server.cpp` | **MEDIUM** |
-| P3-06 | 锁优化（shared_mutex） | `duckdb_server.cpp` | **MEDIUM** |
-| P3-07 | Grafana Dashboard JSON | 新增 `monitoring/` | **MEDIUM** |
-| P3-08 | AlertManager 告警规则 | 新增 `monitoring/` | **MEDIUM** |
-| P3-09 | 运维 Runbook（部署/监控/故障排查） | 新增 `docs/operations/` | **MEDIUM** |
+> 审核后变更：HPA 增加自定义 metrics，新增 Ingress 配置。
+
+| 编号 | 任务 | 涉及文件 | 优先级 | 对应审核项 |
+|------|------|---------|--------|-----------|
+| P3-01 | Helm Chart（参数化多环境部署） | 新增 `helm/` | **HIGH** | — |
+| P3-02 | HPA 自动扩缩（CPU + memory + 自定义 metrics） | `k8s/hpa.yaml` | **HIGH** | RH-06 |
+| P3-03 | Catalog 并发 DDL 乐观锁（MinIO ETag 条件写入） | `catalog_sync.cpp` | **MEDIUM** | RH-05 |
+| P3-04 | 实例定期轮替（maxLifetime + 优雅退出） | K8s 配置 + 应用逻辑 | **MEDIUM** | — |
+| P3-05 | 连接池（实例内 DuckDB Connection Pool） | `duckdb_server.cpp` | **MEDIUM** | — |
+| P3-06 | 锁优化（shared_mutex） | `duckdb_server.cpp` | **MEDIUM** | — |
+| P3-07 | Grafana Dashboard JSON | 新增 `monitoring/` | **MEDIUM** | — |
+| P3-08 | AlertManager 告警规则 | 新增 `monitoring/` | **MEDIUM** | — |
+| P3-09 | 运维 Runbook（部署/监控/故障排查） | 新增 `docs/operations/` | **MEDIUM** | — |
+| P3-10 | Ingress / 外部访问配置（gRPC-compatible） | `k8s/ingress.yaml` | **MEDIUM** | RH-14 |
+| P3-11 | 集群级认证限流（Redis 计数器） | `flight_sql_security.cpp` | **MEDIUM** | RH-12 |
 
 ### Phase 4：精细化治理（按需）
 
 **目标：多租户、权限、高级优化**
 
-| 编号 | 任务 | 描述 | 优先级 |
-|------|------|------|--------|
-| P4-01 | RBAC 权限体系 | 基于角色的 VIEW 级读权限控制 | **HIGH** |
-| P4-02 | 查询队列 + 优先级 | 资源组隔离，防止大查询饿死小查询 | **HIGH** |
-| P4-03 | 审计日志 | 记录所有认证、查询操作 | **MEDIUM** |
-| P4-04 | 查询缓存 L2（Redis 跨实例共享） | 提升缓存命中率 | **MEDIUM** |
-| P4-05 | Per-user 并发 / QPS 限制 | 防止单用户耗尽资源 | **MEDIUM** |
-| P4-06 | JWT 密钥轮转 | 多密钥支持 + 自动轮转 | **LOW** |
-| P4-07 | OpenTelemetry 分布式追踪 | 查询链路端到端追踪 | **LOW** |
-| P4-08 | MinIO Event 驱动缓存失效 | 替代定期轮询，实时感知数据变更 | **LOW** |
+| 编号 | 任务 | 描述 | 优先级 | 对应审核项 |
+|------|------|------|--------|-----------|
+| P4-01 | 完整 RBAC 权限体系 | per-user VIEW 级读权限控制 | **HIGH** | RH-10 |
+| P4-02 | 查询队列 + 优先级 | 资源组隔离，防止大查询饿死小查询 | **HIGH** | — |
+| P4-03 | 审计日志 | 记录所有认证、查询操作到结构化日志 | **MEDIUM** | — |
+| P4-04 | 查询缓存 L2（Redis 跨实例共享） | 提升缓存命中率 | **MEDIUM** | — |
+| P4-05 | Per-user 并发 / QPS 限制 | 防止单用户耗尽资源 | **MEDIUM** | — |
+| P4-06 | JWT 密钥轮转 | 多密钥支持 + 自动轮转 | **MEDIUM** | RH-11 |
+| P4-07 | OpenTelemetry 分布式追踪 | 查询链路端到端追踪 | **LOW** | — |
+| P4-08 | MinIO Event 驱动缓存失效 | 替代定期轮询，实时感知数据变更 | **LOW** | — |
+| P4-09 | MinIO STS 临时凭证 | 短期凭证自动失效，替代长期 access key | **LOW** | RC-05 |
 
 ---
 
 ## 六、Kubernetes 部署参考架构
 
 ### 6.1 Deployment
+
+> 以下 YAML 已根据专家审核修订，修复项标注为 `# [RX-XX]`。
 
 ```yaml
 apiVersion: apps/v1
@@ -652,6 +899,8 @@ metadata:
   name: flight-sql-server
   labels:
     app: flight-sql-server
+    app.kubernetes.io/name: flight-sql-server
+    app.kubernetes.io/component: query-engine
 spec:
   replicas: 3
   selector:
@@ -669,6 +918,20 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000
         fsGroup: 1000
+      terminationGracePeriodSeconds: 60  # 给正在执行的查询时间完成
+      # [RH-09] Pod 反亲和：确保实例分布在不同节点
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - flight-sql-server
+                topologyKey: kubernetes.io/hostname
       containers:
         - name: flight-sql
           image: voltrondata/flight-sql:latest-slim
@@ -677,6 +940,8 @@ spec:
               name: grpc
             - containerPort: 9090
               name: metrics
+            - containerPort: 8080        # [RH-07] 健康检查专用 HTTP 端点
+              name: health
           resources:
             requests:
               memory: "2Gi"
@@ -690,6 +955,11 @@ spec:
                 secretKeyRef:
                   name: flight-sql-secrets
                   key: password
+            - name: FLIGHT_ADMIN_PASSWORD   # [RH-10] 管理员密码（DI 使用）
+              valueFrom:
+                secretKeyRef:
+                  name: flight-sql-secrets
+                  key: admin-password
             - name: MINIO_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -702,8 +972,7 @@ spec:
                   key: secret-key
             - name: DATABASE_FILENAME
               value: ":memory:"
-            - name: READONLY
-              value: "0"
+            # [RH-04] 不使用 READONLY 模式（与 catalog DDL 互斥），用 SQL 审计层替代
             - name: QUERY_TIMEOUT
               value: "300"
             - name: LOG_LEVEL
@@ -726,28 +995,28 @@ spec:
             - name: tls-certs
               mountPath: /tls
               readOnly: true
+          # [RH-07] 改为 HTTP 健康检查端点，不暴露密码
           livenessProbe:
-            exec:
-              command:
-                - flight_sql_client
-                - --host=localhost
-                - --port=31337
-                - --query=SELECT 1
-                - --use-tls
-                - --tls-skip-verify
+            httpGet:
+              path: /healthz
+              port: health
             initialDelaySeconds: 10
             periodSeconds: 30
+            timeoutSeconds: 5
+          # [RC-06] readinessProbe 检查 catalog 已加载
           readinessProbe:
-            exec:
-              command:
-                - flight_sql_client
-                - --host=localhost
-                - --port=31337
-                - --query=SELECT 1
-                - --use-tls
-                - --tls-skip-verify
+            httpGet:
+              path: /ready    # 内部检查: catalog_version > 0 && sync_thread_alive
+              port: health
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 5
+          startupProbe:       # 首次启动宽限（等待首次 catalog 同步）
+            httpGet:
+              path: /ready
+              port: health
+            failureThreshold: 30
+            periodSeconds: 2  # 最多等 60s 完成首次同步
       # 无需 initContainer：catalog 由 Flight SQL 内置同步线程在启动时自动从 MinIO 加载
       volumes:
         - name: tls-certs
@@ -774,6 +1043,18 @@ spec:
   selector:
     app: flight-sql-server
 ---
+# [RH-08] PodDisruptionBudget：防止滚动更新/驱逐导致全部实例不可用
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: flight-sql-server
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: flight-sql-server
+---
+# [RH-06] HPA：增加自定义 metrics 支持（CPU 仅作为基础指标）
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -792,35 +1073,110 @@ spec:
         target:
           type: Utilization
           averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+    # Phase 2+ 可添加自定义 metrics（活跃查询数、MinIO 请求延迟等）
+    # - type: Pods
+    #   pods:
+    #     metric:
+    #       name: flight_sql_active_queries
+    #     target:
+    #       type: AverageValue
+    #       averageValue: "50"
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300   # 缩容冷却 5 分钟，避免频繁抖动
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60             # 每分钟最多缩 1 个 Pod
 ```
+
+### 6.2 外部访问（RH-14）
+
+> 如需集群外部访问，添加 gRPC 兼容的 Ingress：
+
+```yaml
+# 示例：nginx-ingress with gRPC backend protocol
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: flight-sql-server
+  annotations:
+    nginx.ingress.kubernetes.io/backend-protocol: "GRPC"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - flight-sql.example.com
+      secretName: flight-sql-ingress-tls
+  rules:
+    - host: flight-sql.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: flight-sql-server
+                port:
+                  number: 31337
+```
+
+> **注意**：gRPC 通过 Ingress 时，L7 代理会终止 TCP 连接。此时 L4 会话亲和不再生效。Nginx Ingress 需配置 `upstream-hash-by` 或使用 `session-cookie-*` 注解实现会话亲和。对于简单场景，建议使用 NodePort 或 LoadBalancer 类型 Service 直接暴露 L4。
 
 ---
 
 ## 七、性能模型估算
 
+> **⚠ RH-01 修正**：原估算未充分考虑远程 Parquet over S3 的网络延迟和元数据开销。以下数据已下调并区分冷查询（首次，无缓存）和热查询（Parquet 元数据已缓存）。
+
 ### 7.1 单实例容量（4 CPU / 4GB 内存）
 
-| 查询类型 | 预估 QPS | 瓶颈 |
-|----------|---------|------|
-| 简单聚合（单 Parquet 文件，< 100MB） | 50-100 | CPU |
-| 中等查询（多文件 JOIN，100MB-1GB 扫描） | 10-30 | MinIO 网络 + CPU |
-| 大扫描（> 1GB 数据扫描） | 2-5 | MinIO 网络带宽 |
-| 元数据查询（GetTables, GetSchemas） | 200+ | 极轻量 |
+| 查询类型 | 冷查询 QPS | 热查询 QPS | 主要瓶颈 |
+|----------|-----------|-----------|---------|
+| 简单聚合（单 Parquet 文件，< 100MB） | 5-15 | 20-50 | MinIO 延迟（冷）/ CPU（热） |
+| 中等查询（多文件 JOIN，100MB-1GB 扫描） | 1-5 | 5-15 | MinIO 网络 + CPU |
+| 大扫描（> 1GB 数据扫描） | 0.5-2 | 1-3 | MinIO 网络带宽 |
+| 元数据查询（GetTables, GetSchemas） | 100-200 | 200+ | 极轻量 |
+
+> **关键因素**：
+> - MinIO 同网段延迟 ~1-5ms，跨可用区 ~10-50ms
+> - Parquet 首次打开需读取 footer 元数据（每文件 1 次 round-trip）
+> - `hive_partitioning=true` 时 DuckDB 会列出分区目录（S3 LIST 操作较慢）
+> - DuckDB 会缓存 Parquet 元数据，热查询性能显著优于冷查询
 
 ### 7.2 多实例线性扩展
 
-| 实例数 | 预估总 QPS（中等查询） | 预估并发用户 |
-|--------|----------------------|-------------|
-| 3 | 30-90 | 300-900 |
-| 10 | 100-300 | 1,000-3,000 |
-| 20 | 200-600 | 2,000-6,000 |
-| 50 | 500-1,500 | 5,000-15,000 |
+| 实例数 | 预估总 QPS（中等查询，热） | 预估并发用户 |
+|--------|--------------------------|-------------|
+| 3 | 15-45 | 150-450 |
+| 10 | 50-150 | 500-1,500 |
+| 20 | 100-300 | 1,000-3,000 |
+| 50 | 250-750 | 2,500-7,500 |
 
 > 前提：MinIO 集群吞吐不成为瓶颈（MinIO 本身可横向扩展）。
+> 实际数据应通过 Phase 1 结束后的基线测试校准（见十、下一步行动）。
 
 ### 7.3 查询缓存加速
 
-假设 30% 查询命中缓存（热点查询重复率），有效 QPS 提升 ~1.4x。
+假设 30% 查询命中 L1 缓存（热点查询重复率），有效 QPS 提升 ~1.4x。
+对于高重复率场景（BI 面板固定查询），缓存命中率可达 70-80%，QPS 提升 ~3x。
+
+### 7.4 性能优化建议
+
+| 优化手段 | 预估效果 | 阶段 |
+|----------|---------|------|
+| MinIO 与 Flight SQL 部署在同一网段 | 延迟降低 5-10x | 基础设施 |
+| Parquet 文件按查询模式预排序 | 减少 30-50% 扫描量 | 数据工程 |
+| Hive 分区裁剪（日期/区域） | 减少 50-90% 扫描量 | 数据工程 |
+| L1 查询缓存 | QPS 提升 1.4-3x | Phase 2 |
+| httpfs_threads 调优 | 并行下载提升 2-4x | Phase 1 |
 
 ---
 
@@ -835,7 +1191,8 @@ spec:
 | **连接池优先级** | CRITICAL | MEDIUM（Phase 3） | 多实例分摊并发 |
 | **查询缓存优先级** | LOW（Phase 4） | **HIGH（Phase 2）** | Parquet 不可变，缓存价值极高 |
 | **Catalog 管理** | DuckDB 文件内 | Flight SQL DDL 自管理 + MinIO 持久化 | 集群自治，无外部依赖 |
-| **新增关注点** | — | DDL 集群传播、MinIO 调优 | 新架构引入的问题 |
+| **新增关注点** | — | DDL 集群传播、MinIO 调优、SQL 安全层 | 新架构引入的问题 |
+| **安全层** | 无 | SQL 审计（黑名单→白名单）+ 两级角色 | 审核后新增，阻止越权读取 |
 | **移除的关注点** | 读写分离、rsync、文件锁 | — | 不再存在 |
 
 ---
@@ -844,20 +1201,53 @@ spec:
 
 | 编号 | 问题 | 影响决策 | 状态 |
 |------|------|---------|------|
-| Q1 | ~~VIEW 变更频率如何？~~ | ~~决定 catalog 同步方案~~ | **已解决**：DDL 自管理方案与频率无关，实时拦截 + 秒级同步 |
-| Q2 | DI 除了 CREATE VIEW 外，是否还通过 Flight SQL 执行其他 DDL/DML（如 INSERT）？ | 决定 DDL 拦截范围：仅 VIEW DDL 还是所有写操作 |
-| Q3 | MinIO 与 Flight SQL 是否在同一内网？网络延迟预期？ | 影响查询缓存策略和 Parquet 文件组织建议 |
-| Q4 | 数据规模：总数据量 / 单表最大 / Parquet 文件数量？ | 影响 DuckDB 内存配置和实例规格 |
-| Q5 | 客户端类型：JDBC/ODBC 工具 vs 自研应用？ | 影响 SQL 兼容性需求和 Prepared Statement 使用模式 |
-| Q6 | 多租户需求：是否需要不同用户看到不同 VIEW？ | 影响 RBAC 设计和是否需要 per-tenant catalog |
-| Q7 | MinIO 是否已有事件通知（S3 Event Notification）？ | 影响缓存失效策略（事件驱动 vs 定期轮询） |
-| Q8 | DI 创建 VIEW 后是否期望立即可查询（强一致），还是可接受秒级延迟（最终一致）？ | 影响同步间隔配置和是否需要同步写（等待所有实例确认） |
+| Q1 | ~~VIEW 变更频率如何？~~ | ~~决定 catalog 同步方案~~ | **已解决**：DDL 自管理方案与频率无关 |
+| Q2 | DI 除了 CREATE VIEW 外，是否还通过 Flight SQL 执行其他 DDL/DML（如 INSERT）？ | 决定 SQL 审计层白名单范围 | 待确认 |
+| Q3 | MinIO 与 Flight SQL 是否在同一内网？网络延迟预期？ | 直接影响性能模型精度（见 7.1 节修正） | 待确认 |
+| Q4 | 数据规模：总数据量 / 单表最大 / Parquet 文件数量？ | 影响 DuckDB 内存配置和实例规格 | 待确认 |
+| Q5 | 客户端类型：JDBC/ODBC 工具 vs 自研应用？ | 影响 SQL 兼容性需求和 PS 使用模式 | 待确认 |
+| Q6 | 多租户需求：是否需要不同用户看到不同 VIEW？ | 影响 Phase 4 RBAC 设计 | 待确认 |
+| Q7 | MinIO 是否已有事件通知（S3 Event Notification）？ | 影响缓存失效策略 | 待确认 |
+| Q8 | DI 创建 VIEW 后是否期望立即可查询（强一致），还是可接受秒级延迟（最终一致）？ | 影响同步间隔和 DDL 返回时机 | 待确认 |
+| Q9 | MinIO 版本是否支持 `If-Match` 条件写入？ | 影响 OCC 实现方式（RH-05）：ETag vs 分布式锁 | **新增**（审核） |
+| Q10 | 是否需要集群外部访问（Ingress），还是仅集群内部通过 ClusterIP？ | 影响 L4 会话亲和是否足够（RH-14） | **新增**（审核） |
+| Q11 | DI 的 JDBC 连接是长连接还是短连接？ | 影响 DDL 实例亲和性：长连接 DDL 总打到同一实例（降低冲突），短连接随机分配 | **新增**（审核） |
 
 ---
 
 ## 十、下一步行动
 
-1. **对齐开放问题 Q1-Q7**（确定场景细节）
-2. **Phase 1 详细设计**（代码级方案，逐任务拆解）
-3. **原型验证**（DuckDB `:memory:` + MinIO VIEW 的基本通路）
-4. **性能基线测试**（单实例 TPC-H on MinIO Parquet）
+1. **修复 RC-01 阻塞项**：`flight_sql_library.cpp:270` 对 `:memory:` 跳过 `fs::absolute()`（立即可做，5 行代码）
+2. **对齐开放问题 Q2-Q11**（确定场景细节，尤其 Q9 MinIO 版本、Q10 外部访问、Q11 DI 连接模式）
+3. **Phase 1 详细设计**（代码级方案，逐任务拆解，含 SQL 审计层和健康检查端点）
+4. **原型验证**（DuckDB `:memory:` + MinIO VIEW 的基本通路 + catalog 同步线程 + readinessProbe）
+5. **性能基线测试**（单实例 TPC-H on MinIO Parquet，校准第七节性能模型）
+6. **安全审计**（验证 RC-04/RC-05 修复效果：尝试 `read_parquet` 和 `duckdb_settings()` 查询是否被拦截）
+
+---
+
+## 附录 A：审核项与修复对照表
+
+| 审核编号 | 严重度 | 问题 | 文档修复位置 | 路线图编号 |
+|---------|--------|------|-------------|-----------|
+| RC-01 | CRITICAL | `:memory:` 路径被 `fs::absolute()` 破坏 | 1.3（代码级前置条件） | P1-01 |
+| RC-02 | CRITICAL | Catalog 双对象非原子写入 | 4.1.3（单对象写入） | P1-03 |
+| RC-03 | CRITICAL | DDL 成功但 MinIO 持久化失败 | 4.1.3（回滚机制） | P1-03 |
+| RC-04 | CRITICAL | 任意 SQL 执行无限制 | 4.3.1（SQL 审计层） | P1-05, P2-11 |
+| RC-05 | CRITICAL | S3 凭证通过 `duckdb_settings()` 泄露 | 4.3.2（凭证隐藏） | P1-05, P2-10 |
+| RC-06 | CRITICAL | 新 Pod catalog 未加载即接收流量 | 4.1.3（readinessProbe）, 6.1 | P1-04, P1-07 |
+| RC-07 | CRITICAL | Catalog 同步与用户查询事务冲突 | 4.1.3（独立 Connection） | P1-04 |
+| RH-01 | HIGH | 性能估算偏乐观 | 7.1-7.4（全面修正） | — |
+| RH-02 | HIGH | Extension LOAD 无 INSTALL 失败 | 4.4（扩展预安装） | P1-09 |
+| RH-03 | HIGH | INIT_SQL 不支持 `${VAR}` | 4.2（环境变量替换） | P1-02 |
+| RH-04 | HIGH | READONLY 与 catalog DDL 互斥 | 4.4（移除 READONLY 依赖） | P1-06 |
+| RH-05 | HIGH | S3 OCC 无实现路径 | 4.1.4（MinIO ETag） | P3-03 |
+| RH-06 | HIGH | CPU-only HPA 不适合 OLAP | 6.1（多指标 HPA） | P3-02 |
+| RH-07 | HIGH | exec probe 暴露密码 | 6.1（HTTP 健康检查） | P1-07 |
+| RH-08 | HIGH | 无 PodDisruptionBudget | 6.1（PDB） | P1-08 |
+| RH-09 | HIGH | 无 Pod 反亲和 | 6.1（podAntiAffinity） | P1-08 |
+| RH-10 | HIGH | DDL 无访问控制 | 4.3.3（角色控制） | P1-06 |
+| RH-11 | HIGH | JWT 密钥无轮转 | Phase 2 K8s Secret | P2-12, P4-06 |
+| RH-12 | HIGH | 限流 per-instance | Phase 2/3 | P2-05, P3-11 |
+| RH-13 | HIGH | 同步线程无存活监控 | 4.1.3（watchdog） | P1-04 |
+| RH-14 | HIGH | 无外部访问路径 | 6.2（Ingress） | P3-10 |

@@ -21,6 +21,7 @@
 #include <duckdb/common/arrow/arrow_converter.hpp>
 #include <duckdb/common/arrow/arrow_type_extension.hpp>
 #include <iostream>
+#include "arrow/util/logging.h"
 
 #include <boost/algorithm/string.hpp>
 
@@ -45,8 +46,8 @@ namespace arrow {
                         case duckdb::LogicalTypeId::DECIMAL: {
                             uint8_t width = 0;
                             uint8_t scale = 0;
-                            bool dec_properties = duckdb_type.GetDecimalProperties(width, scale);
-                            return decimal128(scale, width);
+                            duckdb_type.GetDecimalProperties(width, scale);
+                            return decimal128(width, scale);
                         }
                         case duckdb::LogicalTypeId::FLOAT:
                             return float32();
@@ -68,6 +69,7 @@ namespace arrow {
                         case duckdb::LogicalTypeId::DATE:
                             return date32();
                         case duckdb::LogicalTypeId::TIME:
+                            return time64(arrow::TimeUnit::MICRO);
                         case duckdb::LogicalTypeId::TIMESTAMP_MS:
                             return timestamp(arrow::TimeUnit::MILLI);
                         case duckdb::LogicalTypeId::TIMESTAMP:
@@ -97,14 +99,16 @@ namespace arrow {
                         case duckdb::LogicalTypeId::USER:
                         case duckdb::LogicalTypeId::TIME_TZ:
                             return null();
+                        case duckdb::LogicalTypeId::UUID:
+                            return utf8();
+                        case duckdb::LogicalTypeId::ENUM:
+                            return utf8();
                         case duckdb::LogicalTypeId::POINTER:
                         case duckdb::LogicalTypeId::VALIDITY:
-                        case duckdb::LogicalTypeId::UUID:
                         case duckdb::LogicalTypeId::STRUCT:
                         case duckdb::LogicalTypeId::LIST:
                         case duckdb::LogicalTypeId::MAP:
                         case duckdb::LogicalTypeId::TABLE:
-                        case duckdb::LogicalTypeId::ENUM:
                         default:
                             return null();
                     }
@@ -116,9 +120,9 @@ namespace arrow {
                     std::shared_ptr<duckdb::PreparedStatement> stmt = con->Prepare(sql);
 
                     if (not stmt->success) {
-                        std::string err_msg =
-                                "Can't prepare statement: '" + sql + "' - Error: " + stmt->error.Message();
-                        return Status::Invalid(err_msg);
+                        ARROW_LOG(WARNING) << "Can't prepare statement: '" << sql
+                                           << "' - Error: " << stmt->error.Message();
+                        return Status::Invalid("Failed to prepare statement: " + stmt->error.Message());
                     }
 
                     std::shared_ptr<DuckDBStatement> result(new DuckDBStatement(con, stmt));
@@ -133,9 +137,9 @@ namespace arrow {
                     result->query_result_ = con->Query(sql);
 
                     if (result->query_result_->HasError()) {
-                        std::string err_msg =
-                                "Can't execute query: '" + sql + "' - Error: " + result->query_result_->GetError();
-                        return Status::Invalid(err_msg);
+                        ARROW_LOG(WARNING) << "Can't execute query: '" << sql
+                                           << "' - Error: " << result->query_result_->GetError();
+                        return Status::Invalid("Failed to execute query: " + result->query_result_->GetError());
                     }
 
                     return result;
@@ -174,6 +178,8 @@ namespace arrow {
                         duckdb::unordered_map<duckdb::idx_t, const duckdb::shared_ptr<duckdb::ArrowTypeExtensionData>> empty_ext;
                         duckdb::ArrowConverter::ToArrowArray(*data_chunk, &res_arr, res_options, empty_ext);
                         ARROW_ASSIGN_OR_RAISE(record_batch, arrow::ImportRecordBatch(&res_arr, &res_schema));
+                    } else if (res_schema.release) {
+                        res_schema.release(&res_schema);
                     }
 
                     return record_batch;
@@ -185,8 +191,11 @@ namespace arrow {
 
                 arrow::Result<int64_t> DuckDBStatement::ExecuteUpdate() {
                     ARROW_RETURN_NOT_OK(Execute());
-                    auto result = FetchResult();
-                    return result->get()->num_rows();
+                    ARROW_ASSIGN_OR_RAISE(auto batch, FetchResult());
+                    if (batch == nullptr) {
+                        return 0;
+                    }
+                    return batch->num_rows();
                 }
 
                 arrow::Result<std::shared_ptr<Schema>> DuckDBStatement::GetSchema() const {

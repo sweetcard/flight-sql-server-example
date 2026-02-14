@@ -10,7 +10,7 @@ namespace arrow {
     namespace flight {
 
         const std::string kJWTIssuer = "flight_sql";
-        const int kJWTExpiration = 24 * 3600;
+        const int kJWTExpiration = 3600;
         const std::string kValidUsername = "flight_username";
         const std::string kBasicPrefix = "Basic ";
         const std::string kBearerPrefix = "Bearer ";

@@ -18,7 +18,7 @@ fi
 TLS_ARG=""
 if [ "${L_TLS_ENABLED}" == "1" ]
 then
-  pushd ${TLS_DIR}
+  pushd "${TLS_DIR}"
   if [ ! -f ./cert0.pem ]
   then
      echo -n "Generating TLS certs...\n"

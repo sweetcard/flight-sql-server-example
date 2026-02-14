@@ -205,6 +205,7 @@ namespace arrow {
 
                     Status
                     SetParametersOnDuckDBStatement(std::shared_ptr<DuckDBStatement> stmt, FlightMessageReader *reader) {
+                        stmt->bind_parameters.clear();
                         while (true) {
                             ARROW_ASSIGN_OR_RAISE(FlightStreamChunk chunk, reader->Next())
                             const std::shared_ptr<RecordBatch> &record_batch = chunk.data;
@@ -673,7 +674,11 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
 
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetPreparedStatement(
                             const ServerCallContext &context, const PreparedStatementQuery &command) {
-                        std::shared_ptr<DuckDBStatement> statement;
+                        // Clone the statement's SQL and parameters under the lock,
+                        // then create a fresh statement for execution to avoid
+                        // concurrent access to shared mutable state (C05 fix).
+                        std::string sql;
+                        duckdb::vector<duckdb::Value> params;
                         {
                             std::scoped_lock guard(prepared_statements_mutex_);
                             const std::string &prepared_statement_handle = command.prepared_statement_handle;
@@ -681,14 +686,21 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             if (search == prepared_statements_.end()) {
                                 return Status::Invalid("Prepared statement not found");
                             }
-                            statement = search->second;
+                            auto &orig = search->second;
+                            sql = orig->GetDuckDBStmt()->query;
+                            params = orig->bind_parameters;
                         }
+
+                        // Create a fresh connection and statement for this execution
+                        auto exec_conn = CreateConnection();
+                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(exec_conn, sql))
+                        statement->bind_parameters = std::move(params);
 
                         // Set up cancellable query timeout using DuckDB's Interrupt() API
                         auto query_done = std::make_shared<std::atomic<bool>>(false);
                         if (query_timeout_ > 0) {
                             auto timeout_seconds = query_timeout_;
-                            auto conn_ptr = statement->GetConnection();
+                            auto conn_ptr = exec_conn;
                             auto done_flag = query_done;
                             std::thread([conn_ptr, timeout_seconds, done_flag]() {
                                 auto deadline = std::chrono::steady_clock::now()
@@ -944,6 +956,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                     std::shared_ptr<duckdb::Connection> con;
 
                     duckdb::DBConfig db_config;
+                    db_config.options = config.options;
                     if (read_only) {
                         db_config.options.access_mode = duckdb::AccessMode::READ_ONLY;
                         ARROW_LOG(INFO) << "DuckDB read-only mode enabled";

@@ -52,6 +52,7 @@ RUN python3 -m venv ${APP_DIR}/venv && \
     pip install --upgrade pip setuptools wheel
 
 # Set the PATH so that the Python Virtual environment is referenced for subsequent RUN steps (hat tip: https://pythonspeed.com/articles/activate-virtualenv-dockerfile/)
+ENV VIRTUAL_ENV=${APP_DIR}/venv
 ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
 
 # Copy the scripts directory into the image (we copy directory-by-directory in order to maximize Docker caching)
@@ -107,6 +108,13 @@ EXPOSE 31337
 
 # Run a test to ensure that the server works...
 RUN scripts/test_flight_sql.sh
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD flight_sql_client --host localhost --port 31337 \
+        --username "${FLIGHT_USERNAME:-flight_username}" \
+        --password "${FLIGHT_PASSWORD:-flight_password}" \
+        --query "SELECT 1" \
+        --use-tls --tls-skip-verify 2>/dev/null || exit 1
 
 # New feature env vars (optional, override at runtime)
 ENV READONLY=0

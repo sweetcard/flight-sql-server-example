@@ -110,8 +110,8 @@ EXPOSE 31337
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD flight_sql_client --host localhost --port 31337 \
-        --username ${FLIGHT_USERNAME:-flight_username} \
-        --password ${FLIGHT_PASSWORD} \
+        --username "${FLIGHT_USERNAME:-flight_username}" \
+        --password "${FLIGHT_PASSWORD:-flight_password}" \
         --query "SELECT 1" \
         --use-tls --tls-skip-verify 2>/dev/null || exit 1
 

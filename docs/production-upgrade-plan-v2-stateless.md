@@ -26,15 +26,15 @@
 
 ### CRITICAL 问题清单（必须在生产上线前解决）
 
-| 编号 | 问题 | 来源 | 影响 | 修复要点 |
-|------|------|------|------|---------|
-| **RC-01** | `fs::absolute(":memory:")` 将 `:memory:` 变为 `/cwd/:memory:` | DuckDB + 协议 | 内存模式完全不可用，阻塞整个无状态架构 | `flight_sql_library.cpp:270`：对 `:memory:` 跳过 `fs::absolute()` |
-| **RC-02** | Catalog 双对象写入非原子（views.sql + version 分两次写 MinIO） | 分布式系统 | 其他实例看到新 version 但拉到旧 views.sql | 改为单对象写入（version 嵌入 views.sql 头部），或使用 MinIO 的 `If-Match` ETag 条件写入 |
-| **RC-03** | DDL 本地执行成功但 MinIO 持久化失败时，catalog 丢失 | 分布式系统 | 执行实例有 VIEW 但集群其他实例永远同步不到 | 方案：本地 WAL → 异步重试持久化；或 MinIO 写入成功才向客户端返回成功 |
-| **RC-04** | 任意 SQL 执行无限制，用户可绕过 VIEW 直接 `read_parquet('s3://any-bucket/')` | 安全 | 数据越权读取，MinIO 上任意桶数据泄露 | SQL 白名单/审计层：仅允许 SELECT（拒绝 `read_parquet` / `read_csv` 等函数调用），或 DuckDB `READONLY` 模式 + catalog 同步走独立管理连接 |
-| **RC-05** | S3 凭证可通过 `SELECT * FROM duckdb_settings()` 查询泄露 | 安全 | 任何认证用户可获取 MinIO access key/secret key | 拦截 `duckdb_settings` / `duckdb_secrets` 等系统函数查询；或使用 DuckDB Secret Manager 替代 SET 命令注入凭证 |
-| **RC-06** | 新 Pod 通过 readinessProbe 前 catalog 未加载完毕 | K8s | 新扩容实例返回空结果（无 VIEW） | readinessProbe 检查改为验证 catalog 已加载：`SELECT count(*) FROM duckdb_views()` 须 > 0；或实现专用 `/ready` 端点 |
-| **RC-07** | Catalog 同步线程执行 DDL 时与用户查询事务冲突 | 协议 | 同步 DROP VIEW + CREATE VIEW 期间用户查询可能失败 | 同步使用独立 DuckDB Connection；或原子化 VIEW 替换（`CREATE OR REPLACE VIEW`） |
+| 编号 | 问题 | 来源 | 影响 | v2.1 修复方案 |
+|------|------|------|------|-------------|
+| **RC-01** | `fs::absolute(":memory:")` 将 `:memory:` 变为 `/cwd/:memory:` | DuckDB + 协议 | 内存模式完全不可用 | `flight_sql_library.cpp:270`：对 `:memory:` 跳过 `fs::absolute()` |
+| **RC-02** | Catalog 写入非原子 | 分布式系统 | 实例间 catalog 不一致 | **真正单对象**：`catalog.json`（JSON），用 S3 ETag 做变更检测，移除独立 `version` 文件 |
+| **RC-03** | DDL 本地执行后持久化失败导致不一致 | 分布式系统 | 执行实例有 VIEW 但集群同步不到 | **Catalog-first CAS**：先 CAS 写入 MinIO，成功后才本地 reconcile。无需回滚逻辑 |
+| **RC-04** | 任意 SQL 执行无限制 | 安全 | 数据越权读取 | **Phase 1 AST 白名单**：DuckDB Parser 解析 SQL AST，仅允许 SELECT FROM 注册 VIEW |
+| **RC-05** | S3 凭证通过 `duckdb_settings()` 泄露 | 安全 | 凭证泄露 | **Phase 1 Secret Manager**：DuckDB Secret Manager 替代 SET 注入 + AST 白名单双重保护 |
+| **RC-06** | 新 Pod catalog 未加载即接收流量 | K8s | 空结果 | `/ready` 基于 `initial_sync_done_` 标志（兼容空 catalog 首次部署场景） |
+| **RC-07** | Catalog 同步与用户查询事务冲突 | 协议 | 查询失败 | 独立 Connection + reconcile（CREATE OR REPLACE + DROP 缺失 VIEW） |
 
 ### HIGH 问题清单
 
@@ -197,13 +197,14 @@ CREATE VIEW lineitem AS
 │ /ready     │  │ /ready     │  │ /ready     │  ← [RC-06] catalog 就绪检查
 └────┬───────┘  └────┬───────┘  └────┬───────┘
      │              │              │
-     │  ┌───── DDL 自同步 ─────┐  │
-     │  │ 执行 DDL 的实例：     │  │
-     │  │   导出 VIEWs → MinIO │  │
-     │  │ 其他实例：            │  │
-     │  │   轮询 version →     │  │
-     │  │   检测变更 → 增量应用 │  │
-     │  └──────────────────────┘  │
+     │  ┌───── DDL 自同步 ─────────┐  │
+     │  │ 执行 DDL 的实例：         │  │
+     │  │   CAS 写入 catalog.json  │  │
+     │  │   → 成功后 reconcile 本地 │  │
+     │  │ 其他实例：                │  │
+     │  │   HEAD ETag → 变化时 GET │  │
+     │  │   → reconcile（含 DROP）  │  │
+     │  └──────────────────────────┘  │
      │              │              │
      └──────────────┼──────────────┘
                     ↓
@@ -214,8 +215,7 @@ CREATE VIEW lineitem AS
   │   ├── customers/*.parquet         │
   │   ├── lineitem/**/*.parquet       │
   │   └── _catalog/                   │  ← Catalog（Flight SQL 自管理）
-  │       ├── version                 │     版本号（快速变更检测）
-  │       ├── views.sql               │     全量 VIEW 定义
+  │       ├── catalog.json            │     唯一真相源（ETag 变更检测）
   │       └── history/                │     历史版本（可选）
   └──────────────────────────────────┘
 
@@ -225,7 +225,7 @@ CREATE VIEW lineitem AS
   └────────────────────────────────────────────────┘
 ```
 
-**DDL 流转路径**：DI → LB → Flight SQL 某实例（执行 + 持久化到 MinIO）→ 其他实例（轮询 MinIO 自动同步）
+**DDL 流转路径**：DI → LB → Flight SQL 某实例（CAS 写 catalog.json → reconcile 本地）→ 其他实例（ETag 轮询 → reconcile）
 
 **查询流转路径**：Client → LB → Flight SQL 任意实例 → DuckDB VIEW → MinIO Parquet
 
@@ -277,138 +277,181 @@ CREATE VIEW lineitem AS
 - Catalog 所有权属于 Flight SQL 集群自身，架构自洽
 - 冷启动和热同步使用同一机制，简洁统一
 
-#### 4.1.3 方案 E 详细设计：DDL 拦截 + MinIO 持久化 + 版本号同步
+#### 4.1.3 方案 E 详细设计：Catalog-first CAS + 全量快照同步
+
+> **v2.1 修订**：原设计"先本地执行 DDL → 再持久化 → 失败回滚"存在三个根本缺陷：(1) DROP/REPLACE 的回滚需要 pre-image，不可靠；(2) 双对象写入（views.sql + version）本质非原子；(3) `CREATE OR REPLACE VIEW` 不能传播 DROP VIEW 语义。
+>
+> 修订为 **Catalog-first** 模式：MinIO 上的 `catalog.json` 是唯一真相源（source of truth），DDL 先 CAS 更新 catalog，再按新快照应用到本地。
+
+**核心原则**：
+- **单对象**：catalog 是一个 JSON 文件（`catalog.json`），不再有独立的 `version` 文件
+- **变更检测**：通过 S3 `ETag` / `Last-Modified` HEAD 请求检测变更（零额外对象）
+- **CAS 写入**：DDL 通过 `If-Match: <ETag>` 条件写入实现原子更新
+- **全量快照同步**：同步方按快照做 reconcile（CREATE 新增 + DROP 删除 + REPLACE 变更）
 
 **整体流程**：
 
 ```
 DI ──JDBC CREATE VIEW──→ [Flight SQL #1]（LB 选中）
                                │
-                               ├── 1. 本地 DuckDB 执行 CREATE VIEW ✓
-                               │
-                               ├── 2. 导出全量 VIEW 定义 → MinIO
-                               │      s3://warehouse/_catalog/views.sql（覆盖写）
-                               │      s3://warehouse/_catalog/version（版本号 +1）
-                               │
-                               └── 本实例已生效 ✓
+                               ├── 1. 读取 MinIO catalog.json + ETag
+                               ├── 2. 在内存中修改 catalog（添加/删除/替换 VIEW 定义）
+                               ├── 3. CAS 写入 MinIO：PutObject If-Match: <旧ETag>
+                               │      ├── 成功 → 4. 按新快照应用到本地 DuckDB
+                               │      └── 412 冲突 → 重新读取 → merge → 重试（最多 3 次）
+                               └── 5. 返回客户端成功 ✓
 
             [Flight SQL #2]  [Flight SQL #3]  ...  [Flight SQL #N]
                    │              │                     │
-                   └──── 后台线程每 5-10s 检查 version ───┘
-                         版本号变了 → 拉取 views.sql → diff → 增量应用
-                         版本号没变 → 跳过（读一个整数，开销为零）
+                   └──── 后台线程每 5-10s HEAD catalog.json ───┘
+                         ETag 变了 → GET catalog.json → reconcile 应用
+                         ETag 没变 → 跳过（HEAD 请求，极轻量）
 ```
 
 **DDL 拦截点**（`DoPutCommandStatementUpdate` 中）：
 
-> **⚠ RC-03 修正**：原设计先执行 DDL 再持久化，如果 MinIO 写入失败则 DDL 丢失。修正后采用"写前确认"策略：MinIO 持久化成功才向客户端返回成功。如果持久化失败，回滚本地 DDL 并返回错误。
-
 ```cpp
-// 伪代码（修正后）
+// 伪代码
 arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
     auto sql = update.query;
 
     if (IsViewDDL(sql)) {
-        // 1. 本地执行 DDL
-        auto result = ExecuteSql(connection, sql);
-        if (!result.ok()) return result;
+        // Catalog-first：先更新 MinIO，再应用本地
+        for (int retry = 0; retry < 3; ++retry) {
+            // 1. 读取当前 catalog + ETag
+            auto [catalog, etag] = ReadCatalogFromMinIO();
 
-        // 2. 持久化到 MinIO（原子单对象写入）
-        auto persist_status = PersistCatalogToMinIO();
-        if (!persist_status.ok()) {
-            // 3. MinIO 失败 → 回滚本地 DDL
-            RollbackViewDDL(sql);  // DROP 则 re-CREATE，CREATE 则 DROP
-            return Status::IOError("Catalog 持久化失败，DDL 已回滚: ",
-                                   persist_status.message());
+            // 2. 在内存中修改 catalog（不碰本地 DuckDB）
+            auto new_catalog = catalog.ApplyDDL(sql);
+            // ApplyDDL 处理: CREATE VIEW → 添加条目
+            //                DROP VIEW → 删除条目
+            //                CREATE OR REPLACE VIEW → 替换条目
+
+            // 3. CAS 写回 MinIO
+            auto cas_result = WriteCatalogToMinIO(new_catalog, etag);
+            if (cas_result.ok()) {
+                // 4. MinIO 已持久化 → 按新快照应用到本地
+                ReconcileLocal(sync_connection_, new_catalog);
+                return 1;  // 成功
+            }
+            if (cas_result.Is412Conflict()) {
+                continue;  // ETag 冲突，重试
+            }
+            return cas_result.status();  // 其他 MinIO 错误
         }
-        return result;
+        return Status::IOError("Catalog CAS 写入重试次数耗尽");
     }
 
     // 非 VIEW DDL/DML 正常执行
-    return ExecuteSql(connection, sql);
+    ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(command.transaction_id))
+    ARROW_ASSIGN_OR_RAISE(auto stmt, DuckDBStatement::Create(lc.connection, sql))
+    return stmt->ExecuteUpdate();
 }
 ```
 
-**VIEW 状态导出**（利用 DuckDB 自身能力）：
+> **关键区别**：DDL 不再直接执行到本地 DuckDB 再回滚，而是先在 MinIO 上完成持久化（CAS），成功后才应用到本地。如果 CAS 失败，本地 DuckDB 完全未改动，无需回滚。
 
-```sql
--- DuckDB 可以查出所有 VIEW 定义
-SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main';
+**Catalog 格式**（`catalog.json`，单对象）：
+
+```json
+{
+  "version": 47,
+  "generated": "2026-02-14T10:30:00Z",
+  "source_instance": "flight-sql-7b8f9-xk2pz",
+  "views": {
+    "orders": {
+      "sql": "SELECT * FROM read_parquet('s3://warehouse/orders/**/*.parquet', hive_partitioning=true)",
+      "created": "2026-02-10T08:00:00Z",
+      "updated": "2026-02-14T10:30:00Z"
+    },
+    "customers": {
+      "sql": "SELECT * FROM read_parquet('s3://warehouse/customers/*.parquet')",
+      "created": "2026-02-10T08:00:00Z",
+      "updated": "2026-02-10T08:00:00Z"
+    }
+  }
+}
 ```
 
-> **⚠ RC-02 修正**：原设计将 version 和 views.sql 作为两个独立对象写入 MinIO，存在非原子性窗口。修正后将版本号嵌入 views.sql 头部，实现单对象原子写入。读取方从 views.sql 头部解析版本号。
+> **为什么 JSON 而非 SQL 文件**：
+> - JSON 是结构化数据，方便做 diff / merge / 校验
+> - VIEW 列表可直接遍历（检测删除），不依赖 SQL 解析
+> - 版本号、时间戳、来源实例等元数据自然嵌入
+> - 可扩展（未来加 schema version、权限信息等）
 
-导出为幂等 SQL 文件写入 MinIO（**单对象，原子写入**）：
+**Reconcile 算法**（本地 DuckDB 按快照对齐）：
 
-```sql
--- catalog_version: 47
--- generated: 2026-02-14T10:30:00Z
--- source_instance: flight-sql-7b8f9-xk2pz
--- checksum: sha256:a1b2c3d4...
+```cpp
+// 将本地 DuckDB 的 VIEW 集合与 catalog 快照完全对齐
+void ReconcileLocal(Connection& conn, const Catalog& catalog) {
+    // 1. 获取本地当前所有 VIEW
+    auto local_views = QueryLocalViews(conn);
+    //    → {"orders": "SELECT ...", "customers": "SELECT ...", "old_view": "SELECT ..."}
 
-CREATE OR REPLACE VIEW orders AS SELECT * FROM read_parquet('s3://warehouse/orders/**/*.parquet', hive_partitioning=true);
+    // 2. 遍历 catalog 快照：CREATE OR REPLACE 所有 VIEW
+    for (auto& [name, def] : catalog.views) {
+        conn.Execute("CREATE OR REPLACE VIEW " + name + " AS " + def.sql);
+    }
 
-CREATE OR REPLACE VIEW customers AS SELECT * FROM read_parquet('s3://warehouse/customers/*.parquet');
+    // 3. 删除 catalog 中不存在的 VIEW（传播 DROP VIEW 语义）
+    for (auto& [name, _] : local_views) {
+        if (catalog.views.find(name) == catalog.views.end()) {
+            conn.Execute("DROP VIEW IF EXISTS " + name);
+        }
+    }
+}
 ```
 
-> **变更说明**：
-> - 使用 `CREATE OR REPLACE VIEW` 替代 `DROP + CREATE`，避免 VIEW 瞬间不存在的窗口（RC-07）
-> - 增加 `checksum` 头部，读取方可校验完整性
-> - `version` 文件仍保留作为轻量级变更检测（仅含版本号整数），但其与 views.sql 的一致性由写入方保证（先写 views.sql，再写 version）。即使 version 写入失败，下次 DDL 会重新写入
+> **DROP VIEW 传播**（v2.1 新增）：原设计仅用 `CREATE OR REPLACE`，无法传播 DROP VIEW。新的 reconcile 算法显式对比本地 VIEW 集合与 catalog 快照，删除 catalog 中不存在的 VIEW。这确保了：
+> - DROP VIEW 在执行实例 → CAS 更新 catalog（删除条目）→ 其他实例 reconcile 时检测到 VIEW 消失 → DROP
+> - 权限回收生效：被 DROP 的 VIEW 在所有实例上不可查询
 
 **其他实例同步线程**：
 
-> **⚠ RC-07 修正**：同步线程必须使用**独立的 DuckDB Connection**执行 DDL，避免与用户查询事务冲突。使用 `CREATE OR REPLACE VIEW` 消除 DROP+CREATE 之间的不可用窗口。
-
-> **⚠ RH-13 修正**：增加 watchdog 机制，同步线程死亡时标记实例为 not-ready。
+> 使用**独立的 DuckDB Connection**（RC-07），通过 ETag 做变更检测，reconcile 包含完整的 CREATE/DROP/REPLACE 语义。
 
 ```cpp
-// 后台线程，每 5-10s 执行
 void CatalogSyncThread() {
-    // 使用独立连接，不干扰用户查询
     auto sync_connection = CreateDedicatedConnection();
-    catalog_sync_alive_ = true;  // 供 readinessProbe 检查
+    catalog_sync_alive_ = true;
+    std::string last_etag = "";
 
     while (running_) {
         try {
-            // 轻量检测：仅读取 version 文件（几字节）
-            auto remote_version = ReadS3Object("s3://warehouse/_catalog/version");
-            if (remote_version != local_version_) {
-                auto views_sql = ReadS3Object("s3://warehouse/_catalog/views.sql");
-                // 校验 checksum
-                if (!VerifyChecksum(views_sql)) {
-                    ARROW_LOG(WARNING) << "Catalog checksum mismatch, skipping";
-                    continue;
-                }
-                // 使用 CREATE OR REPLACE VIEW，无需 DROP（原子化）
-                ApplyViews(sync_connection, views_sql);
-                local_version_ = remote_version;
-                ARROW_LOG(INFO) << "Catalog synced to version " << remote_version;
+            // HEAD 请求检测 ETag 变化（极轻量，无 body 传输）
+            auto [new_etag, _] = HeadS3Object("s3://warehouse/_catalog/catalog.json");
+
+            if (new_etag != last_etag) {
+                auto catalog = ReadCatalogFromMinIO();
+                ReconcileLocal(sync_connection, catalog);
+                last_etag = new_etag;
+                local_catalog_ = catalog;
+                initial_sync_done_ = true;  // 首次同步完成标记
+                ARROW_LOG(INFO) << "Catalog synced to version " << catalog.version;
             }
-            last_sync_time_ = now();  // watchdog 心跳
+            last_sync_time_ = now();
         } catch (const std::exception& e) {
             ARROW_LOG(ERROR) << "Catalog sync error: " << e.what();
-            // 不退出循环，下次重试
         }
-        sleep(sync_interval_);  // 5-10s
+        sleep(sync_interval_);
     }
-    catalog_sync_alive_ = false;  // 标记线程死亡
+    catalog_sync_alive_ = false;
 }
 ```
-
-> **⚠ RC-06 修正**：readinessProbe 必须验证 catalog 已加载完毕，新 Pod 在首次同步完成前不接收流量。
 
 **就绪检查逻辑**：
+
+> **v2.1 修正**：使用 `initial_sync_done_` 而非 `local_version_ > 0`。空 catalog 首次部署时，同步线程读取到空 catalog.json 后设置 `initial_sync_done_ = true`，实例正确就绪。
+
 ```cpp
-// readinessProbe 端点检查
 bool IsReady() {
-    return catalog_sync_alive_          // 同步线程存活
-        && local_version_ > 0           // 首次 catalog 加载完成
-        && (now() - last_sync_time_) < 60s;  // 最近 60s 内有过同步心跳
+    return catalog_sync_alive_                   // 同步线程存活
+        && initial_sync_done_                    // 首次同步已完成（含空 catalog 场景）
+        && (now() - last_sync_time_) < 60s;      // 最近 60s 内有过同步心跳
 }
 ```
 
-**新实例冷启动**：同步线程第一次运行时 `local_version_=0 != remote_version`，自动拉取全量 catalog 并应用。readinessProbe 在 `local_version_ > 0` 之前返回 false，确保新实例在 catalog 加载完毕前不接收流量。不需要任何额外的 initContainer 或启动脚本。
+**新实例冷启动**：同步线程首次运行时 `last_etag=""` 必然触发全量同步。如果 MinIO 上尚无 catalog.json（全新部署），则创建空 catalog 并标记 `initial_sync_done_=true`。无需 initContainer。
 
 #### 4.1.4 并发 DDL 安全性
 
@@ -418,49 +461,82 @@ bool IsReady() {
 T=0  DI 请求 A → Instance #1: CREATE VIEW foo ...
 T=0  DI 请求 B → Instance #2: CREATE VIEW bar ...
 
-#1 执行 foo → 导出 {foo} → 写 MinIO version=1
-#2 执行 bar → 导出 {bar} → 写 MinIO version=1  ← 覆盖了 #1 的！
+#1 读 catalog ETag=E0 → 内存加 foo → CAS If-Match:E0 → 成功（ETag→E1）
+#2 读 catalog ETag=E0 → 内存加 bar → CAS If-Match:E0 → 412 冲突！
+#2 重新读 catalog ETag=E1 → 内存包含 {foo} → 加 bar → CAS If-Match:E1 → 成功（ETag→E2）
 ```
 
-**解决方案：乐观并发控制**
+**解决方案：CAS（Compare-And-Swap）**
 
-> **⚠ RH-05 修正**：标准 S3 不支持条件写入（`If-Match`），但 MinIO 支持。以下方案基于 MinIO 的 `If-Match` ETag 条件写入。如果未来迁移到标准 S3，需改用 DynamoDB 乐观锁或 leader election。
+CAS 已内置于 DDL 流程（4.1.3 节），不需要额外的锁或协调服务：
 
 ```
-1. 读取当前 views.sql 及其 ETag
-2. 本地执行 DDL
-3. 导出新的 views.sql（版本号 +1）
-4. 写入 MinIO 时携带条件：If-Match: <原 ETag>
-   - 成功 → 再更新 version 文件
+1. GET catalog.json + 记录 ETag
+2. 在内存中修改 catalog（添加/删除/替换 VIEW）
+3. PUT catalog.json If-Match: <原 ETag>
+   - 200 OK → 按新快照 reconcile 本地 DuckDB → 返回成功
    - 412 Precondition Failed → 冲突：
-     a. 重新读取远端最新 views.sql
-     b. 应用远端 catalog 到本地
-     c. 重新执行本地 DDL
-     d. 重试写入（最多 3 次）
+     a. 重新 GET catalog.json（获取新 ETag）
+     b. 在新快照上重新应用本次 DDL
+     c. 重试 PUT（最多 3 次）
 ```
 
-> **MinIO ETag 支持**：MinIO 完整实现 S3 `PutObject` 的 `If-Match` / `If-None-Match` 条件头，可用于实现 compare-and-swap 语义。
+> **MinIO ETag 支持**：MinIO 完整实现 S3 `PutObject` 的 `If-Match` / `If-None-Match` 条件头，可实现 CAS 语义。
+>
+> **标准 S3 兼容性**：AWS S3 不支持 `PutObject If-Match`。如需迁移到标准 S3，可选：(a) 使用 S3 Object Lock / VersionId 模拟 CAS；(b) 使用 DynamoDB 做分布式锁；(c) 使用 leader election（见 4.1.7 备选方案）。
 
 实际上 DDL 频率很低（一天几次到几十次），冲突概率接近于零。
 
 #### 4.1.5 Catalog MinIO 存储结构
 
+> **v2.1 修订**：移除独立 `version` 文件。变更检测统一使用 S3 ETag（HEAD 请求），彻底消除双对象一致性问题。
+
 ```
 s3://warehouse/_catalog/
-├── version                # 纯数字文件（如 "47"），轻量级变更检测（轮询仅读此文件）
-├── views.sql              # 当前全量 VIEW 定义（幂等 SQL，含版本号 + checksum 头部）
+├── catalog.json           # 唯一真相源：全量 VIEW 定义（JSON），含版本号
+│                          # 变更检测：HEAD 请求读 ETag（无 body 传输）
+│                          # 并发控制：PutObject If-Match:<ETag>
 ├── init_settings.sql      # DuckDB 全局设置（memory_limit, threads 等）
 └── history/               # 历史版本（可选，用于回滚和审计）
-    ├── views_v45.sql
-    ├── views_v46.sql
-    └── views_v47.sql
+    ├── catalog_v45.json
+    ├── catalog_v46.json
+    └── catalog_v47.json
 ```
 
-> **写入顺序**：先写 `views.sql`（主体，含版本号头部），再写 `version`（轻量标记）。
-> 即使 `version` 写入失败，views.sql 已包含版本号，下次 DDL 或重启可恢复。
-> `version` 文件的存在仅用于避免每次轮询都下载完整 views.sql。
+> **变更检测开销**：HEAD 请求不传输 body，仅返回 ETag + Content-Length 等 header。对 MinIO 的负载几乎为零，且比读取独立 version 文件更可靠（ETag 是 S3 协议原生保证的原子性标识）。
 
-#### 4.1.6 与 MySQL 备份的关系
+#### 4.1.6 备选方案：单写控制面（Leader Election）
+
+> 如果 MinIO 版本不支持 `If-Match` 条件写入，或未来需要更强的一致性保证，可采用"单写控制面"模式：
+
+```
+┌──────────────┐
+│ 控制面 Pod    │  ← Leader（唯一可写 catalog 的实例）
+│ Flight SQL   │  ← 处理 DDL（DI 的 CREATE/DROP VIEW）
+│ + DDL 权限   │  ← 写 catalog.json → MinIO
+└──────┬───────┘
+       │ catalog.json（MinIO）
+       ↓
+┌──────────────┐  ┌──────────────┐  ┌──────────────┐
+│ 查询面 Pod #1│  │ 查询面 Pod #2│  │ 查询面 Pod #N│
+│ Flight SQL   │  │ Flight SQL   │  │ Flight SQL   │  ← 只读同步 catalog
+│ 只读（SQL审计）│ │ 只读         │  │ 只读         │  ← 不执行 DDL
+└──────────────┘  └──────────────┘  └──────────────┘
+```
+
+**优势**：
+- 不需要 CAS / If-Match，写入方只有一个，天然无冲突
+- 控制面可独立扩缩（通常 1 副本即可，用 K8s Lease 做 leader election）
+- 查询面完全只读，安全审计更简单
+
+**劣势**：
+- 控制面是单点（需 leader election 保障高可用）
+- 需要将 DI 的 JDBC 连接指向控制面 Service（或通过 K8s 标签区分）
+- 增加了部署复杂度
+
+**当前选择**：v2.1 采用 CAS 方案（所有实例对等，DI 连接任意实例）。如果 Q9（MinIO 版本）确认不支持 `If-Match`，则降级到单写控制面方案。
+
+#### 4.1.7 与 MySQL 备份的关系
 
 DI 仍然将 VIEW 定义保存到 MySQL，这作为**独立备份**保留：
 - MySQL 中的定义是 DI 的业务记录，供 DI 自身管理使用
@@ -548,13 +624,22 @@ SET s3_secret_access_key = '${MINIO_SECRET_KEY}';
 DuckDB 执行
 ```
 
-**实现策略（渐进式）**：
+**实现策略**：
+
+> **v2.1 修正**：黑名单绕过面太大（可通过 CTE、子查询、函数别名等绕过），无法真正关闭 RC-04/RC-05。Phase 1 直接实现 AST 级白名单。
 
 | 阶段 | 策略 | 复杂度 | 安全性 |
 |------|------|--------|--------|
-| Phase 1 | **黑名单**：拦截已知危险函数（`read_parquet`, `read_csv`, `duckdb_settings`, `duckdb_secrets`, `COPY`, `CALL`） | 低 | 中（可能遗漏） |
-| Phase 2 | **白名单**：仅允许 `SELECT FROM <已注册 VIEW>` 和已授权的 DDL | 中 | 高 |
+| **Phase 1** | **AST 白名单**：解析 SQL AST，query 角色仅允许 `SELECT` 且所有 FROM 子句仅引用 `catalog.json` 中注册的 VIEW 名称。admin 角色额外允许 VIEW DDL。拒绝一切其他语句。 | 中 | **高** |
 | Phase 4 | **完整 RBAC**：per-user 权限，VIEW 级别访问控制 | 高 | 最高 |
+
+> **AST 解析实现**：DuckDB 自身提供了 SQL parser（`duckdb::Parser`），可在执行前解析 SQL 并检查：
+> - 语句类型是否为 SELECT
+> - FROM 子句引用的表/视图名是否在已注册列表中
+> - 是否包含子查询中的 `read_parquet` / `read_csv` 等表函数调用
+> - 是否引用 `duckdb_settings` / `duckdb_secrets` / `pragma_` 等系统函数
+>
+> 这比字符串匹配（黑名单）可靠得多，因为 AST 已展开所有别名和 CTE。
 
 #### 4.3.2 凭证隐藏（RC-05）
 
@@ -562,8 +647,9 @@ DuckDB 执行
 
 **解决方案（多层防护）**：
 
-1. **SQL 审计层拦截**（Phase 1）：在上述审计层中禁止查询 `duckdb_settings`、`duckdb_secrets`、`pragma_` 等系统函数
-2. **DuckDB Secret Manager**（Phase 2）：使用 DuckDB 的 Secret Manager 替代 SET 命令注入凭证：
+> **v2.1 修正**：Secret Manager 前置到 Phase 1，从根源消除凭证泄露（而非依赖 SQL 审计层拦截，后者存在绕过风险）。
+
+1. **DuckDB Secret Manager**（**Phase 1，前置**）：使用 Secret Manager 替代 SET 命令注入凭证。Secret Manager 的凭证不通过 `duckdb_settings()` 暴露，从根源消除 RC-05：
    ```sql
    CREATE SECRET minio_secret (
        TYPE S3,
@@ -574,7 +660,7 @@ DuckDB 执行
        URL_STYLE 'path'
    );
    ```
-   Secret Manager 的凭证不通过 `duckdb_settings()` 暴露。
+2. **AST 白名单**（Phase 1）：在 SQL 审计层中禁止查询 `duckdb_settings`、`duckdb_secrets`、`pragma_` 等系统函数（双重保护）
 3. **MinIO STS 临时凭证**（Phase 4）：使用 Security Token Service 生成短期凭证，过期自动失效
 
 #### 4.3.3 DDL 访问控制（RH-10）
@@ -589,9 +675,15 @@ DuckDB 执行
 | `admin` | SELECT + VIEW DDL + 系统查询 | DI 服务、运维人员 |
 
 **实现**：
-- Phase 1：通过 username 区分角色（如 `flight_username` = query, `flight_admin` = admin）
-- Phase 2：JWT claims 中携带角色信息，认证中间件解析后传递给 SQL 审计层
-- Phase 4：完整 RBAC + per-user 权限矩阵
+
+> **v2.1 修正**：仅靠 username 约定区分角色过弱（任何知道 admin username 的人即可提权）。Phase 1 即使用独立密码 + JWT claims 绑定角色。
+
+- **Phase 1**：双用户 + 独立密码 + JWT claims
+  - 配置两组凭证：`FLIGHT_PASSWORD`（query 角色）、`FLIGHT_ADMIN_PASSWORD`（admin 角色）
+  - 认证中间件根据匹配的密码在 JWT 中注入 `role: "query"` 或 `role: "admin"` claim
+  - SQL 审计层从 `ServerCallContext` 读取 JWT role claim 做权限判断
+  - DI 使用 admin 凭证连接，业务用户使用 query 凭证
+- Phase 4：完整 RBAC + per-user 权限矩阵 + LDAP/OIDC 集成
 
 ---
 
@@ -807,22 +899,22 @@ Instance #2 被 K8s 杀掉
 
 ## 五、修订后的升级路线图
 
-### Phase 1：可运行的多实例架构（2-3 周）
+### Phase 1：可运行的多实例架构（3-4 周）
 
-**目标：多实例部署，基础查询能力，VIEW catalog 管理，基础安全**
+**目标：多实例部署，基础查询能力，VIEW catalog 管理，安全闭环**
 
-> 审核后变更：新增 P1-05（SQL 审计层）和 P1-09（扩展预安装），P1-05（环境变量替换）前置与 P1-02 同期。
+> **v2.1 修订**：安全项前置——AST 白名单（替代黑名单）和 Secret Manager 均在 Phase 1 实现，确保上线即安全。DDL 流程改为 Catalog-first CAS。
 
 | 编号 | 任务 | 涉及文件 | 优先级 | 对应审核项 |
 |------|------|---------|--------|-----------|
 | P1-01 | 修复 `:memory:` 路径处理（跳过 `fs::absolute`） | `flight_sql_library.cpp:270` | **CRITICAL** | RC-01 |
-| P1-02 | MinIO/S3 连接配置注入 + 环境变量替换（`${VAR}` 语法） | `flight_sql_library.cpp` | **CRITICAL** | RH-03 |
-| P1-03 | DDL 拦截 + MinIO catalog 持久化（单对象原子写入 + 回滚机制） | `duckdb_server.cpp`, 新增 `catalog_sync.cpp` | **CRITICAL** | RC-02, RC-03 |
-| P1-04 | Catalog 同步线程（独立 Connection + 冷加载 + 版本轮询 + watchdog） | 新增 `catalog_sync.cpp` | **CRITICAL** | RC-06, RC-07, RH-13 |
-| P1-05 | SQL 审计层 Phase 1（黑名单：拦截 `read_parquet`/`duckdb_settings` 等） | `duckdb_server.cpp`, 新增 `sql_audit.cpp` | **CRITICAL** | RC-04, RC-05 |
-| P1-06 | 两级角色（query/admin）基于 username 区分 | `flight_sql_security.cpp`, `duckdb_server.cpp` | **HIGH** | RH-10 |
-| P1-07 | HTTP 健康检查端点（`/healthz` + `/ready` 含 catalog 状态检查） | 新增 `health_check.cpp`, K8s YAML | **HIGH** | RH-07, RC-06 |
-| P1-08 | K8s Deployment + Service + PDB（含反亲和 + startupProbe） | 新增 `k8s/` | **HIGH** | RH-08, RH-09 |
+| P1-02 | MinIO/S3 连接配置：DuckDB Secret Manager + 环境变量替换 | `flight_sql_library.cpp` | **CRITICAL** | RC-05, RH-03 |
+| P1-03 | Catalog-first DDL：CAS 写入 catalog.json + ETag 条件写入 | `duckdb_server.cpp`, 新增 `catalog_manager.cpp` | **CRITICAL** | RC-02, RC-03 |
+| P1-04 | Catalog 同步线程（独立 Connection + ETag 轮询 + reconcile + watchdog） | 新增 `catalog_manager.cpp` | **CRITICAL** | RC-06, RC-07, RH-13 |
+| P1-05 | SQL 审计层：AST 白名单（仅允许 SELECT FROM 注册 VIEW + admin DDL） | `duckdb_server.cpp`, 新增 `sql_audit.cpp` | **CRITICAL** | RC-04, RC-05 |
+| P1-06 | 双用户认证 + JWT role claim（query/admin 独立密码） | `flight_sql_security.cpp`, `duckdb_server.cpp` | **CRITICAL** | RH-10 |
+| P1-07 | HTTP 健康检查端点（`/healthz` + `/ready` 基于 `initial_sync_done`） | 新增 `health_check.cpp`, K8s YAML | **HIGH** | RH-07, RC-06 |
+| P1-08 | K8s Deployment + Service + PDB（反亲和 + 拓扑分散 + startupProbe） | 新增 `k8s/` | **HIGH** | RH-08, RH-09 |
 | P1-09 | Dockerfile 预安装 DuckDB 扩展 | `Dockerfile`, `Dockerfile-slim.ci` | **HIGH** | RH-02 |
 | P1-10 | DuckDB 资源限制参数化（memory_limit, threads） | `flight_sql_library.cpp` | **MEDIUM** | — |
 
@@ -830,7 +922,7 @@ Instance #2 被 K8s 杀掉
 
 **目标：生产可运维，查询缓存，安全加固**
 
-> 审核后变更：新增 P2-10（Secret Manager）、P2-11（SQL 白名单），JWT 密钥管理提前。
+> **v2.1 修订**：Secret Manager 和 AST 白名单已前置到 Phase 1，本阶段聚焦可观测性和资源治理。
 
 | 编号 | 任务 | 涉及文件 | 优先级 | 对应审核项 |
 |------|------|---------|--------|-----------|
@@ -843,10 +935,8 @@ Instance #2 被 K8s 杀掉
 | P2-07 | PS TTL（30min）+ 最大数量（10000）+ 后台清理 | `duckdb_server.cpp` | **HIGH** | — |
 | P2-08 | 事务 idle timeout（5min 自动 ROLLBACK） | `duckdb_server.cpp` | **MEDIUM** | — |
 | P2-09 | 超时监控线程池化（单线程 + priority_queue） | `duckdb_server.cpp` | **MEDIUM** | — |
-| P2-10 | DuckDB Secret Manager 替代 SET 凭证注入 | `flight_sql_library.cpp`, `catalog_sync.cpp` | **HIGH** | RC-05 |
-| P2-11 | SQL 审计层 Phase 2（白名单：仅允许 SELECT FROM VIEW） | `sql_audit.cpp` | **HIGH** | RC-04 |
-| P2-12 | JWT SECRET_KEY 通过 K8s Secret 统一管理 | `flight_sql_security.cpp`, K8s YAML | **HIGH** | RH-11 |
-| P2-13 | CI 集成测试 + 镜像漏洞扫描 | `.github/workflows/` | **HIGH** | — |
+| P2-10 | JWT SECRET_KEY 通过 K8s Secret 统一管理 | `flight_sql_security.cpp`, K8s YAML | **HIGH** | RH-11 |
+| P2-11 | CI 集成测试 + 镜像漏洞扫描 + 镜像 digest 固定 | `.github/workflows/` | **HIGH** | — |
 
 ### Phase 3：弹性 + 热更新（2-3 周）
 
@@ -932,6 +1022,14 @@ spec:
                       values:
                         - flight-sql-server
                 topologyKey: kubernetes.io/hostname
+      # [v2.1] 拓扑分散：跨可用区均匀分布
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: flight-sql-server
       containers:
         - name: flight-sql
           image: voltrondata/flight-sql:latest-slim
@@ -1043,13 +1141,14 @@ spec:
   selector:
     app: flight-sql-server
 ---
-# [RH-08] PodDisruptionBudget：防止滚动更新/驱逐导致全部实例不可用
+# [RH-08] PodDisruptionBudget：3 副本场景至少保留 2 个可用
+# v2.1: minAvailable: 2（而非 1），维护窗口最多同时失去 1 个副本
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
   name: flight-sql-server
 spec:
-  minAvailable: 1
+  minAvailable: 2
   selector:
     matchLabels:
       app: flight-sql-server
@@ -1218,36 +1317,54 @@ spec:
 ## 十、下一步行动
 
 1. **修复 RC-01 阻塞项**：`flight_sql_library.cpp:270` 对 `:memory:` 跳过 `fs::absolute()`（立即可做，5 行代码）
-2. **对齐开放问题 Q2-Q11**（确定场景细节，尤其 Q9 MinIO 版本、Q10 外部访问、Q11 DI 连接模式）
-3. **Phase 1 详细设计**（代码级方案，逐任务拆解，含 SQL 审计层和健康检查端点）
-4. **原型验证**（DuckDB `:memory:` + MinIO VIEW 的基本通路 + catalog 同步线程 + readinessProbe）
+2. **验证 Q9**：确认 MinIO 版本是否支持 `PutObject If-Match`（决定 CAS vs leader election）
+3. **对齐开放问题 Q2-Q11**（确定场景细节）
+4. **Phase 1 原型验证**（按优先级顺序）：
+   - a. DuckDB `:memory:` + Secret Manager + MinIO S3 连接
+   - b. `catalog.json` CAS 写入 + ETag 轮询 + reconcile（含 DROP VIEW 传播）
+   - c. DuckDB Parser AST 白名单 PoC
+   - d. HTTP `/healthz` + `/ready`（基于 `initial_sync_done_`）
 5. **性能基线测试**（单实例 TPC-H on MinIO Parquet，校准第七节性能模型）
-6. **安全审计**（验证 RC-04/RC-05 修复效果：尝试 `read_parquet` 和 `duckdb_settings()` 查询是否被拦截）
+6. **安全审计**（验证 AST 白名单：尝试各种绕过路径——CTE、子查询、函数别名等）
 
 ---
 
 ## 附录 A：审核项与修复对照表
 
-| 审核编号 | 严重度 | 问题 | 文档修复位置 | 路线图编号 |
+> v2.1 更新：反映 Catalog-first CAS、AST 白名单前置、Secret Manager 前置等修订。
+
+| 审核编号 | 严重度 | 问题 | v2.1 修复方案 | 路线图编号 |
 |---------|--------|------|-------------|-----------|
-| RC-01 | CRITICAL | `:memory:` 路径被 `fs::absolute()` 破坏 | 1.3（代码级前置条件） | P1-01 |
-| RC-02 | CRITICAL | Catalog 双对象非原子写入 | 4.1.3（单对象写入） | P1-03 |
-| RC-03 | CRITICAL | DDL 成功但 MinIO 持久化失败 | 4.1.3（回滚机制） | P1-03 |
-| RC-04 | CRITICAL | 任意 SQL 执行无限制 | 4.3.1（SQL 审计层） | P1-05, P2-11 |
-| RC-05 | CRITICAL | S3 凭证通过 `duckdb_settings()` 泄露 | 4.3.2（凭证隐藏） | P1-05, P2-10 |
-| RC-06 | CRITICAL | 新 Pod catalog 未加载即接收流量 | 4.1.3（readinessProbe）, 6.1 | P1-04, P1-07 |
-| RC-07 | CRITICAL | Catalog 同步与用户查询事务冲突 | 4.1.3（独立 Connection） | P1-04 |
-| RH-01 | HIGH | 性能估算偏乐观 | 7.1-7.4（全面修正） | — |
-| RH-02 | HIGH | Extension LOAD 无 INSTALL 失败 | 4.4（扩展预安装） | P1-09 |
-| RH-03 | HIGH | INIT_SQL 不支持 `${VAR}` | 4.2（环境变量替换） | P1-02 |
-| RH-04 | HIGH | READONLY 与 catalog DDL 互斥 | 4.4（移除 READONLY 依赖） | P1-06 |
-| RH-05 | HIGH | S3 OCC 无实现路径 | 4.1.4（MinIO ETag） | P3-03 |
-| RH-06 | HIGH | CPU-only HPA 不适合 OLAP | 6.1（多指标 HPA） | P3-02 |
-| RH-07 | HIGH | exec probe 暴露密码 | 6.1（HTTP 健康检查） | P1-07 |
-| RH-08 | HIGH | 无 PodDisruptionBudget | 6.1（PDB） | P1-08 |
-| RH-09 | HIGH | 无 Pod 反亲和 | 6.1（podAntiAffinity） | P1-08 |
-| RH-10 | HIGH | DDL 无访问控制 | 4.3.3（角色控制） | P1-06 |
-| RH-11 | HIGH | JWT 密钥无轮转 | Phase 2 K8s Secret | P2-12, P4-06 |
+| RC-01 | CRITICAL | `:memory:` 路径被 `fs::absolute()` 破坏 | 1.3：跳过 `fs::absolute` | P1-01 |
+| RC-02 | CRITICAL | Catalog 写入非原子 | 4.1.3：单对象 `catalog.json` + ETag 变更检测 | P1-03 |
+| RC-03 | CRITICAL | DDL 本地执行后持久化失败 | 4.1.3：Catalog-first CAS，MinIO 成功才本地 reconcile | P1-03 |
+| RC-04 | CRITICAL | 任意 SQL 执行无限制 | 4.3.1：Phase 1 AST 白名单（DuckDB Parser） | P1-05 |
+| RC-05 | CRITICAL | S3 凭证通过 `duckdb_settings()` 泄露 | 4.3.2：Phase 1 Secret Manager + AST 白名单双重保护 | P1-02, P1-05 |
+| RC-06 | CRITICAL | 新 Pod catalog 未加载即接收流量 | 4.1.3：`initial_sync_done_` 标志（兼容空 catalog） | P1-04, P1-07 |
+| RC-07 | CRITICAL | Catalog 同步与用户查询冲突 | 4.1.3：独立 Connection + reconcile（含 DROP 传播） | P1-04 |
+| RH-01 | HIGH | 性能估算偏乐观 | 7.1-7.4：冷/热区分，下调 5-10x | — |
+| RH-02 | HIGH | Extension LOAD 无 INSTALL 失败 | 4.4：Dockerfile 预安装 | P1-09 |
+| RH-03 | HIGH | INIT_SQL 不支持 `${VAR}` | 4.2：环境变量替换 | P1-02 |
+| RH-04 | HIGH | READONLY 与 catalog DDL 互斥 | 4.4：SQL 审计层替代 READONLY | P1-05 |
+| RH-05 | HIGH | S3 OCC 无实现路径 | 4.1.4：MinIO ETag CAS，备选 leader election | P1-03 |
+| RH-06 | HIGH | CPU-only HPA 不适合 OLAP | 6.1：多指标 HPA | P3-02 |
+| RH-07 | HIGH | exec probe 暴露密码 | 6.1：HTTP `/healthz` 端点 | P1-07 |
+| RH-08 | HIGH | PDB `minAvailable` 过低 | 6.1：`minAvailable: 2` | P1-08 |
+| RH-09 | HIGH | 无 Pod 反亲和 | 6.1：podAntiAffinity + topologySpread | P1-08 |
+| RH-10 | HIGH | DDL 无访问控制 | 4.3.3：双密码 + JWT role claim | P1-06 |
+| RH-11 | HIGH | JWT 密钥无轮转 | Phase 2 K8s Secret | P2-10, P4-06 |
 | RH-12 | HIGH | 限流 per-instance | Phase 2/3 | P2-05, P3-11 |
-| RH-13 | HIGH | 同步线程无存活监控 | 4.1.3（watchdog） | P1-04 |
-| RH-14 | HIGH | 无外部访问路径 | 6.2（Ingress） | P3-10 |
+| RH-13 | HIGH | 同步线程无存活监控 | 4.1.3：watchdog 心跳 | P1-04 |
+| RH-14 | HIGH | 无外部访问路径 | 6.2：gRPC Ingress（注意 L7 会话亲和） | P3-10 |
+
+### 附录 B：v2.1 二次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.1 修复 |
+|------|--------|------|----------|
+| V21-01 | CRITICAL | "单对象原子写"实际仍是双对象协议 | 移除 `version` 文件，统一用 `catalog.json` ETag |
+| V21-02 | CRITICAL | `CREATE OR REPLACE VIEW` 不传播 DROP VIEW | reconcile 算法显式删除 catalog 中不存在的 VIEW |
+| V21-03 | CRITICAL | DDL 回滚（DROP 的 pre-image）不可靠 | Catalog-first：CAS 成功才 reconcile，无需回滚 |
+| V21-04 | HIGH | `local_version_ > 0` 让空 catalog 首次部署永不就绪 | 改用 `initial_sync_done_` 标志 |
+| V21-05 | HIGH | 黑名单 SQL 审计绕过面过大 | Phase 1 直接上 DuckDB Parser AST 白名单 |
+| V21-06 | HIGH | username 约定的角色绑定过弱 | 双密码 + JWT role claim |
+| V21-07 | MEDIUM | PDB `minAvailable: 1` HA 偏弱 | `minAvailable: 2` + topologySpreadConstraints |

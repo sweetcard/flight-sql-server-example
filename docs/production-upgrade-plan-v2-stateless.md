@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-14（v2.3 四次审核后修订）
+**最后更新：** 2026-02-15（v2.4 五次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 4 轮修订完成（v2.3），可进入实现阶段
+**审核状态：** 5 维专家审核 + 5 轮修订完成（v2.4），可进入实现阶段
 
 ---
 
@@ -349,7 +349,8 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
             // 4. 预验证通过 → CAS 写回 MinIO
             auto cas_result = WriteCatalogToMinIO(new_catalog, etag);
             if (cas_result.ok()) {
-                // 5. 已提交 → reconcile 本地（用 sync_connection_）
+                // 5. 已提交 → reconcile 本地（持锁串行化）
+                std::lock_guard<std::mutex> lock(catalog_mutex_);
                 auto apply_result = ReconcileLocal(sync_connection_, new_catalog);
                 if (!apply_result.ok()) {
                     // 提交后本地应用失败：不回滚全局 catalog
@@ -383,7 +384,12 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
 >
 > **DDL 与事务**：VIEW DDL 操作的是集群级 catalog（MinIO），不属于单实例 DuckDB 事务范畴。`transaction_id != ""` 时直接拒绝 VIEW DDL，避免语义混乱。
 >
-> **Read-after-write 一致性说明**：正常路径下（步骤 5 reconcile 成功），DDL 发起实例立即可见新 VIEW。在降级路径（极低概率：CAS 成功但本地 reconcile 失败），该实例被摘除，客户端重连后打到其他已同步的实例。对于 Q8（DI 是否期望 DDL 后立即可查），答案是：同连接（同实例）上正常路径保证 read-after-write；降级路径牺牲了可用性（实例下线）而非一致性（catalog 已正确持久化）。跨实例的一致性为最终一致（5-10s 同步间隔）。
+> **Read-after-write 一致性说明**：
+> - **正常路径**（步骤 5 reconcile 成功，绝大多数情况）：DDL 发起实例立即可见新 VIEW，同连接 read-after-write 有保证。
+> - **降级路径**（极低概率：CAS 成功但本地 reconcile 失败）：`mark_not_ready_` 被设置，readinessProbe 失败后 K8s 将该实例从 Service Endpoints 摘除。**注意**：readiness 仅影响新连接路由，已有 TCP 连接上的后续请求仍会打到该实例。因此降级路径下同连接的 read-after-write **不保证**——DDL 返回成功但同连接后续 SELECT 可能看不到新 VIEW。DI 的 JDBC 长连接可能命中此窗口。
+> - **缓解措施**：(1) 预验证（步骤 3）已通过 BEGIN/ROLLBACK 确认 SQL 合法，步骤 5 失败的概率极低（仅可能是并发 reconcile 冲突等极端场景）；(2) 同步线程下一轮会修复并清除 `mark_not_ready_`；(3) 若需强保证，可在 DDL 返回成功后额外做一次 `SELECT * FROM <new_view> LIMIT 0` 验证。
+> - **跨实例**：最终一致（5-10s 同步间隔）。
+> - **对 Q8 的回答**：正常路径满足"DDL 后立即可查"。极端降级场景下存在短暂窗口，但概率极低且可自恢复。
 
 **Catalog 格式**（`catalog.json`，单对象）：
 
@@ -473,9 +479,13 @@ void CatalogSyncThread() {
 
             if (new_etag != last_etag) {
                 auto catalog = ReadCatalogFromMinIO();
-                ReconcileLocal(sync_connection, catalog);
+                {
+                    std::lock_guard<std::mutex> lock(catalog_mutex_);
+                    ReconcileLocal(sync_connection, catalog);
+                    local_catalog_ = catalog;
+                    mark_not_ready_ = false;  // reconcile 成功，恢复就绪
+                }
                 last_etag = new_etag;
-                local_catalog_ = catalog;
                 initial_sync_done_ = true;  // 首次同步完成标记
                 ARROW_LOG(INFO) << "Catalog synced to version " << catalog.version;
             }
@@ -502,14 +512,13 @@ bool IsReady() {
 }
 ```
 
-> **降级与恢复**（v2.3 修正）：`mark_not_ready_` 在 DDL 提交后本地 reconcile 失败时被设为 `true`，`IsReady()` 返回 `false`，K8s 摘除该实例。同步线程下一轮 reconcile 成功后清除该标志：
-
-```cpp
-// CatalogSyncThread 中 reconcile 成功后
-ReconcileLocal(sync_connection, catalog);
-// ... 如果 reconcile 成功：
-mark_not_ready_ = false;  // 恢复就绪状态
-```
+> **降级与恢复**（v2.3 修正）：`mark_not_ready_` 在 DDL 提交后本地 reconcile 失败时被设为 `true`，`IsReady()` 返回 `false`，K8s 摘除该实例。同步线程下一轮 reconcile 成功后在锁内清除 `mark_not_ready_ = false`，恢复就绪状态。
+>
+> **Reconcile 串行化**（v2.4 新增）：DDL 提交路径（步骤 5）和同步线程都会调用 `ReconcileLocal`，必须通过 `catalog_mutex_` 互斥锁串行化。原因：
+> - DuckDB 元数据 DDL（CREATE/DROP VIEW）在同一实例上并发执行可能互相干扰
+> - 并发 reconcile 可能导致本地 VIEW 集合在中间状态被另一方读取，触发误判
+> - 锁粒度：仅包裹 reconcile 操作本身（毫秒级），不影响查询吞吐
+> - 预验证（步骤 3）在独立连接上用事务包裹执行，**不需要持锁**（与 reconcile 连接隔离）
 
 **新实例冷启动**：同步线程首次运行时 `last_etag=""` 必然触发全量同步。如果 MinIO 上尚无 catalog.json（全新部署），则创建空 catalog 并标记 `initial_sync_done_=true`。无需 initContainer。
 
@@ -704,6 +713,12 @@ CREATE SECRET minio_secret (
 ┌─────────────────────────────────────────┐
 │ SQL 审计层（新增，所有 SQL 入口统一调用） │
 │                                          │
+│ 0. 多语句检查（v2.4 新增）：              │
+│    duckdb::Parser 解析后得到语句列表，    │
+│    必须遍历并逐条审计每条语句。           │
+│    若任一语句不合规则整体拒绝。           │
+│    （不能只审计首条——多语句可藏恶意尾部） │
+│                                          │
 │ 1. 解析 SQL 类型（SELECT/DDL/DML/其他）   │
 │ 2. 检查用户角色                           │
 │    - query 角色：仅允许 SELECT            │
@@ -715,9 +730,13 @@ CREATE SECRET minio_secret (
 │    - 仅允许查询已注册的 VIEW              │
 │ 4. 记录审计日志                           │
 └─────────────────────────────────────────┘
-    ↓ 通过
+    ↓ 全部语句通过
 DuckDB 执行
 ```
+
+> **v2.4 修正：多语句绕过防护**：当前服务端实现中 `Prepare` 失败时会回退到 `CreateDirectQuery`（`duckdb_server.cpp:731`），该路径支持多语句执行。如果审计只检查首条语句，攻击者可构造 `SELECT 1; DROP VIEW orders; COPY ... TO 's3://...'` 绕过白名单。
+>
+> **审计策略**：`duckdb::Parser::ParseQuery(sql)` 返回 `vector<unique_ptr<SQLStatement>>`，审计层必须遍历**每一条**语句并独立检查。任一语句不合规则整体拒绝，不执行任何部分。这消除了多语句绕过面。
 
 **实现策略**：
 
@@ -1486,3 +1505,11 @@ spec:
 | V23-03 | HIGH | `mark_not_ready_` 未接入 `IsReady()`，降级语义不闭环 | 4.1.3：`IsReady()` 增加 `!mark_not_ready_` 条件；同步线程 reconcile 成功后清除标志恢复就绪 |
 | V23-04 | HIGH | Reconcile SQL 拼接未做标识符安全处理，注入/语法错误风险 | 4.1.3：新增 `QuoteIdentifier()` 函数，VIEW 名用 SQL 标准双引号包裹+转义 |
 | V23-05 | MEDIUM | RH-03 路线图映射错误（指向 P1-05 而非 P1-02） | 〇节 HIGH 表：RH-03 修正映射到 P1-02 |
+
+### 附录 E：v2.4 五次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.4 修复 |
+|------|--------|------|----------|
+| V24-01 | HIGH | 多语句绕过：审计只查首条语句，尾部语句可逃逸 | 4.3.1：审计层使用 `duckdb::Parser` 解析后遍历 **每条** 语句逐一检查，任一不合规则整体拒绝 |
+| V24-02 | MEDIUM | 降级路径 read-after-write 描述偏乐观（已有连接不受 readiness 摘除影响） | 4.1.3：明确区分正常路径（保证）vs 降级路径（不保证，已有连接短暂窗口），增加缓解措施说明 |
+| V24-03 | MEDIUM | DDL 路径与同步线程并发 ReconcileLocal 无串行化 | 4.1.3：新增 `catalog_mutex_` 互斥锁，DDL 步骤 5 和同步线程 reconcile 均持锁执行。预验证（步骤 3）在独立连接+事务中，不需持锁 |

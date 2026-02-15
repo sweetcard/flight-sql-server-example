@@ -24,9 +24,11 @@ arrow = { version = "56", features = ["ipc"] }
 arrow-flight = { version = "56", features = ["flight-sql"] }
 arrow-schema = "56"
 arrow-array = "56"
+arrow-ipc = "56"
 
 # DuckDB 1.4.4 (arrow ^56)
 duckdb = { version = "1.4.4", features = ["bundled"] }
+libduckdb-sys = "1.4.4"
 
 # gRPC (0.13 — matches arrow-flight 56.x)
 tonic = { version = "0.13", features = ["tls-ring"] }
@@ -51,6 +53,8 @@ clap = { version = "4", features = ["derive", "env"] }
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
+bytes = "1"
 dashmap = "6"
+once_cell = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

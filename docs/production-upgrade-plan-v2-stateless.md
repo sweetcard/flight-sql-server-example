@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.14 十五次审核后修订）
+**最后更新：** 2026-02-15（v2.15 Iceberg/DuckLake 借鉴后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 15 轮修订完成（v2.14）；架构设计已收敛，**需先验证 Q9（MinIO If-Match 支持）后方可启动 Phase 1 实现**
+**审核状态：** 5 维专家审核 + 15 轮修订 + Iceberg/DuckLake 架构借鉴完成（v2.15）；架构设计已收敛，**需先验证 Q9（MinIO If-Match 支持）后方可启动 Phase 1 实现**
 
 ---
 
@@ -326,7 +326,16 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
         }
 
         // Catalog-first：预验证 → CAS 提交 → reconcile 本地
-        for (int retry = 0; retry < 3; ++retry) {
+        // [L1] 可配置重试 + 指数退避（借鉴 DuckLake 的 max_retry_count / retry_wait_ms / retry_backoff）
+        const int max_retry = config.catalog_max_retry;           // 默认 5，env: CATALOG_MAX_RETRY
+        const int base_wait_ms = config.catalog_retry_wait_ms;    // 默认 100ms，env: CATALOG_RETRY_WAIT_MS
+        const double backoff = config.catalog_retry_backoff;      // 默认 2.0，env: CATALOG_RETRY_BACKOFF
+        for (int retry = 0; retry < max_retry; ++retry) {
+            if (retry > 0) {
+                // 指数退避：100ms → 200ms → 400ms → 800ms → ...
+                int wait_ms = base_wait_ms * std::pow(backoff, retry - 1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+            }
             // 1. 读取当前 catalog + ETag（404 时 bootstrap 空 catalog）
             //    统一签名：Result<CatalogWithETag> ReadCatalogFromMinIO()
             auto [catalog, etag] = ReadCatalogFromMinIO();
@@ -360,6 +369,14 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
             // 4. 预验证通过 → CAS 写回 MinIO
             auto cas_result = WriteCatalogToMinIO(new_catalog, etag);
             if (cas_result.ok()) {
+                // [L2] Best-effort 归档旧版本（借鉴 Iceberg 不可变历史）
+                // 失败不阻塞主流程，为审计和回滚提供基础
+                try {
+                    CopyObject("catalog.json", "catalog-v" + std::to_string(catalog.version) + ".json");
+                } catch (...) {
+                    ARROW_LOG(WARNING) << "Catalog archive failed for v" << catalog.version;
+                }
+
                 // 5. 已提交 → reconcile 本地（持锁串行化）
                 std::lock_guard<std::mutex> lock(catalog_mutex_);
                 auto apply_result = ReconcileLocal(sync_connection_, new_catalog);
@@ -378,7 +395,8 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
             }
             return cas_result.status();  // 其他 MinIO 错误
         }
-        return Status::IOError("Catalog CAS 写入重试次数耗尽");
+        return Status::IOError("Catalog CAS 写入重试次数耗尽（max_retry=" +
+                               std::to_string(max_retry) + "）");
     }
 
     // 非 VIEW DDL/DML 正常执行
@@ -1189,7 +1207,7 @@ Instance #2 被 K8s 杀掉
 |------|------|---------|--------|-----------|
 | P1-01 | 修复 `:memory:` 路径处理（跳过 `fs::absolute`） | `flight_sql_library.cpp:270` | **CRITICAL** | RC-01 |
 | P1-02 | MinIO/S3 连接配置：DuckDB Secret Manager + 环境变量替换 | `flight_sql_library.cpp` | **CRITICAL** | RC-05, RH-03 |
-| P1-03 | Catalog-first DDL：CAS 写入 catalog.json + ETag 条件写入 | `duckdb_server.cpp`, 新增 `catalog_manager.cpp` | **CRITICAL** | RC-02, RC-03 |
+| P1-03 | Catalog-first DDL：CAS 写入 catalog.json + ETag 条件写入 + 可配置指数退避 + 旧版本归档 | `duckdb_server.cpp`, 新增 `catalog_manager.cpp` | **CRITICAL** | RC-02, RC-03 |
 | P1-04 | Catalog 同步线程（独立 Connection + ETag 轮询 + reconcile + watchdog） | 新增 `catalog_manager.cpp` | **CRITICAL** | RC-06, RC-07, RH-13 |
 | P1-05 | SQL 审计层：AST 白名单 + 多语句逐条审计 + 票据 handle 映射（含 TTL/容量/一次性消费） | `duckdb_server.cpp`, 新增 `sql_audit.cpp` | **CRITICAL** | RC-04, RC-05 |
 | P1-06 | 双用户认证 + JWT role claim（query/admin 独立密码） | `flight_sql_security.cpp`, `duckdb_server.cpp` | **CRITICAL** | RH-10 |
@@ -1373,6 +1391,13 @@ spec:
               value: "s3://warehouse/_catalog"
             - name: CATALOG_SYNC_INTERVAL_SEC
               value: "10"
+            # [L1] CAS 重试配置（借鉴 DuckLake 可配置退避）
+            - name: CATALOG_MAX_RETRY
+              value: "5"                # CAS 最大重试次数（默认 5）
+            - name: CATALOG_RETRY_WAIT_MS
+              value: "100"              # 首次退避等待（默认 100ms）
+            - name: CATALOG_RETRY_BACKOFF
+              value: "2.0"              # 退避倍数（默认 2.0：100→200→400→800ms）
           volumeMounts:
             - name: tls-certs
               mountPath: /tls
@@ -1768,3 +1793,13 @@ spec:
 | V214-03 | MEDIUM | 404"其他错误"分支缺 `ARROW_LOG(ERROR)`（V213-03 修复不完整） | 该分支补充错误日志，含 `consecutive_failures` 计数 |
 | V214-04 | MEDIUM | 同步线程 `catch` 路径不计入 `consecutive_failures`，与主失败策略不一致 | catch 中 `++consecutive_failures` + 阈值降级 + 日志，不再纯依赖心跳超时 |
 | V214-05 | LOW | "`time_point` 支持 lock-free atomic"表述不严谨 | 改为 `std::atomic<int64_t>`（epoch ms），明确布尔 lock-free、时间戳用 int64 |
+
+### 附录 P：v2.15 Iceberg/DuckLake 架构借鉴
+
+> 基于 `docs/iceberg-ducklake-comparison.md` 的分析，将可直接落地到 Phase 1 的借鉴项应用到方案中。
+
+| 编号 | 来源 | 借鉴点 | 改动位置 | 说明 |
+|------|------|--------|---------|------|
+| L1 | DuckLake | CAS 重试可配置 + 指数退避 | 4.1.3 DDL 伪代码、6.1 K8s YAML | 原硬编码 `retry < 3` 无退避 → 可配置 `CATALOG_MAX_RETRY`(5)、`CATALOG_RETRY_WAIT_MS`(100)、`CATALOG_RETRY_BACKOFF`(2.0)，指数退避 100→200→400→800ms |
+| L2 | Iceberg | CAS 成功后归档旧版 catalog | 4.1.3 DDL 伪代码 CAS 成功分支 | 借鉴 Iceberg 不可变历史：CAS 成功后 best-effort `CopyObject` 旧版本到 `catalog-v{N}.json`，失败仅 WARNING 不阻塞 |
+| — | DuckLake | P1-03 描述扩展 | 五、路线图 Phase 1 | P1-03 追加"可配置指数退避 + 旧版本归档" |

@@ -201,14 +201,14 @@ CREATE OR REPLACE SECRET s3_ducklake_secret (
 
 ## 五、可落地的借鉴项
 
-| 编号 | 来源 | 借鉴点 | 适用阶段 | 影响 | 建议 |
-|------|------|--------|---------|------|------|
-| **L1** | DuckLake | CAS 重试加指数退避 + 可配置参数 | **Phase 1** | 小 | `catalog_max_retry`、`catalog_retry_wait_ms`、`catalog_retry_backoff` 三个配置项 |
-| **L2** | Iceberg | 保留旧版 catalog（MinIO 版本控制或归档文件） | Phase 2 | 小 | CAS 成功后 COPY 旧 ETag 到 `catalog-v{N}.json` 归档 |
-| **L3** | DuckLake | catalog.json 增加 `change_log` 字段记录 DDL 历史 | Phase 3 | 中 | 每次 CAS 在 `change_log` 追加 `{snapshot, action, view, timestamp, instance}` |
-| **L4** | DuckLake | **评估 catalog 从 MinIO JSON 迁移到 MySQL 表** | Phase 3-4 | **大** | 消除 CAS/If-Match 依赖，简化并发模型，利用已有 MySQL |
-| **L5** | DuckLake | VIEW 定义的 `begin_snapshot`/`end_snapshot` 语义 | Phase 4 | 中 | Time travel / catalog 回滚基础 |
-| **L6** | DuckLake | 若 catalog 迁移到 MySQL，用 DB 级权限简化审计层 | Phase 4 | 中 | 替代部分 AST 白名单逻辑 |
+| 编号 | 来源 | 借鉴点 | 适用阶段 | 影响 | 建议 | 状态 |
+|------|------|--------|---------|------|------|------|
+| **L1** | DuckLake | CAS 重试加指数退避 + 可配置参数 | **Phase 1** | 小 | `catalog_max_retry`、`catalog_retry_wait_ms`、`catalog_retry_backoff` 三个配置项 | **已应用 v2.15** |
+| **L2** | Iceberg | 保留旧版 catalog（MinIO 版本控制或归档文件） | **Phase 1** | 小 | CAS 成功后 COPY 旧 ETag 到 `catalog-v{N}.json` 归档 | **已应用 v2.15** |
+| **L3** | DuckLake | catalog.json 增加 `change_log` 字段记录 DDL 历史 | Phase 3 | 中 | 每次 CAS 在 `change_log` 追加 `{snapshot, action, view, timestamp, instance}` | 待定 |
+| **L4** | DuckLake | **评估 catalog 从 MinIO JSON 迁移到 MySQL 表** | Phase 3-4 | **大** | 消除 CAS/If-Match 依赖，简化并发模型，利用已有 MySQL | 待定 |
+| **L5** | DuckLake | VIEW 定义的 `begin_snapshot`/`end_snapshot` 语义 | Phase 4 | 中 | Time travel / catalog 回滚基础 | 待定 |
+| **L6** | DuckLake | 若 catalog 迁移到 MySQL，用 DB 级权限简化审计层 | Phase 4 | 中 | 替代部分 AST 白名单逻辑 | 待定 |
 
 ---
 

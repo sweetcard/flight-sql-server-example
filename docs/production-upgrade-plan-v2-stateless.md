@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-14（专家审核后修订）
+**最后更新：** 2026-02-14（v2.2 三次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核完成（DuckDB/OLAP、分布式系统、K8s/基础设施、安全架构、Flight SQL 协议）
+**审核状态：** 5 维专家审核 + 二次/三次审核完成（v2.2，共 3 轮修订）
 
 ---
 
@@ -115,12 +115,15 @@ DuckDB 从"有状态数据库"变为"无状态 Parquet 查询引擎"。这一转
 ### 1.4 典型 VIEW 定义示例
 
 ```sql
--- MinIO 连接配置（通过 INIT_SQL_COMMANDS 注入）
-SET s3_endpoint = 'minio.internal:9000';
-SET s3_access_key_id = '${MINIO_ACCESS_KEY}';
-SET s3_secret_access_key = '${MINIO_SECRET_KEY}';
-SET s3_use_ssl = false;
-SET s3_url_style = 'path';
+-- MinIO 连接配置（通过 INIT_SQL_COMMANDS 注入，使用 Secret Manager）
+CREATE SECRET minio_secret (
+    TYPE S3,
+    KEY_ID '${MINIO_ACCESS_KEY}',
+    SECRET '${MINIO_SECRET_KEY}',
+    ENDPOINT 'minio.internal:9000',
+    USE_SSL false,
+    URL_STYLE 'path'
+);
 
 -- VIEW 映射 Parquet 文件
 CREATE VIEW orders AS
@@ -236,7 +239,7 @@ CREATE VIEW lineitem AS
 | DuckDB 运行模式 | 纯内存（`:memory:`），需修复 `fs::absolute` 问题（RC-01） | 无需本地文件，实例无状态 |
 | 数据访问方式 | `read_parquet('s3://...')` 的 VIEW | 解耦存储与计算 |
 | 实例间状态 | 仅 catalog 共享（MinIO），单对象原子写入（RC-02） | 数据无状态，catalog 通过 MinIO 自同步 |
-| VIEW 定义来源 | Flight SQL 自管理，DDL 失败回滚（RC-03） | DDL 经 Flight SQL 执行后自动持久化到 MinIO |
+| VIEW 定义来源 | Flight SQL 自管理，Catalog-first CAS（RC-03） | DDL 先 CAS 写入 MinIO，成功后 reconcile 到本地 |
 | 写入路径 | DI → MinIO（Parquet）+ DI → Flight SQL（DDL） | 数据和元数据分离 |
 | 读保护方式 | SQL 审计层（非 DuckDB READONLY 模式，RH-04） | READONLY 与 catalog DDL 互斥 |
 | 扩缩策略 | K8s HPA（CPU + memory + 自定义 metrics，RH-06） | 无状态，秒级扩缩 |
@@ -315,24 +318,46 @@ DI ──JDBC CREATE VIEW──→ [Flight SQL #1]（LB 选中）
 arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
     auto sql = update.query;
 
+    // VIEW DDL 禁止在事务内执行（事务绑定到单实例，与集群 catalog 语义冲突）
     if (IsViewDDL(sql)) {
-        // Catalog-first：先更新 MinIO，再应用本地
+        if (!command.transaction_id.empty()) {
+            return Status::Invalid(
+                "VIEW DDL 不允许在事务内执行，请使用 auto-commit 模式");
+        }
+
+        // Catalog-first：预验证 → CAS 提交 → reconcile 本地
         for (int retry = 0; retry < 3; ++retry) {
-            // 1. 读取当前 catalog + ETag
+            // 1. 读取当前 catalog + ETag（404 时 bootstrap 空 catalog）
             auto [catalog, etag] = ReadCatalogFromMinIO();
+            //    如果 404：用 If-None-Match:* 创建空 catalog，
+            //    成功后 etag = 新 ETag；412 则 GET 已有 catalog
 
-            // 2. 在内存中修改 catalog（不碰本地 DuckDB）
+            // 2. 在内存中构建新 catalog（不碰本地 DuckDB）
             auto new_catalog = catalog.ApplyDDL(sql);
-            // ApplyDDL 处理: CREATE VIEW → 添加条目
-            //                DROP VIEW → 删除条目
-            //                CREATE OR REPLACE VIEW → 替换条目
 
-            // 3. CAS 写回 MinIO
+            // 3. 预验证：在临时连接上试执行，确认 SQL 合法
+            //    （防止提交坏 catalog 导致全集群同步失败）
+            auto validate_conn = CreateDedicatedConnection();
+            auto validate_result = TryReconcile(validate_conn, new_catalog);
+            if (!validate_result.ok()) {
+                return Status::Invalid("DDL 预验证失败: ",
+                                       validate_result.message());
+            }
+
+            // 4. 预验证通过 → CAS 写回 MinIO
             auto cas_result = WriteCatalogToMinIO(new_catalog, etag);
             if (cas_result.ok()) {
-                // 4. MinIO 已持久化 → 按新快照应用到本地
-                ReconcileLocal(sync_connection_, new_catalog);
-                return 1;  // 成功
+                // 5. 已提交 → reconcile 本地（用 sync_connection_）
+                auto apply_result = ReconcileLocal(sync_connection_, new_catalog);
+                if (!apply_result.ok()) {
+                    // 提交后本地应用失败：不回滚全局 catalog
+                    // 标记本实例 not-ready，等待同步线程下次 reconcile 修复
+                    ARROW_LOG(ERROR) << "Catalog 已提交但本地应用失败: "
+                                     << apply_result.message()
+                                     << " — 实例将置为 not-ready";
+                    mark_not_ready_ = true;
+                }
+                return 1;  // 向客户端返回成功（catalog 已持久化）
             }
             if (cas_result.Is412Conflict()) {
                 continue;  // ETag 冲突，重试
@@ -349,7 +374,12 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
 }
 ```
 
-> **关键区别**：DDL 不再直接执行到本地 DuckDB 再回滚，而是先在 MinIO 上完成持久化（CAS），成功后才应用到本地。如果 CAS 失败，本地 DuckDB 完全未改动，无需回滚。
+> **三阶段安全保证**：
+> 1. **预验证**（步骤 3）：在临时 DuckDB 连接上 dry-run 新 catalog，拦截语法错误、VIEW 定义引用不存在的函数等问题。预验证失败 → 不提交，直接返回错误。
+> 2. **CAS 提交**（步骤 4）：预验证通过才写入 MinIO。CAS 确保并发安全。
+> 3. **降级语义**（步骤 5）：如果提交后本地 reconcile 意外失败（极低概率——预验证已通过），不回滚全局 catalog（它是正确的），而是将本实例标记为 not-ready。同步线程下一轮会重新 reconcile。其他实例不受影响。
+>
+> **DDL 与事务**：VIEW DDL 操作的是集群级 catalog（MinIO），不属于单实例 DuckDB 事务范畴。`transaction_id != ""` 时直接拒绝 VIEW DDL，避免语义混乱。
 
 **Catalog 格式**（`catalog.json`，单对象）：
 
@@ -453,6 +483,23 @@ bool IsReady() {
 
 **新实例冷启动**：同步线程首次运行时 `last_etag=""` 必然触发全量同步。如果 MinIO 上尚无 catalog.json（全新部署），则创建空 catalog 并标记 `initial_sync_done_=true`。无需 initContainer。
 
+**Bootstrap 协议**（全新部署、catalog.json 尚不存在时）：
+
+```
+场景 A：同步线程发现 404（catalog 不存在）
+  → 创建空 catalog（`{"version":0, "views":{}}`）
+  → CAS 写入 MinIO，使用 If-None-Match: *（仅当对象不存在时写入）
+    ├── 成功（201）→ initial_sync_done_ = true，正常服务
+    └── 412 冲突（其他实例已创建）→ GET 读取已有 catalog → reconcile → initial_sync_done_ = true
+
+场景 B：DDL 请求到达但 catalog.json 不存在
+  → ReadCatalogFromMinIO() 返回 404
+  → 先以 If-None-Match: * 创建空 catalog（同场景 A）
+  → 然后正常走 CAS DDL 流程（ApplyDDL → 预验证 → If-Match 写入）
+```
+
+> **为什么需要 `If-None-Match: *`**：多个 Pod 同时冷启动时，都可能检测到 catalog 不存在并尝试初始化。`If-None-Match: *` 保证只有第一个写入成功，其余 Pod 收到 412 后读取已有的 catalog。避免后写者覆盖先写者（包括先写者可能已经接收了 DDL 并写入了 VIEW 定义）。
+
 #### 4.1.4 并发 DDL 安全性
 
 两个 DI 请求同时发 CREATE VIEW 到不同实例的场景：
@@ -540,7 +587,7 @@ s3://warehouse/_catalog/
 
 DI 仍然将 VIEW 定义保存到 MySQL，这作为**独立备份**保留：
 - MySQL 中的定义是 DI 的业务记录，供 DI 自身管理使用
-- MinIO 上的 `views.sql` 是 Flight SQL 集群的运行时 catalog
+- MinIO 上的 `catalog.json` 是 Flight SQL 集群的运行时 catalog
 - 两者独立，互不依赖
 - 灾难恢复时可从任一来源重建
 
@@ -577,11 +624,20 @@ env:
         key: access-key
 ```
 
-然后在 `INIT_SQL_COMMANDS` 中引用：
+然后在 `INIT_SQL_COMMANDS` 中使用 **DuckDB Secret Manager**（RC-05：避免凭证通过 `duckdb_settings()` 泄露）：
 ```sql
-SET s3_access_key_id = '${MINIO_ACCESS_KEY}';
-SET s3_secret_access_key = '${MINIO_SECRET_KEY}';
+-- 推荐：Secret Manager（凭证不可通过 duckdb_settings() 查询）
+CREATE SECRET minio_secret (
+    TYPE S3,
+    KEY_ID '${MINIO_ACCESS_KEY}',
+    SECRET '${MINIO_SECRET_KEY}',
+    ENDPOINT 'minio.storage:9000',
+    USE_SSL false,
+    URL_STYLE 'path'
+);
 ```
+
+> **为什么不用 `SET s3_access_key_id`**：`SET` 注入的凭证可通过 `SELECT * FROM duckdb_settings()` 查看，任何已认证用户（含只读 query 角色）均可读取。Secret Manager 的凭证不暴露在 `duckdb_settings()` 中，配合 AST 白名单（禁止 `duckdb_secrets()`）实现双重保护。
 
 > **注意**：当前 `flight_sql_library.cpp` 的 `INIT_SQL_COMMANDS` 处理需要增强，支持环境变量替换。
 
@@ -698,10 +754,9 @@ SET memory_limit = '2GB';
 -- 线程数（与 Pod CPU 限制对齐）
 SET threads = 4;
 
--- S3/MinIO 连接参数（Phase 2 后改用 Secret Manager，见 4.3.2）
-SET s3_endpoint = 'minio.internal:9000';
-SET s3_use_ssl = false;
-SET s3_url_style = 'path';
+-- S3/MinIO 连接参数（Phase 1 即使用 Secret Manager，见 4.2 / 4.3.2）
+-- 以下 SET 仅用于非敏感的连接参数（非凭证）
+-- 凭证通过 CREATE SECRET 注入，不使用 SET s3_access_key_id
 SET s3_region = 'us-east-1';
 
 -- httpfs 并行度（提升远程 Parquet 扫描吞吐）
@@ -948,7 +1003,7 @@ Instance #2 被 K8s 杀掉
 |------|------|---------|--------|-----------|
 | P3-01 | Helm Chart（参数化多环境部署） | 新增 `helm/` | **HIGH** | — |
 | P3-02 | HPA 自动扩缩（CPU + memory + 自定义 metrics） | `k8s/hpa.yaml` | **HIGH** | RH-06 |
-| P3-03 | Catalog 并发 DDL 乐观锁（MinIO ETag 条件写入） | `catalog_sync.cpp` | **MEDIUM** | RH-05 |
+| P3-03 | Catalog 并发 DDL 乐观锁（MinIO ETag 条件写入） | `catalog_manager.cpp` | **MEDIUM** | RH-05 |
 | P3-04 | 实例定期轮替（maxLifetime + 优雅退出） | K8s 配置 + 应用逻辑 | **MEDIUM** | — |
 | P3-05 | 连接池（实例内 DuckDB Connection Pool） | `duckdb_server.cpp` | **MEDIUM** | — |
 | P3-06 | 锁优化（shared_mutex） | `duckdb_server.cpp` | **MEDIUM** | — |
@@ -1076,12 +1131,16 @@ spec:
             - name: LOG_LEVEL
               value: "info"
             - name: INIT_SQL_COMMANDS
+              # [RC-05] 使用 Secret Manager 而非 SET（凭证不暴露于 duckdb_settings()）
               value: >-
-                SET s3_endpoint='minio.storage:9000';
-                SET s3_access_key_id='${MINIO_ACCESS_KEY}';
-                SET s3_secret_access_key='${MINIO_SECRET_KEY}';
-                SET s3_use_ssl=false;
-                SET s3_url_style='path';
+                CREATE SECRET minio_secret (
+                  TYPE S3,
+                  KEY_ID '${MINIO_ACCESS_KEY}',
+                  SECRET '${MINIO_SECRET_KEY}',
+                  ENDPOINT 'minio.storage:9000',
+                  USE_SSL false,
+                  URL_STYLE 'path'
+                );
                 SET memory_limit='2GB';
                 SET threads=4;
             # Catalog 同步配置
@@ -1104,7 +1163,7 @@ spec:
           # [RC-06] readinessProbe 检查 catalog 已加载
           readinessProbe:
             httpGet:
-              path: /ready    # 内部检查: catalog_version > 0 && sync_thread_alive
+              path: /ready    # 内部检查: initial_sync_done_ && sync_thread_alive
               port: health
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -1368,3 +1427,13 @@ spec:
 | V21-05 | HIGH | 黑名单 SQL 审计绕过面过大 | Phase 1 直接上 DuckDB Parser AST 白名单 |
 | V21-06 | HIGH | username 约定的角色绑定过弱 | 双密码 + JWT role claim |
 | V21-07 | MEDIUM | PDB `minAvailable: 1` HA 偏弱 | `minAvailable: 2` + topologySpreadConstraints |
+
+### 附录 C：v2.2 三次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.2 修复 |
+|------|--------|------|----------|
+| V22-01 | CRITICAL | CAS 先提交再验证，坏 catalog 成为全局真相 | 4.1.3：三阶段安全保证——预验证（临时连接 dry-run）→ CAS 提交 → 本地 reconcile（降级语义） |
+| V22-02 | HIGH | 空 catalog 首次创建的 CAS 缺少 `If-None-Match: *` | 4.1.3：Bootstrap 协议——404 时用 `If-None-Match: *` 创建空 catalog，412 则 GET 已有 |
+| V22-03 | HIGH | Secret Manager 说明与旧 `SET s3_*` 示例冲突 | 4.2 + 6.1 K8s YAML：统一改为 `CREATE SECRET`，添加不用 SET 的说明 |
+| V22-04 | MEDIUM | 残留旧术语（DDL回滚、views.sql、catalog_sync.cpp、readiness 注释） | 全文清理：DDL回滚→Catalog-first CAS、views.sql→catalog.json、统一为 catalog_manager.cpp、readiness 改为 initial_sync_done_ |
+| V22-05 | MEDIUM | VIEW DDL 在事务内执行的语义不明确 | 4.1.3：DDL 伪代码显式检查 `transaction_id`，非空时拒绝 VIEW DDL |

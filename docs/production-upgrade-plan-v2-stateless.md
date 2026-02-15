@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.16 第十六次审核修订）
+**最后更新：** 2026-02-15（v2.17 第十七次审核修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 16 轮修订 + Iceberg/DuckLake 架构借鉴完成（v2.16）；架构设计已收敛，**需先验证 Q9（MinIO If-Match 支持）后方可启动 Phase 1 实现**
+**审核状态：** 5 维专家审核 + 17 轮修订 + Iceberg/DuckLake 架构借鉴完成（v2.17）；架构设计已收敛，**需先验证 Q9（MinIO If-Match 支持）后方可启动 Phase 1 实现**
 
 ---
 
@@ -301,7 +301,7 @@ DI ──JDBC CREATE VIEW──→ [Flight SQL #1]（LB 选中）
                                ├── 2. 在内存中修改 catalog（添加/删除/替换 VIEW 定义）
                                ├── 3. CAS 写入 MinIO：PutObject If-Match: <旧ETag>
                                │      ├── 成功 → 4. 按新快照应用到本地 DuckDB
-                               │      └── 412 冲突 → 重新读取 → merge → 重试（最多 3 次）
+                               │      └── 412 冲突 → 重新读取 → merge → 指数退避重试（可配置，默认最多 5 次）
                                └── 5. 返回客户端成功 ✓
 
             [Flight SQL #2]  [Flight SQL #3]  ...  [Flight SQL #N]
@@ -332,13 +332,16 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
         const double backoff = config.catalog_retry_backoff;      // 默认 2.0，env: CATALOG_RETRY_BACKOFF
         for (int retry = 0; retry < max_retry; ++retry) {
             if (retry > 0) {
-                // 指数退避：100ms → 200ms → 400ms → 800ms → ...
-                int wait_ms = base_wait_ms * std::pow(backoff, retry - 1);
+                // 指数退避：100ms → 200ms → 400ms → 800ms → ...（上限 5000ms）
+                int wait_ms = std::min(
+                    static_cast<int>(base_wait_ms * std::pow(backoff, retry - 1)),
+                    5000);  // 防止 pow 溢出导致异常等待
                 std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
             }
             // 1. 读取当前 catalog + ETag（404 时 bootstrap 空 catalog）
             //    统一签名：Result<CatalogWithETag> ReadCatalogFromMinIO()
-            auto [catalog, etag] = ReadCatalogFromMinIO();
+            ARROW_ASSIGN_OR_RAISE(auto catalog_with_etag, ReadCatalogFromMinIO());
+            auto& [catalog, etag] = catalog_with_etag;
             //    如果 404：用 If-None-Match:* 创建空 catalog，
             //    成功后 etag = 新 ETag；412 则 GET 已有 catalog
 
@@ -367,20 +370,31 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
             }  // ← validate_conn + rollback_guard 析构，事务已回滚
 
             // 4. 预验证通过 → CAS 写回 MinIO
+            // [L2] Best-effort 归档旧版本（借鉴 Iceberg 不可变历史）
+            // 在 CAS 写入前保存旧 catalog 内容到 history/ 目录
+            // 写入前归档，确保 history/catalog_v{N}.json 保存的是版本 N 的真实内容
+            try {
+                PutObject("history/catalog_v" + std::to_string(catalog.version) + ".json",
+                          SerializeCatalog(catalog));
+            } catch (...) {
+                ARROW_LOG(WARNING) << "Catalog archive failed for v" << catalog.version;
+            }
+
             auto cas_result = WriteCatalogToMinIO(new_catalog, etag);
             if (cas_result.ok()) {
-                // [L2] Best-effort 归档旧版本（借鉴 Iceberg 不可变历史）
-                // 失败不阻塞主流程，为审计和回滚提供基础
-                try {
-                    CopyObject("catalog.json", "catalog-v" + std::to_string(catalog.version) + ".json");
-                } catch (...) {
-                    ARROW_LOG(WARNING) << "Catalog archive failed for v" << catalog.version;
-                }
 
                 // 5. 已提交 → reconcile 本地（持锁串行化）
+                //    前置条件：sync_connection_ 已由 CatalogSyncThread 初始化
+                //    保障机制：DDL 路径仅在 initial_sync_done_=true 时可达
+                //    （ReadinessProbe 在 initial_sync_done_ 前返回 not-ready，K8s 不分配流量）
+                if (!initial_sync_done_.load()) {
+                    return Status::Unavailable("服务尚未就绪，catalog 同步未完成");
+                }
                 std::lock_guard<std::mutex> lock(catalog_mutex_);
                 auto apply_result = ReconcileLocal(sync_connection_, new_catalog);
-                if (!apply_result.ok()) {
+                if (apply_result.ok()) {
+                    local_catalog_ = new_catalog;  // 同步更新内存中的 catalog 快照
+                } else {
                     // 提交后本地应用失败：不回滚全局 catalog
                     // 标记本实例 not-ready，等待同步线程下次 reconcile 修复
                     ARROW_LOG(ERROR) << "Catalog 已提交但本地应用失败: "
@@ -469,19 +483,29 @@ Status ReconcileCore(Connection& conn, const Catalog& catalog) {
     // 1. 获取本地当前所有 VIEW
     auto local_views = QueryLocalViews(conn);
 
-    // 2. 遍历 catalog 快照：CREATE OR REPLACE 所有 VIEW
+    // 2. 删除 catalog 中不存在的 VIEW（传播 DROP VIEW 语义）
+    //    先删后建：避免依赖链冲突（旧 VIEW 可能依赖即将被替换的定义）
+    //    使用 CASCADE 确保依赖此 VIEW 的其他 VIEW 同步清理
+    for (auto& [name, _] : local_views) {
+        if (catalog.views.find(name) == catalog.views.end()) {
+            conn.Execute("DROP VIEW IF EXISTS " + QuoteIdentifier(name) + " CASCADE");
+        }
+    }
+
+    // 3. 按依赖拓扑排序后 CREATE OR REPLACE 所有 VIEW
+    //    VIEW A 依赖 VIEW B → B 先创建。catalog.views 须按拓扑序存储，
+    //    或此处调用 TopologicalSort(catalog.views) 排序。
+    //    若存在循环依赖（理论上 VIEW 不应有），返回错误。
     //    VIEW 名使用 QuoteIdentifier 安全引用（防止关键字冲突 / SQL 注入）
-    for (auto& [name, def] : catalog.views) {
+    auto sorted_views = TopologicalSort(catalog.views);  // 依赖在前，被依赖在后
+    if (!sorted_views.ok()) {
+        return sorted_views.status();  // 循环依赖 → 报错
+    }
+    for (auto& [name, def] : *sorted_views) {
         conn.Execute("CREATE OR REPLACE VIEW " + QuoteIdentifier(name)
                      + " AS " + def.sql);
     }
 
-    // 3. 删除 catalog 中不存在的 VIEW（传播 DROP VIEW 语义）
-    for (auto& [name, _] : local_views) {
-        if (catalog.views.find(name) == catalog.views.end()) {
-            conn.Execute("DROP VIEW IF EXISTS " + QuoteIdentifier(name));
-        }
-    }
     return Status::OK();
 }
 
@@ -524,18 +548,32 @@ void CatalogSyncThread() {
     int consecutive_failures = 0;
     constexpr int kMaxConsecutiveFailures = 3;  // 连续失败 3 次后标记 not-ready
 
-    while (running_) {
+    while (running_.load()) {
         try {
             // HEAD 请求检测 ETag 变化（极轻量，无 body 传输）
-            auto head_result = HeadS3Object("s3://warehouse/_catalog/catalog.json");
+            // catalog_s3_path_ 由 CATALOG_S3_PATH 环境变量初始化（默认 "s3://warehouse/_catalog"）
+            auto head_result = HeadS3Object(catalog_s3_path_ + "/catalog.json");
 
             if (head_result.IsNotFound()) {
-                // 404：全新集群，catalog.json 尚不存在 → bootstrap
+                // 404 分支：区分首次部署（bootstrap）和运行中误删（fail-closed）
+                if (initial_sync_done_.load()) {
+                    // 运行中 catalog.json 消失 → fail-closed，不自动重建空 catalog
+                    // 防止误删导致全局 VIEW 被清空（灾难性数据丢失）
+                    ++consecutive_failures;
+                    ARROW_LOG(ERROR) << "catalog.json 404 but initial_sync_done=true — "
+                                     << "possible accidental deletion, refusing to bootstrap ("
+                                     << consecutive_failures << "/" << kMaxConsecutiveFailures << ")";
+                    if (consecutive_failures >= kMaxConsecutiveFailures) {
+                        mark_not_ready_ = true;
+                    }
+                    sleep(sync_interval_);
+                    continue;
+                }
+                // 首次部署：catalog.json 尚不存在 → bootstrap
                 Catalog empty_catalog{0, {}};
                 auto bootstrap = WriteCatalogToMinIO(empty_catalog, /*If-None-Match:*/ "*");
                 if (bootstrap.ok()) {
                     // 本实例创建成功 → reconcile 到空 catalog
-                    // 注意：不能假设本地一定为空（运行中 catalog.json 被误删时本地可能有旧 VIEW）
                     std::lock_guard<std::mutex> lock(catalog_mutex_);
                     auto rc = ReconcileLocal(sync_connection_, empty_catalog);
                     if (rc.ok()) {
@@ -555,7 +593,15 @@ void CatalogSyncThread() {
                     }
                 } else if (bootstrap.Is412Conflict()) {
                     // 其他实例已创建 → 必须 GET + reconcile 才能就绪
-                    auto [catalog, fetched_etag] = ReadCatalogFromMinIO();
+                    auto read_result = ReadCatalogFromMinIO();
+                    if (!read_result.ok()) {
+                        ++consecutive_failures;
+                        ARROW_LOG(ERROR) << "Bootstrap 412 GET failed: " << read_result.status().message();
+                        if (consecutive_failures >= kMaxConsecutiveFailures) mark_not_ready_ = true;
+                        sleep(sync_interval_);
+                        continue;
+                    }
+                    auto& [catalog, fetched_etag] = *read_result;
                     std::lock_guard<std::mutex> lock(catalog_mutex_);
                     auto rc = ReconcileLocal(sync_connection_, catalog);
                     if (rc.ok()) {
@@ -589,7 +635,14 @@ void CatalogSyncThread() {
 
             if (new_etag != last_etag) {
                 // ReadCatalogFromMinIO() 统一返回 Result<CatalogWithETag>
-                auto [catalog, fetched_etag] = ReadCatalogFromMinIO();
+                auto read_result = ReadCatalogFromMinIO();
+                if (!read_result.ok()) {
+                    ++consecutive_failures;
+                    ARROW_LOG(ERROR) << "Catalog GET failed: " << read_result.status().message();
+                    if (consecutive_failures >= kMaxConsecutiveFailures) mark_not_ready_ = true;
+                    continue;  // 不更新 last_etag → 下轮重试
+                }
+                auto& [catalog, fetched_etag] = *read_result;
                 Status rc;
                 {
                     std::lock_guard<std::mutex> lock(catalog_mutex_);
@@ -620,6 +673,7 @@ void CatalogSyncThread() {
             } else {
                 last_sync_epoch_ms_ = now_ms();  // ETag 未变（无需 reconcile），刷新心跳
                 consecutive_failures = 0;        // 系统正常，清零连续失败计数
+                mark_not_ready_ = false;         // 恢复就绪（HEAD 成功 = MinIO 可达 + catalog 存在）
             }
         } catch (const std::exception& e) {
             ++consecutive_failures;
@@ -644,16 +698,20 @@ void CatalogSyncThread() {
 
 ```cpp
 // 字段声明（类成员）
+std::atomic<bool> running_{true};              // 同步线程读、生命周期管理写（原子保护）
 std::atomic<bool> catalog_sync_alive_{false};
 std::atomic<bool> initial_sync_done_{false};
 std::atomic<bool> mark_not_ready_{false};
 std::atomic<int64_t> last_sync_epoch_ms_{0};  // epoch ms（实现时 static_assert is_always_lock_free）
+std::string catalog_s3_path_;                  // 由 CATALOG_S3_PATH 环境变量初始化
 
 bool IsReady() {
     return catalog_sync_alive_.load()                          // 同步线程存活
         && initial_sync_done_.load()                           // 首次同步已完成（含空 catalog 场景）
         && !mark_not_ready_.load()                             // 未因 DDL 本地应用失败而降级
-        && (now_ms() - last_sync_epoch_ms_.load()) < 60000;   // 最近 60s 内有过同步心跳
+        && (now_ms() - last_sync_epoch_ms_.load())
+            < sync_interval_ms_ * kHeartbeatMultiplier;     // 默认 sync_interval * 6（如 10s*6=60s）
+                                                             // 与 CATALOG_SYNC_INTERVAL_SEC 联动
 }
 ```
 
@@ -669,16 +727,24 @@ bool IsReady() {
 
 **Bootstrap 协议**（全新部署、catalog.json 尚不存在时）：
 
+> **运行中 404 与首次部署 404 的区分**（v2.17 新增）：同步线程通过 `initial_sync_done_` 区分两种场景。若 `initial_sync_done_=true` 时收到 404，说明 catalog 被意外删除——此时 **fail-closed**（拒绝自动重建空 catalog，避免全局 VIEW 被清空），计入连续失败并告警。仅 `initial_sync_done_=false` 时执行 bootstrap。
+
 ```
-场景 A：同步线程发现 404（catalog 不存在）
+场景 A：同步线程发现 404 且 initial_sync_done_=false（首次部署）
   → 创建空 catalog（`{"version":0, "views":{}}`）
   → CAS 写入 MinIO，使用 If-None-Match: *（仅当对象不存在时写入）
-    ├── 成功（201）→ reconcile 到空 catalog（清理可能残留的旧 VIEW）→ 就绪
+    ├── 成功（201）→ reconcile 到空 catalog → 就绪
     └── 412 冲突（其他实例已创建）→ GET 读取已有 catalog → reconcile → 就绪
+
+场景 A'：同步线程发现 404 且 initial_sync_done_=true（运行中误删）
+  → fail-closed：不重建空 catalog，计入连续失败 + ARROW_LOG(ERROR)
+  → 连续失败达阈值 → mark_not_ready_，K8s 摘流 + 运维告警
+  → 运维恢复 catalog.json 后，同步线程自动恢复
 
 场景 B：DDL 请求到达但 catalog.json 不存在
   → ReadCatalogFromMinIO() 返回 404
-  → 先以 If-None-Match: * 创建空 catalog（同场景 A）
+  → 若 initial_sync_done_=false：先以 If-None-Match: * 创建空 catalog（同场景 A）
+  → 若 initial_sync_done_=true：返回错误"catalog.json 不存在，请联系运维"
   → 然后正常走 CAS DDL 流程（ApplyDDL → 预验证 → If-Match 写入）
 ```
 
@@ -709,7 +775,7 @@ CAS 已内置于 DDL 流程（4.1.3 节），不需要额外的锁或协调服�
    - 412 Precondition Failed → 冲突：
      a. 重新 GET catalog.json（获取新 ETag）
      b. 在新快照上重新应用本次 DDL
-     c. 重试 PUT（最多 3 次）
+     c. 指数退避重试 PUT（可配置，默认最多 5 次，上限 5000ms）
 ```
 
 > **MinIO ETag 支持**：MinIO 完整实现 S3 `PutObject` 的 `If-Match` / `If-None-Match` 条件头，可实现 CAS 语义。
@@ -728,8 +794,8 @@ s3://warehouse/_catalog/
 │                          # 变更检测：HEAD 请求读 ETag（无 body 传输）
 │                          # 并发控制：PutObject If-Match:<ETag>
 ├── init_settings.sql      # DuckDB 全局设置（memory_limit, threads 等）
-└── history/               # 历史版本（可选，用于回滚和审计）
-    ├── catalog_v45.json
+└── history/               # 历史版本（DDL 写入前 best-effort 归档，用于回滚和审计）
+    ├── catalog_v45.json   # 版本 45 的完整 catalog 内容（CAS 写入版本 46 前归档）
     ├── catalog_v46.json
     └── catalog_v47.json
 ```
@@ -1039,7 +1105,7 @@ SET autoload_known_extensions = true;
 
 ---
 
-### 4.4 查询结果缓存
+### 4.5 查询结果缓存
 
 Parquet 文件的不可变性使得查询缓存**极其高效**：
 
@@ -1075,7 +1141,7 @@ TTL：    兜底过期（如 1 小时），防止事件丢失
 
 ---
 
-### 4.5 实例生命周期管理
+### 4.6 实例生命周期管理
 
 无状态实例可以利用**定期轮替**简化资源泄漏问题：
 
@@ -1100,9 +1166,9 @@ if (now() - startup_time_ > kMaxInstanceLifetime) {   // 默认 4h
 
 ---
 
-### 4.6 gRPC 负载均衡
+### 4.7 gRPC 负载均衡
 
-#### 4.6.1 为什么 L4 就够用
+#### 4.7.1 为什么 L4 就够用
 
 gRPC 基于 HTTP/2，一个 TCP 连接上复用所有请求。常规观点认为 L4（TCP 层）负载均衡对 gRPC 无效——因为所有请求走同一个连接，无法按请求分发。
 
@@ -1121,7 +1187,7 @@ L4 将该 TCP 连接分配到某个 Pod → 该连接存续期间所有 RPC 天�
 
 不同客户端的连接被 round-robin 分配到不同实例，负载自然分散。
 
-#### 4.6.2 完整验证链
+#### 4.7.2 完整验证链
 
 ```
 K8s ClusterIP Service（L4, iptables/IPVS round-robin）
@@ -1141,7 +1207,7 @@ std::vector<FlightEndpoint> endpoints{FlightEndpoint{{descriptor.cmd},
 //                                         locations 为空 → 客户端复用当前连接
 ```
 
-#### 4.6.3 各场景行为验证
+#### 4.7.3 各场景行为验证
 
 **正常查询**：
 ```
@@ -1178,7 +1244,7 @@ Instance #2 被 K8s 杀掉
   → 原 PS / 进行中的查询丢失（需要客户端重建——任何 LB 方案下都一样）
 ```
 
-#### 4.6.4 方案对比与选择
+#### 4.7.4 方案对比与选择
 
 | 方案 | 额外组件 | 配置量 | 会话亲和 | 负载均衡粒度 | 适用场景 |
 |------|---------|--------|---------|------------|---------|
@@ -1192,7 +1258,7 @@ Instance #2 被 K8s 杀掉
 - 数万客户端时，连接级 round-robin 的统计均衡性足够
 - 如果未来出现少量重客户端导致热点，再升级 L7（渐进策略）
 
-#### 4.6.5 边界条件
+#### 4.7.5 边界条件
 
 | 场景 | 影响 | 是否需要关注 |
 |------|------|------------|
@@ -1223,6 +1289,7 @@ Instance #2 被 K8s 杀掉
 | P1-08 | K8s Deployment + Service + PDB（反亲和 + 拓扑分散 + startupProbe） | 新增 `k8s/` | **HIGH** | RH-08, RH-09 |
 | P1-09 | Dockerfile 预安装 DuckDB 扩展 | `Dockerfile`, `Dockerfile-slim.ci` | **HIGH** | RH-02 |
 | P1-10 | DuckDB 资源限制参数化（memory_limit, threads） | `flight_sql_library.cpp` | **MEDIUM** | — |
+| P1-11 | Q9 验证 + fallback：若 MinIO 不支持 `If-Match`，实现 leader election 单写方案（见 4.1.6） | `catalog_manager.cpp`, K8s Lease | **CRITICAL** | Q9 |
 
 ### Phase 2：可靠 + 可观测（2-3 周）
 
@@ -1253,7 +1320,7 @@ Instance #2 被 K8s 杀掉
 | 编号 | 任务 | 涉及文件 | 优先级 | 对应审核项 |
 |------|------|---------|--------|-----------|
 | P3-01 | Helm Chart（参数化多环境部署） | 新增 `helm/` | **HIGH** | — |
-| P3-02 | HPA 自动扩缩（CPU + memory + 自定义 metrics） | `k8s/hpa.yaml` | **HIGH** | RH-06 |
+| P3-02 | HPA 自动扩缩（CPU + memory 基础；Phase 3 追加自定义 metrics） | `k8s/hpa.yaml` | **HIGH** | RH-06 |
 | P3-03 | ~~已合并至 P1-03~~ DDL 冲突可视化：重试计数 metrics + 冲突告警 | `catalog_manager.cpp`, Grafana | **MEDIUM** | RH-05 |
 | P3-04 | 实例定期轮替（maxLifetime + 优雅退出） | K8s 配置 + 应用逻辑 | **MEDIUM** | — |
 | P3-05 | 连接池（实例内 DuckDB Connection Pool） | `duckdb_server.cpp` | **MEDIUM** | — |
@@ -1495,7 +1562,7 @@ spec:
         target:
           type: Utilization
           averageUtilization: 80
-    # Phase 2+ 可添加自定义 metrics（活跃查询数、MinIO 请求延迟等）
+    # Phase 3 追加自定义 metrics（需 Prometheus Adapter，见 P3-02）
     # - type: Pods
     #   pods:
     #     metric:
@@ -1525,6 +1592,12 @@ metadata:
   annotations:
     nginx.ingress.kubernetes.io/backend-protocol: "GRPC"
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # 会话亲和：同一客户端的请求打到同一 Pod（PS/事务绑定实例）
+    nginx.ingress.kubernetes.io/upstream-hash-by: "$remote_addr"
+    # 或使用 cookie 亲和（适合多 NAT 出口场景）：
+    # nginx.ingress.kubernetes.io/affinity: "cookie"
+    # nginx.ingress.kubernetes.io/session-cookie-name: "FLIGHT_AFFINITY"
+    # nginx.ingress.kubernetes.io/session-cookie-max-age: "3600"
 spec:
   ingressClassName: nginx
   tls:
@@ -1783,7 +1856,7 @@ spec:
 | 编号 | 严重度 | 问题 | v2.13 修复 |
 |------|--------|------|----------|
 | V213-01 | HIGH | 404 bootstrap 成功分支假设"本地一定空"，运行中 catalog 被删时本地残留旧 VIEW | 成功分支执行 `ReconcileLocal(empty_catalog)` 清理可能残留的旧 VIEW，不再假设本地为空 |
-| V213-02 | HIGH | `IsReady()` 共享字段（4 个 bool/时间戳）在同步线程写、HTTP 线程读，无原子/锁保护 | 4 个字段声明为 `std::atomic`（布尔 + `time_point`），`catalog_mutex_` 仅保护 `local_catalog_` |
+| V213-02 | HIGH | `IsReady()` 共享字段（4 个 bool/时间戳）在同步线程写、HTTP 线程读，无原子/锁保护 | 4 个字段声明为 `std::atomic`（布尔 `atomic<bool>` + 时间戳 `atomic<int64_t>` epoch ms），`catalog_mutex_` 仅保护 `local_catalog_` |
 | V213-03 | MEDIUM | 404→412 和 bootstrap reconcile 失败分支缺少阈值降级和错误日志（与主分支不一致） | 两处失败分支均加 `ARROW_LOG(ERROR)` + `consecutive_failures >= kMaxConsecutiveFailures → mark_not_ready_` |
 | V213-04 | MEDIUM | `DoGetStatement` TTL 仅依赖后台清理线程，消费路径不做到期判定 | 消费路径加 `now() - created_at > kStatementCacheTTL` 检查，到期直接 erase + 返回 KeyError |
 | V213-05 | MEDIUM | 预验证 `rollback_guard` 回调未做异常吞并，析构期二次异常可致进程终止 | 回调标记 `noexcept`，内部 `try/catch(...){}` 吞并回滚异常 |
@@ -1809,7 +1882,7 @@ spec:
 | 编号 | 来源 | 借鉴点 | 改动位置 | 说明 |
 |------|------|--------|---------|------|
 | L1 | DuckLake | CAS 重试可配置 + 指数退避 | 4.1.3 DDL 伪代码、6.1 K8s YAML | 原硬编码 `retry < 3` 无退避 → 可配置 `CATALOG_MAX_RETRY`(5)、`CATALOG_RETRY_WAIT_MS`(100)、`CATALOG_RETRY_BACKOFF`(2.0)，指数退避 100→200→400→800ms |
-| L2 | Iceberg | CAS 成功后归档旧版 catalog | 4.1.3 DDL 伪代码 CAS 成功分支 | 借鉴 Iceberg 不可变历史：CAS 成功后 best-effort `CopyObject` 旧版本到 `catalog-v{N}.json`，失败仅 WARNING 不阻塞 |
+| L2 | Iceberg | CAS 写入前归档旧版 catalog | 4.1.3 DDL 伪代码 CAS 前 | 借鉴 Iceberg 不可变历史：CAS 写入前 best-effort `PutObject` 旧 catalog 内容到 `history/catalog_v{N}.json`，失败仅 WARNING 不阻塞（v2.17 修正：写入前归档，确保内容与版本号一致） |
 | — | DuckLake | P1-03 描述扩展 | 五、路线图 Phase 1 | P1-03 追加"可配置指数退避 + 旧版本归档" |
 
 ### 附录 Q：v2.16 第十六次审核修复项
@@ -1822,3 +1895,27 @@ spec:
 | V216-04 | MEDIUM | `sync_connection`（无下划线）与 `sync_connection_`（成员变量）命名不一致 | 统一为 `sync_connection_`，线程入口处 `sync_connection_ = CreateDedicatedConnection()` |
 | V216-05 | MEDIUM | 生命周期自退出仅 `server->Shutdown()` 无 `running_ = false`，且未说明进程如何退出 | 加 `running_ = false` + 注释说明 `Shutdown()→Serve()` 返回→`main()` 退出→K8s 重启 Pod |
 | V216-06 | LOW | "lock-free on all major platforms" 表述仍过于绝对 | 改为推荐 `static_assert(std::atomic<T>::is_always_lock_free)` 编译期验证 |
+
+### 附录 R：v2.17 第十七次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.17 修复 |
+|------|--------|------|----------|
+| V217-01 | CRITICAL | 运行中 catalog.json 404 被当作首次部署处理，自动创建空 catalog 会清空全局 VIEW | 同步线程 404 分支区分 `initial_sync_done_`：`false` → bootstrap；`true` → fail-closed + 告警，拒绝自动重建 |
+| V217-02 | HIGH | 归档逻辑 CAS 成功后 `CopyObject` 复制新内容按旧版本命名，且路径与 `history/` 不一致 | 归档移至 CAS 写入前，用 `PutObject` 保存旧 catalog 原始内容到 `history/catalog_v{N}.json` |
+| V217-03 | HIGH | ReconcileCore 直接遍历 VIEW 做 CREATE/DROP，未处理依赖拓扑，批量变更或冷启动可能失败 | DROP 阶段加 `CASCADE`；CREATE 阶段按 `TopologicalSort(catalog.views)` 依赖序执行；先删后建 |
+| V217-04 | HIGH | ETag 未变分支清零 `consecutive_failures` 但未清 `mark_not_ready_`，恢复后实例可能永久 not-ready | ETag 未变分支加 `mark_not_ready_ = false`（HEAD 成功 = MinIO 可达 + catalog 存在） |
+| V217-05 | HIGH | `sync_connection_` 在同步线程初始化但 DDL 路径直接使用，无时序保障 | DDL 路径加 `initial_sync_done_` 前置检查（ReadinessProbe 保障流量门控）+ `local_catalog_` 更新 |
+| V217-06 | HIGH | 伪代码硬编码 S3 路径，与 K8s YAML `CATALOG_S3_PATH` 配置冲突 | 伪代码改用 `catalog_s3_path_` 成员变量，由 `CATALOG_S3_PATH` 初始化 |
+| V217-07 | MEDIUM | `ReadCatalogFromMinIO()` 多处结构化绑定未解包 `Result`，错误路径不清晰 | DDL 路径用 `ARROW_ASSIGN_OR_RAISE`，同步线程用显式 `ok()` 检查 + 失败处理 |
+| V217-08 | MEDIUM | 指数退避 `pow` + `int` 无上限，流程图残留"最多3次"旧语义 | 退避加 `std::min(..., 5000)` 上限；流程图统一为"可配置，默认最多 5 次" |
+| V217-09 | MEDIUM | `running_` 在同步线程读、生命周期写，未声明为 atomic | 新增 `std::atomic<bool> running_{true}` 到字段声明，`while` 改用 `.load()` |
+| V217-10 | MEDIUM | 就绪心跳阈值固定 60s，与可配置 `CATALOG_SYNC_INTERVAL_SEC` 未联动 | 改为 `sync_interval_ms_ * kHeartbeatMultiplier`（默认 ×6），随配置自适应 |
+| V217-11 | MEDIUM | RH-06"自定义 HPA 指标已纳入"但 YAML 中 custom metrics 仍注释 | P3-02 描述改为"Phase 3 追加自定义 metrics"，YAML 注释标注"Phase 3" |
+| V217-12 | MEDIUM | Ingress 示例缺少会话亲和配置，与正文说明冲突 | 补充 `upstream-hash-by` 和 cookie 亲和注释示例 |
+| V217-13 | MEDIUM | Q9 失败时 fallback 仅有概念描述，缺少路线图任务 | 新增 P1-11"Q9 验证 + fallback leader election" |
+| V217-14 | LOW | 章节编号重复（两个 `4.4`） | 重新编号 4.4→4.5→4.6→4.7（含子节） |
+| V217-15 | LOW | 附录 N V213-02 仍写 `time_point`，与正文 `int64 epoch ms` 不一致 | 更新为 `atomic<bool>` + `atomic<int64_t>` epoch ms |
+
+> **开放确认项回复**：
+> 1. `local_catalog_` 已在 DDL 成功路径同步更新（`local_catalog_ = new_catalog`），确保 SQL 审计/鉴权可即时使用最新 catalog。
+> 2. 运行中 404 已改为 fail-closed（V217-01），不自动重建空 catalog。运维需手动恢复 `catalog.json` 后实例自动恢复。

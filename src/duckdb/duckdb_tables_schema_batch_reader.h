@@ -36,7 +36,6 @@ class DuckDBTablesWithSchemaBatchReader : public RecordBatchReader {
   std::shared_ptr<DuckDBStatementBatchReader> reader_;
   std::string main_query_;
   std::shared_ptr<duckdb::Connection> db_conn_;
-  bool already_executed_;
 
  public:
   /// Constructor for DuckDBTablesWithSchemaBatchReader class
@@ -46,7 +45,7 @@ class DuckDBTablesWithSchemaBatchReader : public RecordBatchReader {
   DuckDBTablesWithSchemaBatchReader(
           std::shared_ptr<DuckDBStatementBatchReader> reader, std::string main_query,
           std::shared_ptr<duckdb::Connection> db_conn)
-      : reader_(std::move(reader)), main_query_(std::move(main_query)), db_conn_(db_conn), already_executed_(false) {}
+      : reader_(std::move(reader)), main_query_(std::move(main_query)), db_conn_(db_conn) {}
 
   std::shared_ptr<Schema> schema() const override;
 

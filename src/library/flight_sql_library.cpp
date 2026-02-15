@@ -186,13 +186,22 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> FlightSQ
                                                                                               query_timeout)
         )
         // Run additional commands (first) for the DuckDB back-end...
+        // Default: autoinstall disabled (security), autoload enabled (use pre-installed).
+        // Set DUCKDB_AUTOINSTALL=1 to enable runtime extension installation.
+        auto autoinstall_env = std::getenv("DUCKDB_AUTOINSTALL");
+        bool allow_autoinstall = autoinstall_env && std::string(autoinstall_env) == "1";
         std::string duckdb_init_sql_commands =
-            "SET autoinstall_known_extensions = true; SET autoload_known_extensions = true;"
-            "INSTALL httpfs; LOAD httpfs; INSTALL aws; LOAD aws;"
-            "INSTALL iceberg; LOAD iceberg; INSTALL icu; LOAD icu;"
-            "INSTALL json; LOAD json;"
-            "INSTALL fts; LOAD fts; INSTALL inet; LOAD inet;"
-            "INSTALL excel; LOAD excel;";
+            std::string("SET autoinstall_known_extensions = ") +
+            (allow_autoinstall ? "true" : "false") +
+            "; SET autoload_known_extensions = true;"
+            "LOAD httpfs; LOAD aws;"
+            "LOAD iceberg; LOAD icu;"
+            "LOAD json;"
+            "LOAD fts; LOAD inet;"
+            "LOAD excel;";
+        if (allow_autoinstall) {
+            ARROW_LOG(WARNING) << "DuckDB runtime extension auto-install is ENABLED (DUCKDB_AUTOINSTALL=1)";
+        }
 
         duckdb_init_sql_commands += init_sql_commands;
         RUN_INIT_COMMANDS(duckdb_server, duckdb_init_sql_commands);

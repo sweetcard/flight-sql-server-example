@@ -20,7 +20,10 @@
 #include <duckdb.hpp>
 
 #include <boost/algorithm/string.hpp>
+#include <condition_variable>
+#include <deque>
 #include <map>
+#include <queue>
 #include <random>
 #include <sstream>
 #include <mutex>
@@ -379,6 +382,91 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         return {query.str(), std::move(params)};
                     }
 
+                    // ----- Query Timeout Watchdog (single thread, priority queue) -----
+                    class QueryTimeoutWatchdog {
+                        struct TimeoutEntry {
+                            std::chrono::steady_clock::time_point deadline;
+                            std::shared_ptr<duckdb::Connection> connection;
+                            std::shared_ptr<std::atomic<bool>> done_flag;
+                            bool operator>(const TimeoutEntry &other) const {
+                                return deadline > other.deadline;
+                            }
+                        };
+
+                        std::priority_queue<TimeoutEntry, std::vector<TimeoutEntry>,
+                                            std::greater<TimeoutEntry>> queue_;
+                        std::mutex mutex_;
+                        std::condition_variable cv_;
+                        std::thread worker_;
+                        std::atomic<bool> shutdown_{false};
+
+                        void Run() {
+                            std::unique_lock<std::mutex> lock(mutex_);
+                            while (!shutdown_.load(std::memory_order_relaxed)) {
+                                if (queue_.empty()) {
+                                    cv_.wait(lock, [this]() {
+                                        return shutdown_.load(std::memory_order_relaxed) || !queue_.empty();
+                                    });
+                                    continue;
+                                }
+
+                                auto next_deadline = queue_.top().deadline;
+                                cv_.wait_until(lock, next_deadline);
+
+                                if (shutdown_.load(std::memory_order_relaxed)) break;
+
+                                auto now = std::chrono::steady_clock::now();
+                                while (!queue_.empty() && queue_.top().deadline <= now) {
+                                    auto entry = queue_.top();
+                                    queue_.pop();
+                                    if (!entry.done_flag->load(std::memory_order_relaxed)) {
+                                        lock.unlock();
+                                        ARROW_LOG(WARNING) << "Query timeout exceeded, interrupting";
+                                        entry.connection->Interrupt();
+                                        lock.lock();
+                                    }
+                                }
+                            }
+                        }
+
+                    public:
+                        QueryTimeoutWatchdog() : worker_([this]() { Run(); }) {}
+
+                        ~QueryTimeoutWatchdog() {
+                            shutdown_.store(true, std::memory_order_relaxed);
+                            cv_.notify_one();
+                            if (worker_.joinable()) worker_.join();
+                        }
+
+                        void Schedule(std::shared_ptr<duckdb::Connection> conn,
+                                      int timeout_seconds,
+                                      std::shared_ptr<std::atomic<bool>> done_flag) {
+                            {
+                                std::lock_guard<std::mutex> lock(mutex_);
+                                queue_.push({std::chrono::steady_clock::now()
+                                                 + std::chrono::seconds(timeout_seconds),
+                                             std::move(conn), std::move(done_flag)});
+                            }
+                            cv_.notify_one();
+                        }
+                    };
+
+                    // ----- FlightDataStream wrapper that holds a transaction lock -----
+                    class TransactionLockedStream : public FlightDataStream {
+                        std::unique_ptr<FlightDataStream> inner_;
+                        std::unique_lock<std::mutex> lock_;
+                    public:
+                        TransactionLockedStream(std::unique_ptr<FlightDataStream> inner,
+                                                std::unique_lock<std::mutex> lock)
+                            : inner_(std::move(inner)), lock_(std::move(lock)) {}
+
+                        std::shared_ptr<Schema> schema() override { return inner_->schema(); }
+                        arrow::Result<FlightPayload> GetSchemaPayload() override {
+                            return inner_->GetSchemaPayload();
+                        }
+                        arrow::Result<FlightPayload> Next() override { return inner_->Next(); }
+                    };
+
                 }  // namespace
 
                 class DuckDBFlightSqlServer::Impl {
@@ -386,14 +474,45 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                     std::shared_ptr<duckdb::DuckDB> db_instance_;
                     std::shared_ptr<duckdb::Connection> db_conn_;
                     bool print_queries_;
+                    int query_timeout_;
+
+                    // --- Resource limits ---
+                    static constexpr size_t kMaxPreparedStatements = 10000;
+                    static constexpr size_t kMaxOpenTransactions = 10000;
+                    static constexpr int kPreparedStatementTTLMinutes = 30;
+                    static constexpr int kTransactionTTLSeconds = 30;
+                    static constexpr int kCleanupIntervalSeconds = 5;
+
+                    // --- Prepared statements ---
                     struct PreparedStatementEntry {
                         std::shared_ptr<DuckDBStatement> statement;
                         std::string transaction_id;
+                        std::chrono::steady_clock::time_point last_used;
                     };
                     std::map<std::string, PreparedStatementEntry> prepared_statements_;
-                    std::unordered_map<std::string, std::shared_ptr<duckdb::Connection>> open_transactions_;
                     std::mutex prepared_statements_mutex_;
+
+                    // --- Transactions with per-transaction serialization ---
+                    struct TransactionEntry {
+                        std::shared_ptr<duckdb::Connection> connection;
+                        std::mutex mutex;  // Per-transaction serialization (DuckDB Connection is not thread-safe)
+                        std::chrono::steady_clock::time_point last_used;
+                    };
+                    std::unordered_map<std::string, std::shared_ptr<TransactionEntry>> open_transactions_;
                     std::mutex transactions_mutex_;
+
+                    // --- LockedConnection: holds transaction lock for its lifetime ---
+                    struct LockedConnection {
+                        std::shared_ptr<duckdb::Connection> connection;
+                        std::unique_lock<std::mutex> lock;  // Empty for non-transactional
+                    };
+
+                    // --- Query timeout watchdog ---
+                    QueryTimeoutWatchdog timeout_watchdog_;
+
+                    // --- Background resource cleanup ---
+                    std::thread cleanup_thread_;
+                    std::atomic<bool> shutdown_{false};
 
                     arrow::Result<std::shared_ptr<DuckDBStatement>> GetStatementByHandle(
                             const std::string &handle) {
@@ -402,23 +521,33 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         if (search == prepared_statements_.end()) {
                             return Status::KeyError("Prepared statement not found");
                         }
+                        search->second.last_used = std::chrono::steady_clock::now();
                         return search->second.statement;
                     }
 
-                    arrow::Result<std::shared_ptr<duckdb::Connection>>
+                    // Returns a LockedConnection. For transactional requests, the
+                    // per-transaction mutex is locked and must be held for the
+                    // entire operation (including streaming).
+                    arrow::Result<LockedConnection>
                     GetConnection(const std::string &transaction_id) {
                         if (transaction_id.empty()) {
-                            ARROW_LOG(INFO) << "Creating new connection";
-                            return CreateConnection();
+                            return LockedConnection{CreateConnection(), {}};
                         }
 
-                        std::scoped_lock guard(transactions_mutex_);
-                        auto it = open_transactions_.find(transaction_id);
-                        if (it == open_transactions_.end()) {
-                            return Status::KeyError("Unknown transaction ID: ", transaction_id);
+                        std::shared_ptr<TransactionEntry> entry;
+                        {
+                            std::scoped_lock guard(transactions_mutex_);
+                            auto it = open_transactions_.find(transaction_id);
+                            if (it == open_transactions_.end()) {
+                                return Status::KeyError("Unknown transaction ID: ", transaction_id);
+                            }
+                            entry = it->second;
                         }
+                        // Lock per-transaction mutex outside the global lock to avoid deadlock
+                        std::unique_lock<std::mutex> txn_lock(entry->mutex);
+                        entry->last_used = std::chrono::steady_clock::now();
                         ARROW_LOG(INFO) << "Using connection for transaction " << transaction_id;
-                        return it->second;
+                        return LockedConnection{entry->connection, std::move(txn_lock)};
                     }
 
                     // Create a Ticket that combines a query and a transaction ID.
@@ -443,7 +572,43 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         return std::make_pair(std::move(query), std::move(transaction_id));
                     }
 
-                    int query_timeout_;
+                    void CleanupExpiredResources() {
+                        auto now = std::chrono::steady_clock::now();
+                        // Cleanup expired prepared statements
+                        {
+                            std::scoped_lock guard(prepared_statements_mutex_);
+                            for (auto it = prepared_statements_.begin(); it != prepared_statements_.end(); ) {
+                                auto age = std::chrono::duration_cast<std::chrono::minutes>(now - it->second.last_used);
+                                if (age.count() >= kPreparedStatementTTLMinutes) {
+                                    ARROW_LOG(INFO) << "Expiring idle prepared statement: " << it->first;
+                                    it = prepared_statements_.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        }
+                        // Cleanup expired transactions (rollback before removal)
+                        {
+                            std::scoped_lock guard(transactions_mutex_);
+                            for (auto it = open_transactions_.begin(); it != open_transactions_.end(); ) {
+                                auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                                    now - it->second->last_used);
+                                if (age.count() >= kTransactionTTLSeconds) {
+                                    auto &entry = it->second;
+                                    std::unique_lock<std::mutex> txn_lock(entry->mutex, std::try_to_lock);
+                                    if (txn_lock.owns_lock()) {
+                                        ARROW_LOG(WARNING) << "Expiring idle transaction: " << it->first;
+                                        (void)ExecuteSql(entry->connection, "ROLLBACK");
+                                        it = open_transactions_.erase(it);
+                                    } else {
+                                        ++it;  // In use, skip
+                                    }
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        }
+                    }
 
                 public:
                     explicit Impl(
@@ -452,9 +617,32 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             const bool &print_queries,
                             const int &query_timeout = 0
                     ) : db_instance_(std::move(db_instance)), db_conn_(std::move(db_connection)),
-                        print_queries_(print_queries), query_timeout_(query_timeout) {}
+                        print_queries_(print_queries), query_timeout_(query_timeout) {
+                        // Start background cleanup thread
+                        cleanup_thread_ = std::thread([this]() {
+                            while (!shutdown_.load(std::memory_order_relaxed)) {
+                                for (int i = 0; i < kCleanupIntervalSeconds * 10 &&
+                                     !shutdown_.load(std::memory_order_relaxed); ++i) {
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                                }
+                                if (!shutdown_.load(std::memory_order_relaxed)) {
+                                    CleanupExpiredResources();
+                                }
+                            }
+                        });
+                    }
 
-                    ~Impl() = default;
+                    ~Impl() {
+                        shutdown_.store(true, std::memory_order_relaxed);
+                        if (cleanup_thread_.joinable()) cleanup_thread_.join();
+                        // Rollback all open transactions on shutdown
+                        for (auto &[id, entry] : open_transactions_) {
+                            std::unique_lock<std::mutex> lock(entry->mutex, std::try_to_lock);
+                            if (lock.owns_lock()) {
+                                (void)ExecuteSql(entry->connection, "ROLLBACK");
+                            }
+                        }
+                    }
 
                     std::string GenerateRandomString(int length = 16) const {
                         const char charset[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -482,10 +670,10 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             ARROW_LOG(INFO) << "Client executing query: " << query;
                         }
 
-                        ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(command.transaction_id))
+                        ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(command.transaction_id))
 
                         std::shared_ptr<Schema> schema;
-                        auto statement_result = DuckDBStatement::Create(db, query);
+                        auto statement_result = DuckDBStatement::Create(lc.connection, query);
                         if (statement_result.ok()) {
                             ARROW_ASSIGN_OR_RAISE(schema, statement_result.ValueUnsafe()->GetSchema())
                         } else {
@@ -507,45 +695,31 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         ARROW_ASSIGN_OR_RAISE(auto pair, DecodeTransactionQuery(command.statement_handle))
                         const std::string &sql = pair.first;
                         const std::string transaction_id = pair.second;
-                        ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(transaction_id))
+                        ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(transaction_id))
 
-                        // Set up cancellable query timeout using DuckDB's Interrupt() API.
-                        // We use a shared atomic flag so the timeout thread can be
-                        // cancelled once the query completes, avoiding thread accumulation.
                         auto query_done = std::make_shared<std::atomic<bool>>(false);
                         if (query_timeout_ > 0) {
-                            auto timeout_seconds = query_timeout_;
-                            auto conn_ptr = db;
-                            auto done_flag = query_done;
-                            std::thread([conn_ptr, timeout_seconds, done_flag]() {
-                                auto deadline = std::chrono::steady_clock::now()
-                                    + std::chrono::seconds(timeout_seconds);
-                                // Check flag every 100ms to allow early exit
-                                while (std::chrono::steady_clock::now() < deadline) {
-                                    if (done_flag->load(std::memory_order_relaxed)) return;
-                                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                                }
-                                if (!done_flag->load(std::memory_order_relaxed)) {
-                                    ARROW_LOG(WARNING) << "Query timeout (" << timeout_seconds
-                                        << "s) exceeded, interrupting query";
-                                    conn_ptr->Interrupt();
-                                }
-                            }).detach();
+                            timeout_watchdog_.Schedule(lc.connection, query_timeout_, query_done);
                         }
 
                         std::shared_ptr<DuckDBStatement> statement;
-                        auto prepare_result = DuckDBStatement::Create(db, sql);
+                        auto prepare_result = DuckDBStatement::Create(lc.connection, sql);
                         if (prepare_result.ok()) {
                             statement = std::move(prepare_result).ValueUnsafe();
                         } else {
-                            // Prepare failed — fallback to direct Query() execution
-                            ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::CreateDirectQuery(db, sql))
+                            ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::CreateDirectQuery(lc.connection, sql))
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
                         reader->SetQueryDone(query_done);
 
-                        return std::make_unique<RecordBatchStream>(reader);
+                        auto stream = std::make_unique<RecordBatchStream>(reader);
+                        // Hold transaction lock for the stream's lifetime
+                        if (lc.lock.owns_lock()) {
+                            return std::make_unique<TransactionLockedStream>(
+                                std::move(stream), std::move(lc.lock));
+                        }
+                        return stream;
                     }
 
                     arrow::Result<std::unique_ptr<FlightInfo>> GetFlightInfoCatalogs(
@@ -602,13 +776,18 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             const ServerCallContext &context,
                             const ActionCreatePreparedStatementRequest &request) {
                         std::shared_ptr<DuckDBStatement> statement;
-                        ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(request.transaction_id));
+                        ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(request.transaction_id));
                         ARROW_LOG(INFO) << "Creating prepared statement: " << request.query;
-                        ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(db, request.query))
+                        ARROW_ASSIGN_OR_RAISE(statement, DuckDBStatement::Create(lc.connection, request.query))
                         const std::string handle = GenerateRandomString();
                         {
                             std::lock_guard<std::mutex> guard(prepared_statements_mutex_);
-                            prepared_statements_[handle] = {statement, request.transaction_id};
+                            if (prepared_statements_.size() >= kMaxPreparedStatements) {
+                                return Status::Invalid("Too many prepared statements (max: ",
+                                                       kMaxPreparedStatements, ")");
+                            }
+                            prepared_statements_[handle] = {statement, request.transaction_id,
+                                                            std::chrono::steady_clock::now()};
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto dataset_schema, statement->GetSchema())
@@ -680,9 +859,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
 
                     arrow::Result<std::unique_ptr<FlightDataStream>> DoGetPreparedStatement(
                             const ServerCallContext &context, const PreparedStatementQuery &command) {
-                        // Clone the statement's SQL, parameters, and transaction context
-                        // under the lock, then create a fresh statement for execution
-                        // to avoid concurrent access to shared mutable state (C05 fix).
+                        // Clone SQL, parameters, and transaction context under lock (C05).
                         std::string sql;
                         duckdb::vector<duckdb::Value> params;
                         std::string txn_id;
@@ -697,39 +874,27 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             sql = entry.statement->GetDuckDBStmt()->query;
                             params = entry.statement->bind_parameters;
                             txn_id = entry.transaction_id;
+                            entry.last_used = std::chrono::steady_clock::now();
                         }
 
-                        // Use the original transaction connection if within a transaction,
-                        // otherwise create a fresh autocommit connection.
-                        ARROW_ASSIGN_OR_RAISE(auto exec_conn, GetConnection(txn_id));
-                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(exec_conn, sql))
+                        ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(txn_id));
+                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(lc.connection, sql))
                         statement->bind_parameters = std::move(params);
 
-                        // Set up cancellable query timeout using DuckDB's Interrupt() API
                         auto query_done = std::make_shared<std::atomic<bool>>(false);
                         if (query_timeout_ > 0) {
-                            auto timeout_seconds = query_timeout_;
-                            auto conn_ptr = exec_conn;
-                            auto done_flag = query_done;
-                            std::thread([conn_ptr, timeout_seconds, done_flag]() {
-                                auto deadline = std::chrono::steady_clock::now()
-                                    + std::chrono::seconds(timeout_seconds);
-                                while (std::chrono::steady_clock::now() < deadline) {
-                                    if (done_flag->load(std::memory_order_relaxed)) return;
-                                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                                }
-                                if (!done_flag->load(std::memory_order_relaxed)) {
-                                    ARROW_LOG(WARNING) << "Query timeout (" << timeout_seconds
-                                        << "s) exceeded, interrupting prepared statement";
-                                    conn_ptr->Interrupt();
-                                }
-                            }).detach();
+                            timeout_watchdog_.Schedule(lc.connection, query_timeout_, query_done);
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
                         reader->SetQueryDone(query_done);
 
-                        return std::make_unique<RecordBatchStream>(reader);
+                        auto stream = std::make_unique<RecordBatchStream>(reader);
+                        if (lc.lock.owns_lock()) {
+                            return std::make_unique<TransactionLockedStream>(
+                                std::move(stream), std::move(lc.lock));
+                        }
+                        return stream;
                     }
 
                     Status DoPutPreparedStatementQuery(const ServerCallContext &context,
@@ -777,8 +942,8 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             txn_id = entry.transaction_id;
                         }
 
-                        ARROW_ASSIGN_OR_RAISE(auto exec_conn, GetConnection(txn_id));
-                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(exec_conn, sql))
+                        ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(txn_id));
+                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(lc.connection, sql))
                         statement->bind_parameters = std::move(params);
 
                         return statement->ExecuteUpdate();
@@ -811,8 +976,8 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             ARROW_LOG(INFO) << "Client executing update: " << sql;
                         }
 
-                        ARROW_ASSIGN_OR_RAISE(auto db, GetConnection(command.transaction_id))
-                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(db, sql))
+                        ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(command.transaction_id))
+                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(lc.connection, sql))
                         return statement->ExecuteUpdate();
                     }
 
@@ -933,29 +1098,40 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                 *db_instance_);
                         ARROW_RETURN_NOT_OK(ExecuteSql(new_db, "BEGIN TRANSACTION"));
 
+                        auto entry = std::make_shared<TransactionEntry>();
+                        entry->connection = std::move(new_db);
+                        entry->last_used = std::chrono::steady_clock::now();
+
                         std::scoped_lock guard(transactions_mutex_);
-                        open_transactions_[handle] = new_db;
+                        if (open_transactions_.size() >= kMaxOpenTransactions) {
+                            // Rollback the just-opened transaction before rejecting
+                            (void)ExecuteSql(entry->connection, "ROLLBACK");
+                            return Status::Invalid("Too many open transactions (max: ",
+                                                   kMaxOpenTransactions, ")");
+                        }
+                        open_transactions_[handle] = std::move(entry);
                         return ActionBeginTransactionResult{std::move(handle)};
                     }
 
                     Status EndTransaction(const ServerCallContext &context,
                                           const ActionEndTransactionRequest &request) {
-                        std::shared_ptr<duckdb::Connection> transaction;
+                        std::shared_ptr<TransactionEntry> entry;
                         {
                             std::scoped_lock guard(transactions_mutex_);
                             auto it = open_transactions_.find(request.transaction_id);
                             if (it == open_transactions_.end()) {
                                 return Status::KeyError("Unknown transaction ID: ", request.transaction_id);
                             }
-                            transaction = it->second;
+                            entry = it->second;
                             open_transactions_.erase(it);
                         }
-                        // Execute COMMIT/ROLLBACK outside the lock
+                        // Lock per-transaction mutex to wait for any in-flight operations
+                        std::unique_lock<std::mutex> txn_lock(entry->mutex);
                         Status status;
                         if (request.action == ActionEndTransactionRequest::kCommit) {
-                            status = ExecuteSql(transaction, "COMMIT");
+                            status = ExecuteSql(entry->connection, "COMMIT");
                         } else {
-                            status = ExecuteSql(transaction, "ROLLBACK");
+                            status = ExecuteSql(entry->connection, "ROLLBACK");
                         }
                         return status;
                     }

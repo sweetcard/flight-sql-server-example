@@ -140,6 +140,15 @@ namespace arrow {
                                                                              const std::string &secret_key)
                 : username_(username), password_(password), secret_key_(secret_key) {}
 
+        bool HeaderAuthServerMiddlewareFactory::ConstantTimeCompare(const std::string &a, const std::string &b) {
+            if (a.size() != b.size()) return false;
+            volatile uint8_t result = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                result |= static_cast<uint8_t>(a[i]) ^ static_cast<uint8_t>(b[i]);
+            }
+            return result == 0;
+        }
+
         Status HeaderAuthServerMiddlewareFactory::StartCall(const CallInfo &info, const ServerCallContext &context,
                                                             std::shared_ptr<ServerMiddleware> *middleware) {
             const CallHeaders &incoming_headers = context.incoming_headers();
@@ -156,9 +165,39 @@ namespace arrow {
 
                 SecurityUtilities::ParseBasicHeader(incoming_headers, username, password);
 
-                if ((username == username_) && (password == password_)) {
+                // Check rate limit before credential validation
+                {
+                    std::lock_guard<std::mutex> guard(rate_limit_mutex_);
+                    auto now = std::chrono::steady_clock::now();
+
+                    // Check lockout
+                    if (now < lockout_until_) {
+                        ARROW_LOG(WARNING) << "Login rate limit active, rejecting attempt";
+                        return MakeFlightError(FlightStatusCode::Unauthenticated,
+                                               "Too many failed login attempts. Please try again later.");
+                    }
+
+                    // Prune old failures outside the window
+                    auto window_start = now - std::chrono::seconds(kRateLimitWindowSeconds);
+                    while (!failed_attempts_.empty() && failed_attempts_.front() < window_start) {
+                        failed_attempts_.pop_front();
+                    }
+                }
+
+                // Use constant-time comparison to prevent timing side-channel attacks
+                if (ConstantTimeCompare(username, username_) && ConstantTimeCompare(password, password_)) {
                     *middleware = std::make_shared<HeaderAuthServerMiddleware>(username, secret_key_);
                 } else {
+                    // Record failure for rate limiting
+                    std::lock_guard<std::mutex> guard(rate_limit_mutex_);
+                    auto now = std::chrono::steady_clock::now();
+                    failed_attempts_.push_back(now);
+                    if (failed_attempts_.size() >= kMaxFailedAttempts) {
+                        lockout_until_ = now + std::chrono::seconds(kLockoutSeconds);
+                        ARROW_LOG(WARNING) << "Too many failed login attempts ("
+                                           << failed_attempts_.size() << "), locking out for "
+                                           << kLockoutSeconds << "s";
+                    }
                     return MakeFlightError(FlightStatusCode::Unauthenticated, "Invalid credentials");
                 }
             }

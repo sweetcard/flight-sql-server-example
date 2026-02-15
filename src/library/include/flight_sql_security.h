@@ -10,6 +10,10 @@
 #include <sstream>
 #include <iostream>
 #include <fstream>
+#include <mutex>
+#include <deque>
+#include <chrono>
+#include <cstdint>
 #include "jwt-cpp/jwt.h"
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
@@ -70,6 +74,16 @@ namespace arrow {
             std::string username_;
             std::string password_;
             std::string secret_key_;
+
+            // Rate limiting for failed login attempts
+            static constexpr size_t kMaxFailedAttempts = 10;
+            static constexpr int kRateLimitWindowSeconds = 60;
+            static constexpr int kLockoutSeconds = 300;
+            std::mutex rate_limit_mutex_;
+            std::deque<std::chrono::steady_clock::time_point> failed_attempts_;
+            std::chrono::steady_clock::time_point lockout_until_{};
+
+            static bool ConstantTimeCompare(const std::string &a, const std::string &b);
         };
 
         class BearerAuthServerMiddleware : public ServerMiddleware {

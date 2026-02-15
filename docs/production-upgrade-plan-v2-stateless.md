@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.11 十二次审核后修订）
+**最后更新：** 2026-02-15（v2.12 十三次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 12 轮修订完成（v2.11），可进入实现阶段
+**审核状态：** 5 维专家审核 + 13 轮修订完成（v2.12），可进入实现阶段
 
 ---
 
@@ -337,20 +337,20 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
             auto new_catalog = catalog.ApplyDDL(sql);
 
             // 3. 预验证：在事务中试执行核心 DDL，然后 ROLLBACK（不改动本地）
-            //    使用 ReconcileCore（无事务版本），外层自行管理事务边界
-            //    用 RAII scope guard 保证任何路径（含异常）都执行 ROLLBACK
-            auto validate_conn = CreateDedicatedConnection();
-            validate_conn.Execute("BEGIN TRANSACTION");
-            // RAII scope guard：保证正常返回、错误返回、异常抛出三条路径都 ROLLBACK
-            auto rollback_guard = MakeScopeGuard([&] {
-                validate_conn.Execute("ROLLBACK");
-            });
-            auto validate_result = ReconcileCore(validate_conn, new_catalog);
-            // rollback_guard 析构时自动 ROLLBACK，无需手动调用
-            if (!validate_result.ok()) {
-                return Status::Invalid("DDL 预验证失败: ",
-                                       validate_result.message());
-            }
+            //    独立作用域：guard 在 '}' 处析构，确保 ROLLBACK 在进入步骤 4 前完成
+            {
+                auto validate_conn = CreateDedicatedConnection();
+                validate_conn.Execute("BEGIN TRANSACTION");
+                auto rollback_guard = MakeScopeGuard([&] {
+                    validate_conn.Execute("ROLLBACK");
+                });
+                auto validate_result = ReconcileCore(validate_conn, new_catalog);
+                // rollback_guard 在作用域结束时析构 → ROLLBACK
+                if (!validate_result.ok()) {
+                    return Status::Invalid("DDL 预验证失败: ",
+                                           validate_result.message());
+                }
+            }  // ← validate_conn + rollback_guard 析构，事务已回滚
 
             // 4. 预验证通过 → CAS 写回 MinIO
             auto cas_result = WriteCatalogToMinIO(new_catalog, etag);
@@ -1705,3 +1705,9 @@ spec:
 | V211-01 | MEDIUM | 404 bootstrap 成功分支写入 `local_catalog_` 等共享状态未持锁，与普通同步分支不一致 | 成功分支加 `std::lock_guard<std::mutex> lock(catalog_mutex_)` 保护共享状态写入 |
 | V211-02 | MEDIUM | 404→412→GET+reconcile 成功后未清 `mark_not_ready_`，降级恢复路径不完整 | 412 成功分支加 `mark_not_ready_ = false`；bootstrap 成功分支同步加入（与普通同步一致） |
 | V211-03 | LOW | 普通同步成功后 `last_etag = new_etag`（HEAD 的值），与实际 GET 的 `fetched_etag` 不一致 | 改为 `last_etag = fetched_etag`，锚定实际应用的快照版本 |
+
+### 附录 M：v2.12 十三次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.12 修复 |
+|------|--------|------|----------|
+| V212-01 | HIGH | 预验证 `rollback_guard` 生命周期跨越 CAS 和本地 ReconcileLocal，事务回滚过晚 | 将预验证（`validate_conn` + `BEGIN` + `guard` + `ReconcileCore`）包裹在独立 `{}` 作用域内，guard 在 `}` 处析构完成 ROLLBACK，再进入步骤 4 CAS |

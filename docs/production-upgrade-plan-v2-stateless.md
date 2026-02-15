@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.8 九次审核后修订）
+**最后更新：** 2026-02-15（v2.9 十次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 9 轮修订完成（v2.8），可进入实现阶段
+**审核状态：** 5 维专家审核 + 10 轮修订完成（v2.9），可进入实现阶段
 
 ---
 
@@ -33,7 +33,7 @@
 | **RC-03** | DDL 本地执行后持久化失败导致不一致 | 分布式系统 | 执行实例有 VIEW 但集群同步不到 | **Catalog-first CAS**：先 CAS 写入 MinIO，成功后才本地 reconcile。无需回滚逻辑 |
 | **RC-04** | 任意 SQL 执行无限制 | 安全 | 数据越权读取 | **Phase 1 AST 白名单**：DuckDB Parser 解析 SQL AST，仅允许 SELECT FROM 注册 VIEW |
 | **RC-05** | S3 凭证通过 `duckdb_settings()` 泄露 | 安全 | 凭证泄露 | **Phase 1 Secret Manager**：DuckDB Secret Manager 替代 SET 注入 + AST 白名单双重保护 |
-| **RC-06** | 新 Pod catalog 未加载即接收流量 | K8s | 空结果 | `/ready` 基于 `initial_sync_done_` 标志（兼容空 catalog 首次部署场景） |
+| **RC-06** | 新 Pod catalog 未加载即接收流量 | K8s | 空结果 | `/ready` 基于 4 条件 `IsReady()`（sync 存活 + 首次同步完成 + 未降级 + 心跳<60s） |
 | **RC-07** | Catalog 同步与用户查询事务冲突 | 协议 | 查询失败 | 独立 Connection + reconcile（CREATE OR REPLACE + DROP 缺失 VIEW） |
 
 ### HIGH 问题清单
@@ -328,6 +328,7 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
         // Catalog-first：预验证 → CAS 提交 → reconcile 本地
         for (int retry = 0; retry < 3; ++retry) {
             // 1. 读取当前 catalog + ETag（404 时 bootstrap 空 catalog）
+            //    统一签名：Result<CatalogWithETag> ReadCatalogFromMinIO()
             auto [catalog, etag] = ReadCatalogFromMinIO();
             //    如果 404：用 If-None-Match:* 创建空 catalog，
             //    成功后 etag = 新 ETag；412 则 GET 已有 catalog
@@ -337,11 +338,15 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
 
             // 3. 预验证：在事务中试执行核心 DDL，然后 ROLLBACK（不改动本地）
             //    使用 ReconcileCore（无事务版本），外层自行管理事务边界
-            //    （防止提交坏 catalog 导致全集群同步失败）
+            //    用 RAII scope guard 保证任何路径（含异常）都执行 ROLLBACK
             auto validate_conn = CreateDedicatedConnection();
             validate_conn.Execute("BEGIN TRANSACTION");
+            // RAII scope guard：保证正常返回、错误返回、异常抛出三条路径都 ROLLBACK
+            auto rollback_guard = MakeScopeGuard([&] {
+                validate_conn.Execute("ROLLBACK");
+            });
             auto validate_result = ReconcileCore(validate_conn, new_catalog);
-            validate_conn.Execute("ROLLBACK");  // 无论成功失败都回滚
+            // rollback_guard 析构时自动 ROLLBACK，无需手动调用
             if (!validate_result.ok()) {
                 return Status::Invalid("DDL 预验证失败: ",
                                        validate_result.message());
@@ -458,10 +463,15 @@ Status ReconcileCore(Connection& conn, const Catalog& catalog) {
 }
 
 // 事务化 reconcile：包裹 BEGIN/COMMIT，失败 ROLLBACK（DDL 步骤 5 和同步线程使用）
+// 注意：不得在事务块内使用 ARROW_RETURN_NOT_OK 等早返回宏，否则会绕过 ROLLBACK。
 Status ReconcileLocal(Connection& conn, const Catalog& catalog) {
     conn.Execute("BEGIN TRANSACTION");
     try {
-        ARROW_RETURN_NOT_OK(ReconcileCore(conn, catalog));
+        auto status = ReconcileCore(conn, catalog);
+        if (!status.ok()) {
+            conn.Execute("ROLLBACK");
+            return status;
+        }
         conn.Execute("COMMIT");
         return Status::OK();
     } catch (const std::exception& e) {
@@ -492,10 +502,28 @@ void CatalogSyncThread() {
     while (running_) {
         try {
             // HEAD 请求检测 ETag 变化（极轻量，无 body 传输）
-            auto [new_etag, _] = HeadS3Object("s3://warehouse/_catalog/catalog.json");
+            auto head_result = HeadS3Object("s3://warehouse/_catalog/catalog.json");
+
+            if (head_result.IsNotFound()) {
+                // 404：全新集群，catalog.json 尚不存在 → bootstrap
+                Catalog empty_catalog{0, {}};
+                auto bootstrap = WriteCatalogToMinIO(empty_catalog, /*If-None-Match:*/ "*");
+                if (bootstrap.ok()) {
+                    last_etag = bootstrap.etag();
+                    local_catalog_ = empty_catalog;
+                } else if (bootstrap.Is412Conflict()) {
+                    // 其他实例已创建，回读即可（下轮循环会 HEAD 到 ETag）
+                }
+                last_sync_time_ = now();
+                initial_sync_done_ = true;
+                consecutive_failures = 0;
+                continue;
+            }
+            auto [new_etag, _] = *head_result;  // 正常 200
 
             if (new_etag != last_etag) {
-                auto catalog = ReadCatalogFromMinIO();
+                // ReadCatalogFromMinIO() 统一返回 Result<CatalogWithETag>
+                auto [catalog, fetched_etag] = ReadCatalogFromMinIO();
                 Status rc;
                 {
                     std::lock_guard<std::mutex> lock(catalog_mutex_);
@@ -538,7 +566,7 @@ void CatalogSyncThread() {
 
 **就绪检查逻辑**：
 
-> **v2.1 修正**：使用 `initial_sync_done_` 而非 `local_version_ > 0`。空 catalog 首次部署时，同步线程读取到空 catalog.json 后设置 `initial_sync_done_ = true`，实例正确就绪。
+> **v2.1+ 修正**：`IsReady()` 由 4 条件组成（见下方代码）。空 catalog 首次部署时，同步线程读取到空 catalog.json 后设置 `initial_sync_done_ = true`，结合其他 3 条件共同决定就绪状态。
 
 ```cpp
 bool IsReady() {
@@ -763,19 +791,17 @@ CREATE SECRET minio_secret (
 >
 > // DoGetStatement 中
 > CacheEntry entry;
-> {   // 锁仅包裹缓存查找+取出，不覆盖后续 SQL 执行
+> {   // 锁仅包裹缓存查找+鉴权+消费，不覆盖后续 SQL 执行
 >     std::lock_guard<std::mutex> lock(cache_mutex_);
 >     auto it = statement_cache_.find(ticket.ticket);
 >     if (it == statement_cache_.end())
 >         return Status::KeyError("Invalid or expired ticket handle");
+>     // 先鉴权再消费：防止错误身份用户"抢票作废"（DoS）
+>     if (current_sub != it->second.sub || current_role != it->second.role)
+>         return Status::Unauthorized("Identity mismatch");
 >     entry = std::move(it->second);
->     statement_cache_.erase(it);  // 一次性消费，防止重放
+>     statement_cache_.erase(it);  // 鉴权通过，一次性消费
 > }  // 锁在此释放 —— 后续 SQL 执行不持锁
->
-> // 主体校验兜底：验证当前请求的 JWT sub + role 与创建时一致
-> // 绑定 sub 防止同角色横向复用（handle 泄露时其他用户不可消费）
-> if (current_sub != entry.sub || current_role != entry.role)
->     return Status::Unauthorized("Identity mismatch");
 > // 执行 SQL（已在 GetFlightInfo 时审计过，此处无锁）
 > ```
 >
@@ -1109,7 +1135,7 @@ Instance #2 被 K8s 杀掉
 | P1-04 | Catalog 同步线程（独立 Connection + ETag 轮询 + reconcile + watchdog） | 新增 `catalog_manager.cpp` | **CRITICAL** | RC-06, RC-07, RH-13 |
 | P1-05 | SQL 审计层：AST 白名单 + 多语句逐条审计 + 票据 handle 映射（含 TTL/容量/一次性消费） | `duckdb_server.cpp`, 新增 `sql_audit.cpp` | **CRITICAL** | RC-04, RC-05 |
 | P1-06 | 双用户认证 + JWT role claim（query/admin 独立密码） | `flight_sql_security.cpp`, `duckdb_server.cpp` | **CRITICAL** | RH-10 |
-| P1-07 | HTTP 健康检查端点（`/healthz` + `/ready` 基于 `initial_sync_done`） | 新增 `health_check.cpp`, K8s YAML | **HIGH** | RH-07, RC-06 |
+| P1-07 | HTTP 健康检查端点（`/healthz` + `/ready` 基于 4 条件 `IsReady()`） | 新增 `health_check.cpp`, K8s YAML | **HIGH** | RH-07, RC-06 |
 | P1-08 | K8s Deployment + Service + PDB（反亲和 + 拓扑分散 + startupProbe） | 新增 `k8s/` | **HIGH** | RH-08, RH-09 |
 | P1-09 | Dockerfile 预安装 DuckDB 扩展 | `Dockerfile`, `Dockerfile-slim.ci` | **HIGH** | RH-02 |
 | P1-10 | DuckDB 资源限制参数化（memory_limit, threads） | `flight_sql_library.cpp` | **MEDIUM** | — |
@@ -1523,7 +1549,7 @@ spec:
    - a. DuckDB `:memory:` + Secret Manager + MinIO S3 连接
    - b. `catalog.json` CAS 写入 + ETag 轮询 + reconcile（含 DROP VIEW 传播）
    - c. DuckDB Parser AST 白名单 PoC
-   - d. HTTP `/healthz` + `/ready`（基于 `initial_sync_done_`）
+   - d. HTTP `/healthz` + `/ready`（基于 4 条件 `IsReady()`）
 5. **性能基线测试**（单实例 TPC-H on MinIO Parquet，校准第七节性能模型）
 6. **安全审计**（验证 AST 白名单：尝试各种绕过路径——CTE、子查询、函数别名等）
 
@@ -1627,3 +1653,14 @@ spec:
 | V28-01 | HIGH | 同步失败时 `last_sync_time_` 仍刷新且无连续失败计数，实例可长期保持 Ready 服务陈旧视图 | 引入 `consecutive_failures` 计数器（阈值 `kMaxConsecutiveFailures=3`），达到阈值置 `mark_not_ready_=true`；`last_sync_time_` 仅在成功或 ETag 未变时刷新 |
 | V28-02 | MEDIUM | `DoGetStatement` 伪代码锁作用域过大，覆盖了 SQL 执行阶段 | 缩窄锁范围：`cache_mutex_` 仅保护 cache find+erase，释放后再执行 SQL |
 | V28-03 | MEDIUM | 票据绑定仅按 `role`，同角色用户可横向复用 ticket | 改为绑定 `sub`（JWT user_id）+ `role`，`DoGetStatement` 校验 `current_sub != entry.sub \|\| current_role != entry.role` |
+
+### 附录 J：v2.9 十次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.9 修复 |
+|------|--------|------|----------|
+| V29-01 | CRITICAL | `ReconcileLocal` 中 `ARROW_RETURN_NOT_OK` 绕过 `ROLLBACK`（早返回跳过事务清理） | 改为显式 `auto status = ReconcileCore(...)` + `if (!status.ok()) { ROLLBACK; return; }`，catch 块保持不变 |
+| V29-02 | HIGH | 同步线程伪代码缺少 404 bootstrap 分支（与文档声明不一致，新集群无法就绪） | `HeadS3Object` 返回 `NotFound` 时显式执行 bootstrap：创建空 catalog + `If-None-Match:*`，412 则回读 |
+| V29-03 | HIGH | 预验证 `BEGIN` 后 `ReconcileCore` 若抛异常，`ROLLBACK` 不保证执行 | 引入 RAII `MakeScopeGuard` 包裹 ROLLBACK，保证正常/错误/异常三条路径均回滚 |
+| V29-04 | MEDIUM | `DoGetStatement` 先 erase 再鉴权，错误身份可"抢票作废"导致 DoS | 改为先校验 `sub+role`，通过后再 erase 消费 |
+| V29-05 | MEDIUM | `ReadCatalogFromMinIO()` 返回契约不一致（DDL 路径用 tuple，同步线程用单值） | 统一为 `Result<CatalogWithETag>`，所有调用点均使用结构化绑定 `auto [catalog, etag]` |
+| V29-06 | MEDIUM | `/ready` 语义在 RC-06、P1-07、下一步行动、readiness 注释中仍残留旧描述 `initial_sync_done` | 全部更新为"4 条件 `IsReady()`"一致表述 |

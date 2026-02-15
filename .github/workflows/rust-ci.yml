@@ -1,0 +1,97 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [rust-port, main]
+    paths:
+      - 'rust-poc/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'rust-poc/**'
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust-poc
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-poc
+
+      - name: Build
+        run: cargo build --release --bin flight_sql_server
+
+      - name: Unit tests
+        run: cargo test
+
+      - name: Clippy
+        run: cargo clippy --bin flight_sql_server -- -D warnings -A dead_code
+
+  integration-test:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-poc
+
+      - name: Build release binary
+        working-directory: rust-poc
+        run: cargo build --release --bin flight_sql_server
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python test dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate TLS certificates
+        run: |
+          cd tls && bash gen-certs.sh
+
+      - name: Create test database
+        run: |
+          pip install duckdb
+          python scripts/create_duckdb_database_file.py \
+            --file-name="TPC-H-small.duckdb" \
+            --file-path="data" \
+            --overwrite-file=true \
+            --scale-factor=0.01
+
+      - name: Start Rust server
+        run: |
+          rust-poc/target/release/flight_sql_server \
+            -D data/TPC-H-small.duckdb \
+            -T tls/cert0.pem tls/cert0.key \
+            -Q &
+          sleep 3
+        env:
+          FLIGHT_PASSWORD: testing123
+
+      - name: Run integration tests
+        run: |
+          python -m pytest scripts/tests/ \
+            --timeout=120 -x -q \
+            --deselect scripts/tests/test_concurrent_metadata.py
+        env:
+          FLIGHT_PASSWORD: testing123
+
+      - name: Stop server
+        if: always()
+        run: kill $(lsof -ti :31337) 2>/dev/null || true

@@ -5,8 +5,14 @@
 > **范围:** 将 C++ Flight SQL Server (DuckDB 后端) 完整移植到 Rust
 > **预估工作量:** ~22 个工作日 (约 4.5 人周)
 >
-> **Phase 0 PoC 结果:** 7/7 测试全部通过。Arrow 版本完全兼容 (无需 IPC 桥接)，
+> **Phase 0 PoC 结果 (核心路径):** 7/7 测试全部通过。Arrow 版本完全兼容 (无需 IPC 桥接)，
 > 核心数据路径 DuckDB → FlightDataEncoder → gRPC → ADBC 端到端验证成功。
+>
+> **Phase 0 扩展验证 (关键集成点):** 4/4 全部通过:
+> - V1: Auth Tower Layer — Basic→Bearer 响应头注入，类型检查通过
+> - V2: TLS/mTLS — `tls-ring` feature，ServerTlsConfig + client_ca_root 可用
+> - V3: DuckDB Interrupt — `Arc<InterruptHandle>` (Send+Sync)，从 tokio async 中断查询成功
+> - V4: spawn_blocking — 10 并发异步查询正常，不阻塞 tokio 运行时
 
 ---
 
@@ -268,7 +274,7 @@ Rust 统一使用 `Result<T, E>` + `?` 算符：
 |----------|-----------|------|--------|
 | Apache Arrow 23.0.0 | `arrow` crate | 57.x | 稳定 |
 | Arrow Flight SQL | `arrow-flight` (feature: `flight-sql`) | 57.x | 稳定 |
-| gRPC (Arrow bundled) | `tonic` | 0.14.x | 稳定 |
+| gRPC (Arrow bundled) | `tonic` (feature: `tls-ring`) | 0.13.x | 稳定 |
 | Protobuf (Arrow bundled) | `prost` (tonic 内置) | 0.13.x | 稳定 |
 | DuckDB 1.4.4 | `duckdb` crate | 1.4.4 | 稳定 |
 | JWT-CPP 0.7.0 | `jsonwebtoken` | 10.x | 稳定 |
@@ -750,10 +756,10 @@ jobs:
 |---|------|------|------|---------|
 | R1 | ~~Arrow 版本不对齐~~ **已消除** | ~~高~~ | ~~中~~ | **PoC 验证通过**: duckdb 1.4.4 (arrow ^56) + arrow-flight 56.x 完全兼容，零拷贝，无需 IPC 桥接 |
 | R2 | duckdb-rs 缺少某些 DuckDB C API 功能 | 中 | 低 | 可通过 FFI (`libduckdb-sys`) 直接调用 C API |
-| R3 | tonic 中间件模型与 C++ gRPC 中间件差异 | 中 | 低 | tonic 支持 interceptor + tower layer，能力等价 |
+| R3 | ~~tonic 中间件模型差异~~ **已消除** | ~~中~~ | ~~低~~ | **PoC V1 验证通过**: Tower Layer 可修改响应头，Basic→Bearer 认证模式可行 |
 | R4 | 性能回归 (Rust vs C++) | 中 | 极低 | Phase 6 做 criterion 基准对比，瓶颈在 DuckDB 引擎层 |
-| R5 | ADBC Python 客户端行为差异 | 低 | 低 | 复用完全相同的 Python 测试直接验证 |
-| R6 | duckdb-rs Connection 线程安全模型差异 | 中 | 低 | DuckDB Connection 不是线程安全的，需与 C++ 版相同的 per-txn 隔离 |
+| R5 | ~~ADBC 客户端行为差异~~ **已消除** | ~~低~~ | ~~低~~ | **PoC 验证通过**: 7/7 ADBC 端到端测试通过 |
+| R6 | ~~duckdb-rs 线程安全模型~~ **已消除** | ~~中~~ | ~~低~~ | **PoC V3/V4 验证通过**: `Arc<Mutex<Connection>>` + `spawn_blocking` + `InterruptHandle` (Send+Sync) |
 
 ### R1 深度分析: Arrow 版本桥接
 

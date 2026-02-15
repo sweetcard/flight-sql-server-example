@@ -7,6 +7,7 @@ Tests for the production hardening changes:
 - Resource limit enforcement
 - GetTables streaming correctness
 - Auth rate limiting (basic validation)
+- Prepared statement TTL refresh across all access paths
 """
 
 import pytest
@@ -15,8 +16,14 @@ import time
 import sys
 import os
 
+import pyarrow as pa
+from uuid import uuid4
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from conftest import create_connection, execute_dml
+from conftest import (
+    create_connection, execute_dml,
+    FLIGHT_PASSWORD, FLIGHT_USERNAME, SERVER_HOST, SERVER_PORT,
+)
 
 
 class TestConcurrentPreparedStatements:
@@ -378,3 +385,215 @@ class TestServerStability:
         assert table.column("status")[0].as_py() == "still_alive"
         cur.close()
         conn.close()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Prepared Statement TTL Refresh — raw Flight SQL protocol helpers
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _ps_encode_varint(value):
+    result = b""
+    while value > 0x7F:
+        result += bytes([0x80 | (value & 0x7F)])
+        value >>= 7
+    result += bytes([value & 0x7F])
+    return result
+
+
+def _ps_decode_varint(data, offset=0):
+    value = 0
+    shift = 0
+    while True:
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            break
+        shift += 7
+    return value, offset
+
+
+def _ps_parse_fields(data):
+    """Parse protobuf length-delimited and varint fields."""
+    fields = {}
+    idx = 0
+    while idx < len(data):
+        tag = data[idx]
+        idx += 1
+        field_number = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 2:  # length-delimited
+            length, idx = _ps_decode_varint(data, idx)
+            fields[field_number] = data[idx:idx + length]
+            idx += length
+        elif wire_type == 0:  # varint
+            val, idx = _ps_decode_varint(data, idx)
+            fields[field_number] = val
+    return fields
+
+
+def _ps_wrap_any(type_name, inner=b""):
+    type_url = f"type.googleapis.com/{type_name}".encode("utf-8")
+    msg = b"\x0a" + _ps_encode_varint(len(type_url)) + type_url
+    if inner:
+        msg += b"\x12" + _ps_encode_varint(len(inner)) + inner
+    return msg
+
+
+def _ps_make_client():
+    import pyarrow.flight as fl
+    client = fl.connect(
+        f"grpc+tls://{SERVER_HOST}:{SERVER_PORT}",
+        disable_server_verification=True,
+    )
+    token = client.authenticate_basic_token(FLIGHT_USERNAME, FLIGHT_PASSWORD)
+    options = fl.FlightCallOptions(headers=[token])
+    return client, options
+
+
+def _ps_create(client, options, query):
+    """CreatePreparedStatement → returns handle bytes."""
+    import pyarrow.flight as fl
+    query_bytes = query.encode("utf-8")
+    inner = b"\x0a" + _ps_encode_varint(len(query_bytes)) + query_bytes
+    body = _ps_wrap_any(
+        "arrow.flight.protocol.sql.ActionCreatePreparedStatementRequest", inner)
+    results = list(client.do_action(
+        fl.Action("CreatePreparedStatement", body), options=options))
+    data = bytes(results[0].body)
+    any_fields = _ps_parse_fields(data)
+    inner_data = any_fields.get(2, data)
+    inner_fields = _ps_parse_fields(inner_data)
+    return inner_fields[1]  # prepared_statement_handle
+
+
+def _ps_close(client, options, handle):
+    """ClosePreparedStatement."""
+    import pyarrow.flight as fl
+    inner = b"\x0a" + _ps_encode_varint(len(handle)) + handle
+    body = _ps_wrap_any(
+        "arrow.flight.protocol.sql.ActionClosePreparedStatementRequest", inner)
+    list(client.do_action(
+        fl.Action("ClosePreparedStatement", body), options=options))
+
+
+def _ps_get_flight_info(client, options, handle):
+    """GetFlightInfoPreparedStatement — exercises last_used refresh."""
+    import pyarrow.flight as fl
+    inner = b"\x0a" + _ps_encode_varint(len(handle)) + handle
+    cmd = _ps_wrap_any(
+        "arrow.flight.protocol.sql.CommandPreparedStatementQuery", inner)
+    return client.get_flight_info(
+        fl.FlightDescriptor.for_command(cmd), options=options)
+
+
+def _ps_bind_params(client, options, handle, batch):
+    """DoPutPreparedStatementQuery — bind params, exercises last_used refresh."""
+    import pyarrow.flight as fl
+    inner = b"\x0a" + _ps_encode_varint(len(handle)) + handle
+    cmd = _ps_wrap_any(
+        "arrow.flight.protocol.sql.CommandPreparedStatementQuery", inner)
+    writer, _ = client.do_put(
+        fl.FlightDescriptor.for_command(cmd), batch.schema, options=options)
+    writer.write_batch(batch)
+    writer.done_writing()
+    writer.close()
+
+
+def _ps_exec_update(client, options, handle, batch):
+    """DoPutPreparedStatementUpdate — execute DML, exercises last_used refresh."""
+    import pyarrow.flight as fl
+    inner = b"\x0a" + _ps_encode_varint(len(handle)) + handle
+    cmd = _ps_wrap_any(
+        "arrow.flight.protocol.sql.CommandPreparedStatementUpdate", inner)
+    writer, _ = client.do_put(
+        fl.FlightDescriptor.for_command(cmd), batch.schema, options=options)
+    writer.write_batch(batch)
+    writer.done_writing()
+    writer.close()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Prepared Statement TTL Refresh — regression tests
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestPreparedStatementTTLRefresh:
+    """Verify all prepared statement access paths keep the handle alive.
+
+    Regression: previously only DoGetPreparedStatement refreshed last_used.
+    GetFlightInfoPreparedStatement, DoPutPreparedStatementQuery, and
+    DoPutPreparedStatementUpdate did not, causing actively-used handles
+    to expire after the 30-minute TTL even when in active use.
+    """
+
+    @pytest.mark.timeout(30)
+    def test_getflightinfo_keeps_handle_alive(self):
+        """Repeated GetFlightInfo calls on a prepared statement succeed."""
+        client, options = _ps_make_client()
+        handle = _ps_create(client, options, "SELECT $1::INTEGER AS val")
+        try:
+            for _ in range(5):
+                info = _ps_get_flight_info(client, options, handle)
+                assert len(info.endpoints) > 0
+        finally:
+            _ps_close(client, options, handle)
+
+    @pytest.mark.timeout(30)
+    def test_doput_param_binding_keeps_handle_alive(self):
+        """Repeated DoPut parameter bindings keep the handle valid."""
+        client, options = _ps_make_client()
+        handle = _ps_create(client, options, "SELECT $1::INTEGER AS val")
+        try:
+            schema = pa.schema([pa.field("parameter_1", pa.int32())])
+            for i in range(5):
+                batch = pa.record_batch(
+                    [pa.array([i], type=pa.int32())], schema=schema)
+                _ps_bind_params(client, options, handle, batch)
+            # Handle should still be valid
+            info = _ps_get_flight_info(client, options, handle)
+            assert len(info.endpoints) > 0
+        finally:
+            _ps_close(client, options, handle)
+
+    @pytest.mark.timeout(30)
+    def test_doput_update_keeps_handle_alive(self):
+        """Repeated DML execution via DoPut keeps the handle valid."""
+        table_name = f"ps_ttl_{uuid4().hex[:8]}"
+        setup = create_connection()
+        cur = setup.cursor()
+        execute_dml(cur, f"CREATE TABLE {table_name} (id INTEGER, val VARCHAR)")
+        cur.close()
+        setup.close()
+
+        client, options = _ps_make_client()
+        handle = _ps_create(
+            client, options,
+            f"INSERT INTO {table_name} VALUES ($1, $2)")
+        try:
+            schema = pa.schema([
+                pa.field("parameter_1", pa.int32()),
+                pa.field("parameter_2", pa.string()),
+            ])
+            for i in range(5):
+                batch = pa.record_batch(
+                    [pa.array([i], type=pa.int32()),
+                     pa.array([f"v{i}"])],
+                    schema=schema)
+                _ps_exec_update(client, options, handle, batch)
+            # One more to prove handle is still alive
+            batch = pa.record_batch(
+                [pa.array([99], type=pa.int32()),
+                 pa.array(["final"])],
+                schema=schema)
+            _ps_exec_update(client, options, handle, batch)
+        finally:
+            _ps_close(client, options, handle)
+            # Verify all 6 rows landed
+            verify = create_connection()
+            cur = verify.cursor()
+            cur.execute(f"SELECT COUNT(*) AS cnt FROM {table_name}")
+            count = cur.fetch_arrow_table().column("cnt")[0].as_py()
+            assert count == 6, f"Expected 6 rows, got {count}"
+            execute_dml(cur, f"DROP TABLE IF EXISTS {table_name}")
+            cur.close()
+            verify.close()

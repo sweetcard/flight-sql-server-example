@@ -21,7 +21,7 @@ from uuid import uuid4
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from conftest import (
-    create_connection, execute_dml,
+    create_connection,
     FLIGHT_PASSWORD, FLIGHT_USERNAME, SERVER_HOST, SERVER_PORT,
 )
 
@@ -440,10 +440,10 @@ def _ps_wrap_any(type_name, inner=b""):
     return msg
 
 
-def _ps_make_client():
+def _ps_make_client(port=SERVER_PORT):
     import pyarrow.flight as fl
     client = fl.connect(
-        f"grpc+tls://{SERVER_HOST}:{SERVER_PORT}",
+        f"grpc+tls://{SERVER_HOST}:{port}",
         disable_server_verification=True,
     )
     token = client.authenticate_basic_token(FLIGHT_USERNAME, FLIGHT_PASSWORD)
@@ -514,86 +514,222 @@ def _ps_exec_update(client, options, handle, batch):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Prepared Statement TTL Refresh — regression tests
+# Prepared Statement TTL Refresh — short-TTL server fixture + regression tests
 # ═══════════════════════════════════════════════════════════════════════════════
+
+import subprocess
+import shutil
+import tempfile
+
+TTL_TEST_PORT = 31338
+TTL_SECONDS = 3      # Short TTL for testing
+CLEANUP_INTERVAL = 5  # Server cleanup runs every 5s
+
+
+def _find_server_binary():
+    """Locate the flight_sql_server binary."""
+    script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    project_dir = os.path.dirname(script_dir)
+    build_bin = os.path.join(project_dir, "build", "flight_sql_server")
+    if os.path.isfile(build_bin):
+        return build_bin
+    path_bin = shutil.which("flight_sql_server")
+    if path_bin:
+        return path_bin
+    return None
+
+
+def _create_ttl_adbc_connection():
+    """Create an ADBC connection to the short-TTL server."""
+    from adbc_driver_flightsql import DatabaseOptions
+    from adbc_driver_flightsql.dbapi import connect as flight_sql_connect
+    return flight_sql_connect(
+        uri=f"grpc+tls://{SERVER_HOST}:{TTL_TEST_PORT}",
+        db_kwargs={
+            "username": FLIGHT_USERNAME,
+            "password": FLIGHT_PASSWORD,
+            DatabaseOptions.TLS_SKIP_VERIFY.value: "true",
+        },
+        autocommit=True,
+    )
+
+
+@pytest.fixture(scope="class")
+def short_ttl_server(tmp_path_factory):
+    """Start a dedicated server with PREPARED_STATEMENT_TTL_SECONDS=3 on port 31338.
+
+    Uses a temporary DuckDB file to avoid locking conflicts with the main test server.
+    """
+    binary = _find_server_binary()
+    if not binary:
+        pytest.skip("flight_sql_server binary not found")
+
+    script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    project_dir = os.path.dirname(script_dir)
+
+    # Use a temporary database to avoid locking conflicts with main server
+    tmp_dir = tmp_path_factory.mktemp("ttl_test")
+    tmp_db = str(tmp_dir / "ttl_test.duckdb")
+
+    env = os.environ.copy()
+    env["FLIGHT_PASSWORD"] = FLIGHT_PASSWORD
+    env["PREPARED_STATEMENT_TTL_SECONDS"] = str(TTL_SECONDS)
+
+    proc = subprocess.Popen(
+        [
+            binary,
+            "--backend=duckdb",
+            f"--database-filename={tmp_db}",
+            "--tls",
+            f"{project_dir}/tls/cert0.pem",
+            f"{project_dir}/tls/cert0.key",
+            f"--port={TTL_TEST_PORT}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+
+    # Wait for server to become ready
+    import pyarrow.flight as fl
+    for _ in range(30):
+        try:
+            c = fl.connect(
+                f"grpc+tls://{SERVER_HOST}:{TTL_TEST_PORT}",
+                disable_server_verification=True,
+            )
+            c.authenticate_basic_token(FLIGHT_USERNAME, FLIGHT_PASSWORD)
+            break
+        except Exception:
+            time.sleep(0.5)
+    else:
+        proc.kill()
+        proc.wait()
+        pytest.fail("Short-TTL server failed to start")
+
+    yield proc
+
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
 
 class TestPreparedStatementTTLRefresh:
     """Verify all prepared statement access paths keep the handle alive.
 
-    Regression: previously only DoGetPreparedStatement refreshed last_used.
-    GetFlightInfoPreparedStatement, DoPutPreparedStatementQuery, and
-    DoPutPreparedStatementUpdate did not, causing actively-used handles
-    to expire after the 30-minute TTL even when in active use.
+    Uses a dedicated server with PREPARED_STATEMENT_TTL_SECONDS=3 so that
+    idle handles expire within seconds. Tests verify:
+    - Unused handles expire after TTL + cleanup cycle (control case)
+    - GetFlightInfo refreshes last_used and prevents expiry
+    - DoPut param binding refreshes last_used and prevents expiry
+    - DoPut DML execution refreshes last_used and prevents expiry
+
+    Old code (missing last_used refresh) fails tests 2-4; new code passes all.
     """
 
-    @pytest.mark.timeout(30)
-    def test_getflightinfo_keeps_handle_alive(self):
-        """Repeated GetFlightInfo calls on a prepared statement succeed."""
-        client, options = _ps_make_client()
+    @pytest.mark.timeout(60)
+    def test_unused_handle_expires(self, short_ttl_server):
+        """Control: an idle prepared statement expires after TTL + cleanup."""
+        client, options = _ps_make_client(port=TTL_TEST_PORT)
         handle = _ps_create(client, options, "SELECT $1::INTEGER AS val")
-        try:
-            for _ in range(5):
-                info = _ps_get_flight_info(client, options, handle)
-                assert len(info.endpoints) > 0
-        finally:
-            _ps_close(client, options, handle)
 
-    @pytest.mark.timeout(30)
-    def test_doput_param_binding_keeps_handle_alive(self):
-        """Repeated DoPut parameter bindings keep the handle valid."""
-        client, options = _ps_make_client()
+        # Wait for TTL (3s) + cleanup interval (5s) + margin
+        time.sleep(TTL_SECONDS + CLEANUP_INTERVAL + 3)
+
+        # Handle should be expired — GetFlightInfo must fail
+        with pytest.raises(Exception) as exc_info:
+            _ps_get_flight_info(client, options, handle)
+        assert any(kw in str(exc_info.value).lower()
+                   for kw in ("not found", "invalid", "unknown")), (
+            f"Expected 'not found' error, got: {exc_info.value}"
+        )
+
+    @pytest.mark.timeout(60)
+    def test_getflightinfo_prevents_expiry(self, short_ttl_server):
+        """GetFlightInfo refreshes last_used, preventing TTL expiry."""
+        client, options = _ps_make_client(port=TTL_TEST_PORT)
         handle = _ps_create(client, options, "SELECT $1::INTEGER AS val")
-        try:
-            schema = pa.schema([pa.field("parameter_1", pa.int32())])
-            for i in range(5):
-                batch = pa.record_batch(
-                    [pa.array([i], type=pa.int32())], schema=schema)
-                _ps_bind_params(client, options, handle, batch)
-            # Handle should still be valid
+
+        # Keep calling GetFlightInfo every 2s for longer than TTL+cleanup
+        total_duration = TTL_SECONDS + CLEANUP_INTERVAL + 4
+        start = time.monotonic()
+        while time.monotonic() - start < total_duration:
             info = _ps_get_flight_info(client, options, handle)
             assert len(info.endpoints) > 0
-        finally:
-            _ps_close(client, options, handle)
+            time.sleep(2)
 
-    @pytest.mark.timeout(30)
-    def test_doput_update_keeps_handle_alive(self):
-        """Repeated DML execution via DoPut keeps the handle valid."""
+        # Handle should STILL be valid after well past TTL
+        info = _ps_get_flight_info(client, options, handle)
+        assert len(info.endpoints) > 0
+        _ps_close(client, options, handle)
+
+    @pytest.mark.timeout(60)
+    def test_doput_binding_prevents_expiry(self, short_ttl_server):
+        """DoPut parameter binding refreshes last_used, preventing TTL expiry."""
+        client, options = _ps_make_client(port=TTL_TEST_PORT)
+        handle = _ps_create(client, options, "SELECT $1::INTEGER AS val")
+        schema = pa.schema([pa.field("parameter_1", pa.int32())])
+
+        total_duration = TTL_SECONDS + CLEANUP_INTERVAL + 4
+        start = time.monotonic()
+        i = 0
+        while time.monotonic() - start < total_duration:
+            batch = pa.record_batch(
+                [pa.array([i], type=pa.int32())], schema=schema)
+            _ps_bind_params(client, options, handle, batch)
+            i += 1
+            time.sleep(2)
+
+        # Handle should STILL be valid
+        info = _ps_get_flight_info(client, options, handle)
+        assert len(info.endpoints) > 0
+        _ps_close(client, options, handle)
+
+    @pytest.mark.timeout(60)
+    def test_doput_update_prevents_expiry(self, short_ttl_server):
+        """DoPut DML execution refreshes last_used, preventing TTL expiry."""
+        client, options = _ps_make_client(port=TTL_TEST_PORT)
+
         table_name = f"ps_ttl_{uuid4().hex[:8]}"
-        setup = create_connection()
-        cur = setup.cursor()
-        execute_dml(cur, f"CREATE TABLE {table_name} (id INTEGER, val VARCHAR)")
-        cur.close()
-        setup.close()
 
-        client, options = _ps_make_client()
+        # Create table via ADBC connection to the TTL server
+        adbc_conn = _create_ttl_adbc_connection()
+        adbc_cur = adbc_conn.cursor()
+        adbc_cur.execute(f"CREATE TABLE {table_name} (id INTEGER, val VARCHAR)")
+        try:
+            adbc_cur.fetch_arrow_table()
+        except Exception:
+            pass
+        adbc_cur.close()
+        adbc_conn.close()
+
         handle = _ps_create(
             client, options,
             f"INSERT INTO {table_name} VALUES ($1, $2)")
-        try:
-            schema = pa.schema([
-                pa.field("parameter_1", pa.int32()),
-                pa.field("parameter_2", pa.string()),
-            ])
-            for i in range(5):
-                batch = pa.record_batch(
-                    [pa.array([i], type=pa.int32()),
-                     pa.array([f"v{i}"])],
-                    schema=schema)
-                _ps_exec_update(client, options, handle, batch)
-            # One more to prove handle is still alive
+        schema = pa.schema([
+            pa.field("parameter_1", pa.int32()),
+            pa.field("parameter_2", pa.string()),
+        ])
+
+        total_duration = TTL_SECONDS + CLEANUP_INTERVAL + 4
+        start = time.monotonic()
+        i = 0
+        while time.monotonic() - start < total_duration:
             batch = pa.record_batch(
-                [pa.array([99], type=pa.int32()),
-                 pa.array(["final"])],
+                [pa.array([i], type=pa.int32()),
+                 pa.array([f"v{i}"])],
                 schema=schema)
             _ps_exec_update(client, options, handle, batch)
-        finally:
-            _ps_close(client, options, handle)
-            # Verify all 6 rows landed
-            verify = create_connection()
-            cur = verify.cursor()
-            cur.execute(f"SELECT COUNT(*) AS cnt FROM {table_name}")
-            count = cur.fetch_arrow_table().column("cnt")[0].as_py()
-            assert count == 6, f"Expected 6 rows, got {count}"
-            execute_dml(cur, f"DROP TABLE IF EXISTS {table_name}")
-            cur.close()
-            verify.close()
+            i += 1
+            time.sleep(2)
+
+        # Handle should STILL be valid — one more insert proves it
+        batch = pa.record_batch(
+            [pa.array([99], type=pa.int32()),
+             pa.array(["final"])],
+            schema=schema)
+        _ps_exec_update(client, options, handle, batch)
+        _ps_close(client, options, handle)

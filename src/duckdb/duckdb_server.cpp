@@ -494,9 +494,10 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                     // --- Resource limits ---
                     static constexpr size_t kMaxPreparedStatements = 10000;
                     static constexpr size_t kMaxOpenTransactions = 10000;
-                    static constexpr int kPreparedStatementTTLMinutes = 30;
+                    static constexpr int kDefaultPreparedStatementTTLSeconds = 1800;  // 30 min
                     static constexpr int kTransactionTTLSeconds = 30;
                     static constexpr int kCleanupIntervalSeconds = 5;
+                    int prepared_statement_ttl_seconds_;
 
                     // --- Prepared statements ---
                     struct PreparedStatementEntry {
@@ -593,8 +594,8 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         {
                             std::scoped_lock guard(prepared_statements_mutex_);
                             for (auto it = prepared_statements_.begin(); it != prepared_statements_.end(); ) {
-                                auto age = std::chrono::duration_cast<std::chrono::minutes>(now - it->second.last_used);
-                                if (age.count() >= kPreparedStatementTTLMinutes) {
+                                auto age = std::chrono::duration_cast<std::chrono::seconds>(now - it->second.last_used);
+                                if (age.count() >= prepared_statement_ttl_seconds_) {
                                     ARROW_LOG(INFO) << "Expiring idle prepared statement: " << it->first;
                                     it = prepared_statements_.erase(it);
                                 } else {
@@ -641,7 +642,18 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             const bool &print_queries,
                             const int &query_timeout = 0
                     ) : db_instance_(std::move(db_instance)), db_conn_(std::move(db_connection)),
-                        print_queries_(print_queries), query_timeout_(query_timeout) {
+                        print_queries_(print_queries), query_timeout_(query_timeout),
+                        prepared_statement_ttl_seconds_(kDefaultPreparedStatementTTLSeconds) {
+                        // Allow override via environment variable (useful for testing)
+                        if (auto env = std::getenv("PREPARED_STATEMENT_TTL_SECONDS")) {
+                            try {
+                                prepared_statement_ttl_seconds_ = std::stoi(env);
+                                ARROW_LOG(INFO) << "Prepared statement TTL set to "
+                                                << prepared_statement_ttl_seconds_ << "s (from env)";
+                            } catch (...) {
+                                ARROW_LOG(WARNING) << "Invalid PREPARED_STATEMENT_TTL_SECONDS, using default";
+                            }
+                        }
                         // Start background cleanup thread
                         cleanup_thread_ = std::thread([this]() {
                             while (!shutdown_.load(std::memory_order_relaxed)) {

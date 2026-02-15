@@ -1,5 +1,7 @@
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
 
 use arrow::array::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -22,9 +24,11 @@ use arrow_flight::{
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use dashmap::DashMap;
+use arrow_flight::FlightData;
 use duckdb::Connection;
 use futures::stream;
 use futures::{Stream, TryStreamExt};
+use tokio::sync::OwnedMutexGuard;
 use once_cell::sync::Lazy;
 use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
@@ -39,9 +43,9 @@ static SQL_KEYWORDS: &[&str] = &[
     "CHARACTER_LENGTH", "CHECK", "CLOB", "CLOSE", "COALESCE", "COLLATE", "COLLECT", "COLUMN",
     "COMMIT", "CONCAT", "CONDITION", "CONNECT", "CONSTRAINT", "CONVERT", "COPY", "CORR",
     "CORRESPONDING", "COUNT", "COVAR_POP", "COVAR_SAMP", "CREATE", "CROSS", "CUBE", "CUME_DIST",
-    "CURRENT", "CURRENT_CATALOG", "CURRENT_DATE", "CURRENT_DEFAULT_TRANSFORM_GROUP",
+    "CURRENT", "CURRENT_CATALOG", "CURRENT_DATE",
     "CURRENT_PATH", "CURRENT_ROLE", "CURRENT_SCHEMA", "CURRENT_TIME", "CURRENT_TIMESTAMP",
-    "CURRENT_TRANSFORM_GROUP_FOR_TYPE", "CURRENT_USER", "CURSOR", "CYCLE", "DATABASE", "DATE",
+    "CURRENT_USER", "CURSOR", "CYCLE", "DATABASE", "DATE",
     "DAY", "DEALLOCATE", "DEC", "DECIMAL", "DECLARE", "DEFAULT", "DELETE", "DENSE_RANK", "DEREF",
     "DESC", "DESCRIBE", "DETERMINISTIC", "DISCONNECT", "DISTINCT", "DO", "DOUBLE", "DROP",
     "DYNAMIC", "EACH", "ELEMENT", "ELSE", "ELSEIF", "END", "ESCAPE", "EVERY", "EXCEPT", "EXEC",
@@ -82,11 +86,12 @@ static SQL_NUMERIC_FUNCTIONS: &[&str] = &[
 ];
 
 static SQL_STRING_FUNCTIONS: &[&str] = &[
-    "ASCII", "BIT_LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "CONCAT", "CONTAINS", "FORMAT",
-    "INITCAP", "INSTR", "LCASE", "LEFT", "LENGTH", "LIKE", "LOCATE", "LOWER", "LPAD", "LTRIM",
-    "OCTET_LENGTH", "OVERLAY", "POSITION", "PREFIX", "REPEAT", "REPLACE", "REVERSE", "RIGHT",
-    "RPAD", "RTRIM", "STARTS_WITH", "STRIP_ACCENTS", "SUBSTR", "SUBSTRING", "SUFFIX", "TRIM",
-    "UCASE", "UNICODE", "UPPER",
+    "ASCII", "BIT_LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "CONCAT", "CONCAT_WS", "CONTAINS",
+    "ENDS_WITH", "FORMAT", "INITCAP", "INSTR", "LCASE", "LEFT", "LENGTH", "LIKE", "LIKE_ESCAPE",
+    "LOCATE", "LOWER", "LPAD", "LTRIM", "MD5", "OCTET_LENGTH", "OVERLAY", "POSITION", "PREFIX",
+    "PRINTF", "REGEXP_MATCHES", "REGEXP_REPLACE", "REPEAT", "REPLACE", "REVERSE", "RIGHT",
+    "RPAD", "RTRIM", "STARTS_WITH", "STRING_SPLIT", "STRIP_ACCENTS", "SUBSTR", "SUBSTRING",
+    "SUFFIX", "TRIM", "UCASE", "UNICODE", "UPPER",
 ];
 
 static SQL_INFO_DATA: Lazy<SqlInfoData> = Lazy::new(|| {
@@ -99,6 +104,12 @@ static SQL_INFO_DATA: Lazy<SqlInfoData> = Lazy::new(|| {
         SqlInfo::FlightSqlServerTransaction,
         SqlSupportedTransaction::Transaction as i32,
     );
+    builder.append(SqlInfo::FlightSqlServerSql, true);
+    builder.append(SqlInfo::FlightSqlServerReadOnly, false);
+    builder.append(SqlInfo::FlightSqlServerSubstrait, false);
+    builder.append(SqlInfo::FlightSqlServerCancel, false);
+    builder.append(SqlInfo::SqlDdlSchema, true);
+    builder.append(SqlInfo::SqlNullOrdering, 0i32); // SQL_NULLS_SORTED_HIGH
     builder.append(SqlInfo::SqlKeywords, SQL_KEYWORDS as &[&str]);
     builder.append(SqlInfo::SqlNumericFunctions, SQL_NUMERIC_FUNCTIONS as &[&str]);
     builder.append(SqlInfo::SqlStringFunctions, SQL_STRING_FUNCTIONS as &[&str]);
@@ -118,11 +129,35 @@ struct PreparedEntry {
 }
 
 // ---- Transaction store ----
-// DuckDB Connection is !Sync, so we wrap it in a Mutex for DashMap.
+// DuckDB Connection is !Sync, so we wrap it in a tokio::sync::Mutex.
+// Using tokio::Mutex + OwnedMutexGuard allows holding the lock across async stream lifetimes
+// (TransactionLockedStream), which is required so that COMMIT/ROLLBACK waits for active streams.
 
 struct TransactionEntry {
-    connection: Mutex<Connection>,
+    connection: Arc<tokio::sync::Mutex<Connection>>,
+    created_at: Instant,
 }
+
+// ---- TransactionLockedStream ----
+// Wraps a Flight data stream and holds the per-transaction OwnedMutexGuard.
+// The guard is released only when the stream is fully consumed or dropped,
+// ensuring COMMIT/ROLLBACK waits for any in-flight DoGet to complete.
+
+struct TransactionLockedStream {
+    inner: Pin<Box<dyn Stream<Item = Result<FlightData, Status>> + Send>>,
+    _guard: OwnedMutexGuard<Connection>,
+}
+
+impl Stream for TransactionLockedStream {
+    type Item = Result<FlightData, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+const TRANSACTION_TTL_SECS: u64 = 30;
+const CLEANUP_INTERVAL_SECS: u64 = 5;
 
 // ---- Shared raw database handle (Send+Sync wrapper) ----
 // All connections share the same duckdb_database so they see the same catalog.
@@ -176,6 +211,9 @@ pub struct DuckDBFlightSqlServer {
     prepared_statements: DashMap<Vec<u8>, PreparedEntry>,
     /// Active transactions keyed by transaction ID (Arc for sharing with spawn_blocking)
     transactions: Arc<DashMap<Vec<u8>, TransactionEntry>>,
+    /// Results cache: GetFlightInfo stores results here so DoGet doesn't re-execute.
+    /// This avoids double-execution of DML and temp-table visibility issues.
+    results_cache: DashMap<Vec<u8>, (Arc<Schema>, Vec<RecordBatch>)>,
 }
 
 impl DuckDBFlightSqlServer {
@@ -195,6 +233,18 @@ impl DuckDBFlightSqlServer {
         // Create main connection from the shared database
         let conn = shared_db.connect()?;
 
+        // Enable DuckDB extension autoinstall and autoload
+        conn.execute_batch("SET autoinstall_known_extensions = true")?;
+        conn.execute_batch("SET autoload_known_extensions = true")?;
+        // Set timezone to UTC for consistent TIMESTAMPTZ Arrow schema
+        // (duckdb_type_to_arrow maps TIMESTAMP_TZ to Timestamp(us, "UTC"))
+        conn.execute_batch("SET TimeZone = 'UTC'")?;
+        // Pre-load commonly expected extensions (json, icu, parquet)
+        for ext in &["json", "icu", "parquet"] {
+            let _ = conn.execute_batch(&format!("INSTALL {ext}"));
+            let _ = conn.execute_batch(&format!("LOAD {ext}"));
+        }
+
         // Run init SQL if provided
         if !init_sql.is_empty() {
             for cmd in init_sql.split(';') {
@@ -205,20 +255,58 @@ impl DuckDBFlightSqlServer {
             }
         }
 
+        let transactions: Arc<DashMap<Vec<u8>, TransactionEntry>> = Arc::new(DashMap::new());
+
+        // Spawn background TTL cleanup task for abandoned transactions
+        {
+            let txn_map = transactions.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(CLEANUP_INTERVAL_SECS)).await;
+                    let now = Instant::now();
+                    let mut expired: Vec<Vec<u8>> = Vec::new();
+                    for entry in txn_map.iter() {
+                        if now.duration_since(entry.value().created_at).as_secs()
+                            >= TRANSACTION_TTL_SECS
+                        {
+                            expired.push(entry.key().clone());
+                        }
+                    }
+                    for tid in &expired {
+                        if let Some((_, entry)) = txn_map.remove(tid) {
+                            tracing::warn!(
+                                "TTL cleanup: rolling back abandoned transaction {}",
+                                hex_encode(tid)
+                            );
+                            // Best-effort rollback
+                            if let Ok(guard) = entry.connection.try_lock_owned() {
+                                let _ = guard.execute_batch("ROLLBACK");
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
             shared_db: Arc::new(shared_db),
             print_queries,
             prepared_statements: DashMap::new(),
-            transactions: Arc::new(DashMap::new()),
+            transactions,
+            results_cache: DashMap::new(),
         })
     }
 
     /// Open a new DuckDB connection on the shared database (for transactions).
     fn open_new_connection(&self) -> Result<Connection, Status> {
-        self.shared_db
+        let conn = self
+            .shared_db
             .connect()
-            .map_err(|e| Status::internal(format!("Failed to open connection: {e}")))
+            .map_err(|e| Status::internal(format!("Failed to open connection: {e}")))?;
+        // Apply session settings consistent with the main connection
+        let _ = conn.execute_batch("SET TimeZone = 'UTC'");
+        Ok(conn)
     }
 
     /// Execute a query on the default connection.
@@ -237,24 +325,63 @@ impl DuckDBFlightSqlServer {
             tracing::info!("[Query] {}", sql);
         }
 
-        let db = self.db.clone();
         let sql = sql.to_string();
         let params = params.to_vec();
-        let txn_map = self.transactions.clone();
 
-        tokio::task::spawn_blocking(move || -> Result<(Arc<Schema>, Vec<RecordBatch>), String> {
-            if let Some(tid) = txn_id {
-                let entry = txn_map.get(&tid).ok_or("Transaction not found")?;
-                let conn = entry.connection.lock().map_err(|e| e.to_string())?;
-                execute_query_impl(&conn, &sql, &params)
-            } else {
+        if let Some(tid) = txn_id {
+            let entry = self
+                .transactions
+                .get(&tid)
+                .ok_or_else(|| Status::not_found("Transaction not found"))?;
+            let guard = entry.connection.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let result = execute_query_impl(&*guard, &sql, &params);
+                drop(guard);
+                result
+            })
+            .await
+            .map_err(|e| Status::internal(format!("Task join error: {e}")))?
+            .map_err(Status::internal)
+        } else {
+            let db = self.db.clone();
+            tokio::task::spawn_blocking(move || {
                 let conn = db.lock().map_err(|e| e.to_string())?;
                 execute_query_impl(&conn, &sql, &params)
-            }
+            })
+            .await
+            .map_err(|e| Status::internal(format!("Task join error: {e}")))?
+            .map_err(Status::internal)
+        }
+    }
+
+    /// Execute a query on a transaction connection, returning the guard for TransactionLockedStream.
+    async fn execute_query_txn_locked(
+        &self,
+        sql: &str,
+        txn_id: &[u8],
+        params: &[RecordBatch],
+    ) -> Result<(Arc<Schema>, Vec<RecordBatch>, OwnedMutexGuard<Connection>), Status> {
+        if self.print_queries {
+            tracing::info!("[Query] {}", sql);
+        }
+
+        let entry = self
+            .transactions
+            .get(txn_id)
+            .ok_or_else(|| Status::not_found("Transaction not found"))?;
+        let guard = entry.connection.clone().lock_owned().await;
+        let sql = sql.to_string();
+        let params = params.to_vec();
+
+        let (result, guard) = tokio::task::spawn_blocking(move || {
+            let r = execute_query_impl(&*guard, &sql, &params);
+            (r, guard)
         })
         .await
-        .map_err(|e| Status::internal(format!("Task join error: {e}")))?
-        .map_err(Status::internal)
+        .map_err(|e| Status::internal(format!("Task join error: {e}")))?;
+
+        let (schema, batches) = result.map_err(Status::internal)?;
+        Ok((schema, batches, guard))
     }
 
     /// Execute a metadata query with direct DuckDB Value parameters (no Arrow RecordBatch overhead).
@@ -292,24 +419,33 @@ impl DuckDBFlightSqlServer {
             tracing::info!("[Update] {}", sql);
         }
 
-        let db = self.db.clone();
         let sql = sql.to_string();
         let params = params.to_vec();
-        let txn_map = self.transactions.clone();
 
-        tokio::task::spawn_blocking(move || -> Result<i64, String> {
-            if let Some(tid) = txn_id {
-                let entry = txn_map.get(&tid).ok_or("Transaction not found")?;
-                let conn = entry.connection.lock().map_err(|e| e.to_string())?;
-                execute_update_impl(&conn, &sql, &params)
-            } else {
+        if let Some(tid) = txn_id {
+            let entry = self
+                .transactions
+                .get(&tid)
+                .ok_or_else(|| Status::not_found("Transaction not found"))?;
+            let guard = entry.connection.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let result = execute_update_impl(&*guard, &sql, &params);
+                drop(guard);
+                result
+            })
+            .await
+            .map_err(|e| Status::internal(format!("Task join error: {e}")))?
+            .map_err(Status::internal)
+        } else {
+            let db = self.db.clone();
+            tokio::task::spawn_blocking(move || {
                 let conn = db.lock().map_err(|e| e.to_string())?;
                 execute_update_impl(&conn, &sql, &params)
-            }
-        })
-        .await
-        .map_err(|e| Status::internal(format!("Task join error: {e}")))?
-        .map_err(Status::internal)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("Task join error: {e}")))?
+            .map_err(Status::internal)
+        }
     }
 }
 
@@ -580,8 +716,9 @@ unsafe fn duckdb_type_to_arrow(
         DUCKDB_TYPE_DUCKDB_TYPE_BLOB => DataType::Binary,
         DUCKDB_TYPE_DUCKDB_TYPE_DATE => DataType::Date32,
         DUCKDB_TYPE_DUCKDB_TYPE_TIME => DataType::Time64(TimeUnit::Microsecond),
-        DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP | DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ => {
-            DataType::Timestamp(TimeUnit::Microsecond, None)
+        DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP => DataType::Timestamp(TimeUnit::Microsecond, None),
+        DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ => {
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
         }
         DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_S => DataType::Timestamp(TimeUnit::Second, None),
         DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_MS => DataType::Timestamp(TimeUnit::Millisecond, None),
@@ -882,10 +1019,40 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         let sql = query.query.clone();
         let txn_id = query.transaction_id.as_ref().map(|b| b.to_vec());
 
-        let (schema, _batches) = self.execute_query_on(&sql, txn_id, &[]).await?;
+        // Generate a unique ticket handle
+        let ticket_handle = uuid::Uuid::new_v4().to_string();
+
+        let schema = if let Some(ref tid) = txn_id {
+            // Transactional: execute on the transaction connection (needed for temp table visibility).
+            // Cache results so DoGet doesn't re-execute (avoids double-execution of DML).
+            let (schema, batches) = self.execute_query_on(&sql, Some(tid.clone()), &[]).await?;
+            self.results_cache
+                .insert(ticket_handle.as_bytes().to_vec(), (schema.clone(), batches));
+            schema
+        } else {
+            // Non-transactional: use prepare-only to get schema (avoids DML side effects)
+            let shared_db = self.shared_db.clone();
+            let sql_clone = sql.clone();
+            let (schema, _param_schema) = tokio::task::spawn_blocking(move || {
+                get_prepared_schemas(shared_db.raw(), &sql_clone)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("Task join error: {e}")))?
+            .map_err(Status::internal)?;
+            schema
+        };
+
+        // Encode transaction_id + SQL + ticket_handle into statement_handle.
+        // Format: "handle:<uuid>|txn:<txn_uuid>|<sql>" or "handle:<uuid>|<sql>"
+        let handle = if let Some(tid) = &txn_id {
+            let tid_str = String::from_utf8(tid.clone()).unwrap_or_default();
+            format!("handle:{}|txn:{}|{}", ticket_handle, tid_str, sql)
+        } else {
+            format!("handle:{}|{}", ticket_handle, sql)
+        };
 
         let ticket_body = TicketStatementQuery {
-            statement_handle: sql.into_bytes().into(),
+            statement_handle: handle.into_bytes().into(),
         };
         let any = arrow_flight::sql::Any::pack(&ticket_body)
             .map_err(|e| Status::internal(e.to_string()))?;
@@ -907,20 +1074,83 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         ticket: TicketStatementQuery,
         _request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let sql = String::from_utf8(ticket.statement_handle.to_vec())
+        let handle = String::from_utf8(ticket.statement_handle.to_vec())
             .map_err(|_| Status::internal("Invalid UTF-8 in ticket"))?;
 
-        let (schema, batches) = self.execute_query(&sql).await?;
+        // Parse handle: "handle:<uuid>|txn:<txn_uuid>|<sql>" or "handle:<uuid>|<sql>" or legacy "<sql>"
+        let (ticket_handle, sql, txn_id) = parse_statement_handle(&handle);
 
-        let batch_stream = stream::iter(batches.into_iter().map(Ok));
-        let flight_data_stream = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .build(batch_stream)
-            .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
+        // Check results cache first (populated by get_flight_info_statement for transactional queries)
+        if let Some(ticket_key) = &ticket_handle {
+            if let Some((_, (schema, batches))) =
+                self.results_cache.remove(&ticket_key.as_bytes().to_vec())
+            {
+                if let Some(tid) = &txn_id {
+                    // Hold transaction lock through stream lifetime
+                    let entry = self
+                        .transactions
+                        .get(tid.as_slice())
+                        .ok_or_else(|| Status::not_found("Transaction not found"))?;
+                    let guard = entry.connection.clone().lock_owned().await;
 
-        Ok(Response::new(
-            Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
-        ))
+                    let batch_stream = stream::iter(batches.into_iter().map(Ok));
+                    let flight_data_stream = FlightDataEncoderBuilder::new()
+                        .with_schema(schema)
+                        .build(batch_stream)
+                        .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
+
+                    let locked_stream = TransactionLockedStream {
+                        inner: Box::pin(flight_data_stream),
+                        _guard: guard,
+                    };
+                    return Ok(Response::new(
+                        Box::pin(locked_stream) as <Self as FlightService>::DoGetStream
+                    ));
+                } else {
+                    let batch_stream = stream::iter(batches.into_iter().map(Ok));
+                    let flight_data_stream = FlightDataEncoderBuilder::new()
+                        .with_schema(schema)
+                        .build(batch_stream)
+                        .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
+
+                    return Ok(Response::new(
+                        Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
+                    ));
+                }
+            }
+        }
+
+        // No cache hit: execute the query
+        if let Some(tid) = &txn_id {
+            let (schema, batches, guard) =
+                self.execute_query_txn_locked(&sql, tid, &[]).await?;
+
+            let batch_stream = stream::iter(batches.into_iter().map(Ok));
+            let flight_data_stream = FlightDataEncoderBuilder::new()
+                .with_schema(schema)
+                .build(batch_stream)
+                .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
+
+            let locked_stream = TransactionLockedStream {
+                inner: Box::pin(flight_data_stream),
+                _guard: guard,
+            };
+            Ok(Response::new(
+                Box::pin(locked_stream) as <Self as FlightService>::DoGetStream
+            ))
+        } else {
+            let (schema, batches) = self.execute_query(&sql).await?;
+
+            let batch_stream = stream::iter(batches.into_iter().map(Ok));
+            let flight_data_stream = FlightDataEncoderBuilder::new()
+                .with_schema(schema)
+                .build(batch_stream)
+                .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
+
+            Ok(Response::new(
+                Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
+            ))
+        }
     }
 
     // ---- DML ----
@@ -947,15 +1177,59 @@ impl FlightSqlService for DuckDBFlightSqlServer {
             tracing::info!("[Prepare] {}", sql);
         }
 
-        let sql_clone = sql.clone();
-        let shared_db = self.shared_db.clone();
+        let (dataset_schema, parameter_schema) = if let Some(ref tid) = txn_id {
+            // Transactional: must prepare on the transaction connection to see temp tables.
+            // Use execute to get dataset schema, and try C API prepare for parameter schema.
+            // Fall back to executing on txn connection for dataset schema + empty param schema.
+            let sql_clone = sql.clone();
+            let shared_db = self.shared_db.clone();
 
-        let (dataset_schema, parameter_schema) = tokio::task::spawn_blocking(move || {
-            get_prepared_schemas(shared_db.raw(), &sql_clone)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("Task join error: {e}")))?
-        .map_err(Status::internal)?;
+            // Try C API prepare first (for parameter schema) — may fail for temp tables
+            let c_api_result = tokio::task::spawn_blocking(move || {
+                get_prepared_schemas(shared_db.raw(), &sql_clone)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("Task join error: {e}")))?;
+
+            match c_api_result {
+                Ok(schemas) => schemas,
+                Err(_) => {
+                    // C API prepare failed (temp table not visible on fresh connection).
+                    // Only execute SELECT-like queries on the txn connection for schema.
+                    // DML must NOT be executed here (ADBC will DoPut it later).
+                    let trimmed = sql.trim_start().to_uppercase();
+                    let is_read_only = trimmed.starts_with("SELECT")
+                        || trimmed.starts_with("WITH")
+                        || trimmed.starts_with("EXPLAIN")
+                        || trimmed.starts_with("DESCRIBE")
+                        || trimmed.starts_with("SHOW")
+                        || trimmed.starts_with("TABLE")
+                        || trimmed.starts_with("FROM");
+
+                    if is_read_only {
+                        let (schema, _batches) =
+                            self.execute_query_on(&sql, Some(tid.clone()), &[]).await?;
+                        (schema, Arc::new(Schema::empty()))
+                    } else {
+                        // DML on temp table: return generic DML schema
+                        let schema = Arc::new(Schema::new(vec![Field::new(
+                            "Count",
+                            DataType::Int64,
+                            true,
+                        )]));
+                        (schema, Arc::new(Schema::empty()))
+                    }
+                }
+            }
+        } else {
+            let sql_clone = sql.clone();
+            let shared_db = self.shared_db.clone();
+
+            tokio::task::spawn_blocking(move || get_prepared_schemas(shared_db.raw(), &sql_clone))
+                .await
+                .map_err(|e| Status::internal(format!("Task join error: {e}")))?
+                .map_err(Status::internal)?
+        };
 
         let handle = uuid::Uuid::new_v4().as_bytes().to_vec();
         let dataset_schema_bytes = schema_to_ipc_bytes(&dataset_schema)?;
@@ -1039,17 +1313,37 @@ impl FlightSqlService for DuckDBFlightSqlServer {
             )
         };
 
-        let (schema, batches) = self.execute_query_on(&sql, txn_id, &params).await?;
+        if let Some(tid) = &txn_id {
+            // Transaction query: hold lock through stream lifetime
+            let (schema, batches, guard) =
+                self.execute_query_txn_locked(&sql, tid, &params).await?;
 
-        let batch_stream = stream::iter(batches.into_iter().map(Ok));
-        let flight_data_stream = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .build(batch_stream)
-            .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
+            let batch_stream = stream::iter(batches.into_iter().map(Ok));
+            let flight_data_stream = FlightDataEncoderBuilder::new()
+                .with_schema(schema)
+                .build(batch_stream)
+                .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
-        Ok(Response::new(
-            Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
-        ))
+            let locked_stream = TransactionLockedStream {
+                inner: Box::pin(flight_data_stream),
+                _guard: guard,
+            };
+            Ok(Response::new(
+                Box::pin(locked_stream) as <Self as FlightService>::DoGetStream
+            ))
+        } else {
+            let (schema, batches) = self.execute_query_on(&sql, None, &params).await?;
+
+            let batch_stream = stream::iter(batches.into_iter().map(Ok));
+            let flight_data_stream = FlightDataEncoderBuilder::new()
+                .with_schema(schema)
+                .build(batch_stream)
+                .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
+
+            Ok(Response::new(
+                Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
+            ))
+        }
     }
 
     async fn do_put_prepared_statement_query(
@@ -1105,7 +1399,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         _query: ActionBeginTransactionRequest,
         _request: Request<Action>,
     ) -> Result<ActionBeginTransactionResult, Status> {
-        let txn_id = uuid::Uuid::new_v4().as_bytes().to_vec();
+        let txn_id = uuid::Uuid::new_v4().to_string().into_bytes();
 
         let conn = self.open_new_connection()?;
 
@@ -1117,7 +1411,8 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         self.transactions.insert(
             txn_id.clone(),
             TransactionEntry {
-                connection: Mutex::new(conn),
+                connection: Arc::new(tokio::sync::Mutex::new(conn)),
+                created_at: Instant::now(),
             },
         );
 
@@ -1132,13 +1427,8 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         _request: Request<Action>,
     ) -> Result<(), Status> {
         let txn_id = query.transaction_id.to_vec();
-        let action = EndTransaction::try_from(query.action)
-            .unwrap_or(EndTransaction::Unspecified);
-
-        let (_, entry) = self
-            .transactions
-            .remove(&txn_id)
-            .ok_or_else(|| Status::not_found("Transaction not found"))?;
+        let action =
+            EndTransaction::try_from(query.action).unwrap_or(EndTransaction::Unspecified);
 
         let sql = match action {
             EndTransaction::Commit => "COMMIT",
@@ -1146,16 +1436,33 @@ impl FlightSqlService for DuckDBFlightSqlServer {
             _ => return Err(Status::invalid_argument("Unknown transaction action")),
         };
 
+        // Get the connection Arc before removing from map
+        let conn_arc = {
+            let entry = self
+                .transactions
+                .get(&txn_id)
+                .ok_or_else(|| Status::not_found("Transaction not found"))?;
+            entry.connection.clone()
+        };
+
+        // Acquire the lock — this waits for any active TransactionLockedStream to finish
+        let guard = conn_arc.lock_owned().await;
+
         tracing::info!("Transaction {}: {}", sql, hex_encode(&txn_id));
 
-        let conn = entry
-            .connection
-            .lock()
-            .map_err(|e| Status::internal(format!("Lock error: {e}")))?;
-        conn.execute_batch(sql)
-            .map_err(|e| Status::internal(format!("{sql} failed: {e}")))?;
+        // Execute COMMIT/ROLLBACK while holding the lock
+        let sql_owned = sql.to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            guard.execute_batch(&sql_owned)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("Task join error: {e}")))?
+        .map_err(|e| Status::internal(format!("{sql} failed: {e}")))?;
 
-        Ok(())
+        // Remove from map after successful commit/rollback
+        self.transactions.remove(&txn_id);
+
+        Ok(result)
     }
 
     /// Handle unknown action types — log and handle SetSessionOptions for ADBC compatibility.
@@ -1210,6 +1517,32 @@ fn rewrap_batches(schema: &Arc<Schema>, batches: Vec<RecordBatch>) -> Vec<Record
         .into_iter()
         .filter_map(|b| RecordBatch::try_new(schema.clone(), b.columns().to_vec()).ok())
         .collect()
+}
+
+/// Parse statement handle format: "handle:<uuid>|txn:<txn_uuid>|<sql>" or "handle:<uuid>|<sql>" or legacy "<sql>"
+/// Returns (ticket_handle, sql, txn_id)
+fn parse_statement_handle(handle: &str) -> (Option<String>, String, Option<Vec<u8>>) {
+    if let Some(rest) = handle.strip_prefix("handle:") {
+        if let Some((ticket_uuid, remainder)) = rest.split_once('|') {
+            if let Some(rest2) = remainder.strip_prefix("txn:") {
+                if let Some((tid_str, sql)) = rest2.split_once('|') {
+                    return (
+                        Some(ticket_uuid.to_string()),
+                        sql.to_string(),
+                        Some(tid_str.as_bytes().to_vec()),
+                    );
+                }
+            }
+            return (Some(ticket_uuid.to_string()), remainder.to_string(), None);
+        }
+    }
+    // Legacy format: "txn:<uuid>|<sql>" or just "<sql>"
+    if let Some(rest) = handle.strip_prefix("txn:") {
+        if let Some((tid_str, sql)) = rest.split_once('|') {
+            return (None, sql.to_string(), Some(tid_str.as_bytes().to_vec()));
+        }
+    }
+    (None, handle.to_string(), None)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

@@ -34,6 +34,10 @@ namespace duckdbflight {
 // Batch size for SQLite statement results
 static constexpr int kMaxBatchSize = 1024;
 
+DuckDBStatementBatchReader::~DuckDBStatementBatchReader() {
+  if (query_done_) query_done_->store(true, std::memory_order_relaxed);
+}
+
 std::shared_ptr<Schema> DuckDBStatementBatchReader::schema() const { return schema_; }
 
 DuckDBStatementBatchReader::DuckDBStatementBatchReader(

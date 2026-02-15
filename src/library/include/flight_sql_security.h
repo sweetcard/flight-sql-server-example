@@ -14,6 +14,7 @@
 #include <deque>
 #include <chrono>
 #include <cstdint>
+#include <unordered_map>
 #include "jwt-cpp/jwt.h"
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
@@ -75,15 +76,26 @@ namespace arrow {
             std::string password_;
             std::string secret_key_;
 
-            // Rate limiting for failed login attempts
-            static constexpr size_t kMaxFailedAttempts = 10;
+            // Per-peer rate limiting for failed login attempts
+            static constexpr size_t kMaxFailedAttempts = 10;       // per-peer threshold
             static constexpr int kRateLimitWindowSeconds = 60;
-            static constexpr int kLockoutSeconds = 300;
+            static constexpr int kLockoutSeconds = 300;            // per-peer lockout
+            static constexpr size_t kGlobalMaxFailedAttempts = 100; // global circuit breaker
+            static constexpr int kGlobalLockoutSeconds = 60;
+            static constexpr size_t kMaxTrackedPeers = 10000;
+
+            struct RateLimitEntry {
+                std::deque<std::chrono::steady_clock::time_point> failed_attempts;
+                std::chrono::steady_clock::time_point lockout_until{};
+            };
+
             std::mutex rate_limit_mutex_;
-            std::deque<std::chrono::steady_clock::time_point> failed_attempts_;
-            std::chrono::steady_clock::time_point lockout_until_{};
+            std::unordered_map<std::string, RateLimitEntry> rate_limits_;
+            size_t total_failures_in_window_ = 0;
+            std::chrono::steady_clock::time_point global_lockout_until_{};
 
             static bool ConstantTimeCompare(const std::string &a, const std::string &b);
+            static std::string ExtractPeerAddress(const std::string &peer);
         };
 
         class BearerAuthServerMiddleware : public ServerMiddleware {

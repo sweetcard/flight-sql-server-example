@@ -149,6 +149,12 @@ namespace arrow {
             return result == 0;
         }
 
+        std::string HeaderAuthServerMiddlewareFactory::ExtractPeerAddress(const std::string &peer) {
+            auto last_colon = peer.rfind(':');
+            if (last_colon != std::string::npos) return peer.substr(0, last_colon);
+            return peer;
+        }
+
         Status HeaderAuthServerMiddlewareFactory::StartCall(const CallInfo &info, const ServerCallContext &context,
                                                             std::shared_ptr<ServerMiddleware> *middleware) {
             const CallHeaders &incoming_headers = context.incoming_headers();
@@ -164,23 +170,34 @@ namespace arrow {
                 std::string password;
 
                 SecurityUtilities::ParseBasicHeader(incoming_headers, username, password);
+                std::string peer_key = ExtractPeerAddress(context.peer());
 
-                // Check rate limit before credential validation
+                // Check rate limits before credential validation
                 {
                     std::lock_guard<std::mutex> guard(rate_limit_mutex_);
                     auto now = std::chrono::steady_clock::now();
 
-                    // Check lockout
-                    if (now < lockout_until_) {
-                        ARROW_LOG(WARNING) << "Login rate limit active, rejecting attempt";
+                    // Check global lockout first
+                    if (now < global_lockout_until_) {
+                        ARROW_LOG(WARNING) << "Global login rate limit active, rejecting attempt from " << peer_key;
                         return MakeFlightError(FlightStatusCode::Unauthenticated,
                                                "Too many failed login attempts. Please try again later.");
                     }
 
-                    // Prune old failures outside the window
-                    auto window_start = now - std::chrono::seconds(kRateLimitWindowSeconds);
-                    while (!failed_attempts_.empty() && failed_attempts_.front() < window_start) {
-                        failed_attempts_.pop_front();
+                    // Check per-peer lockout
+                    auto peer_it = rate_limits_.find(peer_key);
+                    if (peer_it != rate_limits_.end()) {
+                        if (now < peer_it->second.lockout_until) {
+                            ARROW_LOG(WARNING) << "Per-peer rate limit active for " << peer_key;
+                            return MakeFlightError(FlightStatusCode::Unauthenticated,
+                                                   "Too many failed login attempts. Please try again later.");
+                        }
+                        // Prune old failures outside the window
+                        auto window_start = now - std::chrono::seconds(kRateLimitWindowSeconds);
+                        auto &attempts = peer_it->second.failed_attempts;
+                        while (!attempts.empty() && attempts.front() < window_start) {
+                            attempts.pop_front();
+                        }
                     }
                 }
 
@@ -188,16 +205,45 @@ namespace arrow {
                 if (ConstantTimeCompare(username, username_) && ConstantTimeCompare(password, password_)) {
                     *middleware = std::make_shared<HeaderAuthServerMiddleware>(username, secret_key_);
                 } else {
-                    // Record failure for rate limiting
+                    // Record failure for per-peer and global rate limiting
                     std::lock_guard<std::mutex> guard(rate_limit_mutex_);
                     auto now = std::chrono::steady_clock::now();
-                    failed_attempts_.push_back(now);
-                    if (failed_attempts_.size() >= kMaxFailedAttempts) {
-                        lockout_until_ = now + std::chrono::seconds(kLockoutSeconds);
-                        ARROW_LOG(WARNING) << "Too many failed login attempts ("
-                                           << failed_attempts_.size() << "), locking out for "
+                    auto window_start = now - std::chrono::seconds(kRateLimitWindowSeconds);
+
+                    auto &entry = rate_limits_[peer_key];
+                    entry.failed_attempts.push_back(now);
+                    if (entry.failed_attempts.size() >= kMaxFailedAttempts) {
+                        entry.lockout_until = now + std::chrono::seconds(kLockoutSeconds);
+                        ARROW_LOG(WARNING) << "Too many failed login attempts from " << peer_key
+                                           << " (" << entry.failed_attempts.size() << "), locking out for "
                                            << kLockoutSeconds << "s";
                     }
+
+                    // Update global failure counter
+                    ++total_failures_in_window_;
+                    if (total_failures_in_window_ >= kGlobalMaxFailedAttempts) {
+                        global_lockout_until_ = now + std::chrono::seconds(kGlobalLockoutSeconds);
+                        ARROW_LOG(WARNING) << "Global login rate limit triggered ("
+                                           << total_failures_in_window_ << " failures), locking out all for "
+                                           << kGlobalLockoutSeconds << "s";
+                        total_failures_in_window_ = 0;
+                    }
+
+                    // Prune stale peer entries when map grows too large
+                    if (rate_limits_.size() > kMaxTrackedPeers) {
+                        for (auto it = rate_limits_.begin(); it != rate_limits_.end(); ) {
+                            auto &fa = it->second.failed_attempts;
+                            while (!fa.empty() && fa.front() < window_start) {
+                                fa.pop_front();
+                            }
+                            if (fa.empty() && it->second.lockout_until <= now) {
+                                it = rate_limits_.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    }
+
                     return MakeFlightError(FlightStatusCode::Unauthenticated, "Invalid credentials");
                 }
             }

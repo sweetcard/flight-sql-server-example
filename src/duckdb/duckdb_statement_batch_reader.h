@@ -44,6 +44,8 @@ class DuckDBStatementBatchReader : public RecordBatchReader {
       const std::shared_ptr<DuckDBStatement>& statement,
       const std::shared_ptr<Schema>& schema);
 
+  ~DuckDBStatementBatchReader();
+
   std::shared_ptr<Schema> schema() const override;
 
   Status ReadNext(std::shared_ptr<RecordBatch>* out) override;

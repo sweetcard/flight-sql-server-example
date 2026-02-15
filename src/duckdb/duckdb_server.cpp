@@ -382,6 +382,17 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         return {query.str(), std::move(params)};
                     }
 
+                    // RAII guard: sets done_flag on scope exit unless dismissed.
+                    // Covers early-return paths before ownership transfers to the reader.
+                    struct QueryDoneGuard {
+                        std::shared_ptr<std::atomic<bool>> flag;
+                        bool dismissed = false;
+                        ~QueryDoneGuard() {
+                            if (flag && !dismissed) flag->store(true, std::memory_order_relaxed);
+                        }
+                        void dismiss() { dismissed = true; }
+                    };
+
                     // ----- Query Timeout Watchdog (single thread, priority queue) -----
                     class QueryTimeoutWatchdog {
                         struct TimeoutEntry {
@@ -587,26 +598,35 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                 }
                             }
                         }
-                        // Cleanup expired transactions (rollback before removal)
+                        // Cleanup expired transactions — two-phase to avoid holding
+                        // the global lock during ROLLBACK SQL execution.
+                        // Phase 1: Collect expired entries under global lock
+                        std::vector<std::pair<std::string, std::shared_ptr<TransactionEntry>>> expired_txns;
                         {
                             std::scoped_lock guard(transactions_mutex_);
                             for (auto it = open_transactions_.begin(); it != open_transactions_.end(); ) {
-                                auto age = std::chrono::duration_cast<std::chrono::seconds>(
-                                    now - it->second->last_used);
-                                if (age.count() >= kTransactionTTLSeconds) {
-                                    auto &entry = it->second;
-                                    std::unique_lock<std::mutex> txn_lock(entry->mutex, std::try_to_lock);
-                                    if (txn_lock.owns_lock()) {
-                                        ARROW_LOG(WARNING) << "Expiring idle transaction: " << it->first;
-                                        (void)ExecuteSql(entry->connection, "ROLLBACK");
+                                auto &entry = it->second;
+                                std::unique_lock<std::mutex> txn_lock(entry->mutex, std::try_to_lock);
+                                if (txn_lock.owns_lock()) {
+                                    // P1-2 fix: read last_used under entry->mutex (same lock as writer)
+                                    auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                                        now - entry->last_used);
+                                    if (age.count() >= kTransactionTTLSeconds) {
+                                        expired_txns.emplace_back(it->first, std::move(entry));
                                         it = open_transactions_.erase(it);
                                     } else {
-                                        ++it;  // In use, skip
+                                        ++it;
                                     }
                                 } else {
-                                    ++it;
+                                    ++it;  // In use, skip
                                 }
                             }
+                        }
+                        // Phase 2: Rollback outside global lock
+                        for (auto &[id, entry] : expired_txns) {
+                            std::unique_lock<std::mutex> txn_lock(entry->mutex);
+                            ARROW_LOG(WARNING) << "Expiring idle transaction: " << id;
+                            (void)ExecuteSql(entry->connection, "ROLLBACK");
                         }
                     }
 
@@ -698,6 +718,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(transaction_id))
 
                         auto query_done = std::make_shared<std::atomic<bool>>(false);
+                        QueryDoneGuard done_guard{query_done};
                         if (query_timeout_ > 0) {
                             timeout_watchdog_.Schedule(lc.connection, query_timeout_, query_done);
                         }
@@ -712,6 +733,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
 
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
                         reader->SetQueryDone(query_done);
+                        done_guard.dismiss();
 
                         auto stream = std::make_unique<RecordBatchStream>(reader);
                         // Hold transaction lock for the stream's lifetime
@@ -878,16 +900,19 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(txn_id));
-                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(lc.connection, sql))
-                        statement->bind_parameters = std::move(params);
 
                         auto query_done = std::make_shared<std::atomic<bool>>(false);
+                        QueryDoneGuard done_guard{query_done};
                         if (query_timeout_ > 0) {
                             timeout_watchdog_.Schedule(lc.connection, query_timeout_, query_done);
                         }
 
+                        ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(lc.connection, sql))
+                        statement->bind_parameters = std::move(params);
+
                         ARROW_ASSIGN_OR_RAISE(auto reader, DuckDBStatementBatchReader::Create(statement))
                         reader->SetQueryDone(query_done);
+                        done_guard.dismiss();
 
                         auto stream = std::make_unique<RecordBatchStream>(reader);
                         if (lc.lock.owns_lock()) {
@@ -943,6 +968,13 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(txn_id));
+
+                        auto query_done = std::make_shared<std::atomic<bool>>(false);
+                        QueryDoneGuard done_guard{query_done};
+                        if (query_timeout_ > 0) {
+                            timeout_watchdog_.Schedule(lc.connection, query_timeout_, query_done);
+                        }
+
                         ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(lc.connection, sql))
                         statement->bind_parameters = std::move(params);
 
@@ -977,6 +1009,13 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(command.transaction_id))
+
+                        auto query_done = std::make_shared<std::atomic<bool>>(false);
+                        QueryDoneGuard done_guard{query_done};
+                        if (query_timeout_ > 0) {
+                            timeout_watchdog_.Schedule(lc.connection, query_timeout_, query_done);
+                        }
+
                         ARROW_ASSIGN_OR_RAISE(auto statement, DuckDBStatement::Create(lc.connection, sql))
                         return statement->ExecuteUpdate();
                     }

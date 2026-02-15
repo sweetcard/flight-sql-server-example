@@ -208,6 +208,8 @@ namespace arrow {
 
                     // Read parameter values from a Flight stream into a local vector.
                     // Decoupled from statement mutation to allow lock-protected assignment.
+                    // Only single-row parameter sets are supported; multi-row batches are
+                    // rejected with a clear error rather than silently flattened.
                     arrow::Result<duckdb::vector<duckdb::Value>>
                     ReadParametersFromStream(FlightMessageReader *reader) {
                         duckdb::vector<duckdb::Value> params;
@@ -218,6 +220,12 @@ namespace arrow {
 
                             const int64_t num_rows = record_batch->num_rows();
                             const int &num_columns = record_batch->num_columns();
+
+                            if (num_rows > 1) {
+                                return Status::Invalid(
+                                    "Batch parameter binding supports only single-row parameter sets, "
+                                    "but received ", num_rows, " rows");
+                            }
 
                             for (int row_index = 0; row_index < num_rows; ++row_index) {
                                 for (int column_index = 0; column_index < num_columns; ++column_index) {
@@ -412,10 +420,12 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         std::condition_variable cv_;
                         std::thread worker_;
                         std::atomic<bool> shutdown_{false};
-                        static constexpr size_t kCompactionThreshold = 1000;
+                        static constexpr size_t kCompactionMinSize = 1000;
+                        static constexpr int kCompactionIntervalSeconds = 30;
+                        std::chrono::steady_clock::time_point last_compaction_{};
 
                         // Rebuild the queue without already-completed entries to bound memory.
-                        // Must be called with mutex_ held.
+                        // Rate-limited to avoid O(n log n) rebuilds on every wake. Mutex held.
                         void CompactQueue() {
                             std::vector<TimeoutEntry> active;
                             while (!queue_.empty()) {
@@ -428,6 +438,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             for (auto &e : active) {
                                 queue_.push(std::move(e));
                             }
+                            last_compaction_ = std::chrono::steady_clock::now();
                         }
 
                         void Run() {
@@ -459,9 +470,14 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                     }
                                 }
 
-                                // Periodically compact to reclaim memory from completed entries
-                                if (queue_.size() > kCompactionThreshold) {
-                                    CompactQueue();
+                                // Rate-limited compaction: only when queue is large AND
+                                // enough time has passed since last compaction
+                                if (queue_.size() > kCompactionMinSize) {
+                                    auto since_last = std::chrono::duration_cast<std::chrono::seconds>(
+                                        now - last_compaction_).count();
+                                    if (since_last >= kCompactionIntervalSeconds) {
+                                        CompactQueue();
+                                    }
                                 }
                             }
                         }

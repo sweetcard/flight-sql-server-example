@@ -93,7 +93,8 @@ namespace arrow {
             } else if (!FindKeyValPrefixInCallHeaders(incoming_headers, kAuthHeader, kBearerPrefix).empty()) {
                 *out = "Bearer";
             } else {
-                return Status::IOError("Invalid Authorization Header type!");
+                return MakeFlightError(FlightStatusCode::Unauthenticated,
+                                       "Invalid or missing Authorization header");
             }
             return Status::OK();
         }

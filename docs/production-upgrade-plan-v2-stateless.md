@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.7 八次审核后修订）
+**最后更新：** 2026-02-15（v2.8 九次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 8 轮修订完成（v2.7），可进入实现阶段
+**审核状态：** 5 维专家审核 + 9 轮修订完成（v2.8），可进入实现阶段
 
 ---
 
@@ -486,6 +486,8 @@ void CatalogSyncThread() {
     auto sync_connection = CreateDedicatedConnection();
     catalog_sync_alive_ = true;
     std::string last_etag = "";
+    int consecutive_failures = 0;
+    constexpr int kMaxConsecutiveFailures = 3;  // 连续失败 3 次后标记 not-ready
 
     while (running_) {
         try {
@@ -501,22 +503,32 @@ void CatalogSyncThread() {
                     if (rc.ok()) {
                         local_catalog_ = catalog;
                         mark_not_ready_ = false;  // reconcile 成功，恢复就绪
+                        consecutive_failures = 0;
                     }
-                    // 失败时：不更新 local_catalog_、不清 mark_not_ready_、不更新 last_etag
-                    // 下一轮循环 ETag 仍不匹配，会重试 reconcile
                 }
                 if (rc.ok()) {
                     last_etag = new_etag;
-                    initial_sync_done_ = true;  // 首次同步完成标记
+                    last_sync_time_ = now();  // 仅成功时刷新心跳
+                    initial_sync_done_ = true;
                     ARROW_LOG(INFO) << "Catalog synced to version " << catalog.version;
                 } else {
-                    ARROW_LOG(ERROR) << "Catalog reconcile failed: " << rc.message()
-                                     << " — will retry next cycle";
+                    ++consecutive_failures;
+                    ARROW_LOG(ERROR) << "Catalog reconcile failed ("
+                                     << consecutive_failures << "/"
+                                     << kMaxConsecutiveFailures << "): "
+                                     << rc.message();
+                    if (consecutive_failures >= kMaxConsecutiveFailures) {
+                        mark_not_ready_ = true;  // 持续失败，主动降级
+                        ARROW_LOG(ERROR) << "连续同步失败达阈值，实例置为 not-ready";
+                    }
+                    // 不更新 last_etag → 下轮重试；不刷新 last_sync_time_ → 心跳超时兜底
                 }
+            } else {
+                last_sync_time_ = now();  // ETag 未变（无需 reconcile），刷新心跳
             }
-            last_sync_time_ = now();
         } catch (const std::exception& e) {
             ARROW_LOG(ERROR) << "Catalog sync error: " << e.what();
+            // 网络异常等：不刷新 last_sync_time_，靠心跳超时兜底
         }
         sleep(sync_interval_);
     }
@@ -744,22 +756,27 @@ CREATE SECRET minio_secret (
 > auto handle = GenerateUUID();
 > {
 >     std::lock_guard<std::mutex> lock(cache_mutex_);
->     statement_cache_[handle] = {sql, transaction_id, role, now()};
+>     // 绑定 sub（JWT 中的用户标识），而非仅绑定 role
+>     statement_cache_[handle] = {sql, transaction_id, sub, role, now()};
 > }
 > auto ticket = Ticket{handle};  // ticket 不含 SQL 明文
 >
 > // DoGetStatement 中
-> std::lock_guard<std::mutex> lock(cache_mutex_);
-> auto it = statement_cache_.find(ticket.ticket);
-> if (it == statement_cache_.end())
->     return Status::KeyError("Invalid or expired ticket handle");
-> auto entry = std::move(it->second);
-> statement_cache_.erase(it);  // 一次性消费，防止重放
+> CacheEntry entry;
+> {   // 锁仅包裹缓存查找+取出，不覆盖后续 SQL 执行
+>     std::lock_guard<std::mutex> lock(cache_mutex_);
+>     auto it = statement_cache_.find(ticket.ticket);
+>     if (it == statement_cache_.end())
+>         return Status::KeyError("Invalid or expired ticket handle");
+>     entry = std::move(it->second);
+>     statement_cache_.erase(it);  // 一次性消费，防止重放
+> }  // 锁在此释放 —— 后续 SQL 执行不持锁
 >
-> // 角色校验兜底：验证当前请求的 JWT role 与创建时一致
-> if (current_role != entry.role)
->     return Status::Unauthorized("Role mismatch");
-> // 执行 SQL（已在 GetFlightInfo 时审计过）
+> // 主体校验兜底：验证当前请求的 JWT sub + role 与创建时一致
+> // 绑定 sub 防止同角色横向复用（handle 泄露时其他用户不可消费）
+> if (current_sub != entry.sub || current_role != entry.role)
+>     return Status::Unauthorized("Identity mismatch");
+> // 执行 SQL（已在 GetFlightInfo 时审计过，此处无锁）
 > ```
 >
 > **`statement_cache_` 生命周期治理**（Phase 1 必须同步实现）：
@@ -1602,3 +1619,11 @@ spec:
 | V27-01 | CRITICAL | 同步线程未检查 `ReconcileLocal` 返回 Status，失败时误标恢复 | 同步线程显式检查 Status：失败时不更新 `local_catalog_`/`last_etag`/`mark_not_ready_`，下一轮自动重试 |
 | V27-02 | HIGH | 预验证外层 BEGIN/ROLLBACK 与 `ReconcileLocal` 内层事务嵌套冲突 | 拆分为 `ReconcileCore`（纯 DDL，无事务）+ `ReconcileLocal`（包裹 BEGIN/COMMIT）。预验证调用 `ReconcileCore`，外层自行管理事务 |
 | V27-03 | MEDIUM | YAML readiness 注释不完整（缺 `!mark_not_ready_` 和心跳条件） | 注释更新为完整的 4 条件：`sync_alive && initial_sync_done_ && !mark_not_ready_ && 心跳<60s` |
+
+### 附录 I：v2.8 九次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.8 修复 |
+|------|--------|------|----------|
+| V28-01 | HIGH | 同步失败时 `last_sync_time_` 仍刷新且无连续失败计数，实例可长期保持 Ready 服务陈旧视图 | 引入 `consecutive_failures` 计数器（阈值 `kMaxConsecutiveFailures=3`），达到阈值置 `mark_not_ready_=true`；`last_sync_time_` 仅在成功或 ETag 未变时刷新 |
+| V28-02 | MEDIUM | `DoGetStatement` 伪代码锁作用域过大，覆盖了 SQL 执行阶段 | 缩窄锁范围：`cache_mutex_` 仅保护 cache find+erase，释放后再执行 SQL |
+| V28-03 | MEDIUM | 票据绑定仅按 `role`，同角色用户可横向复用 ticket | 改为绑定 `sub`（JWT user_id）+ `role`，`DoGetStatement` 校验 `current_sub != entry.sub \|\| current_role != entry.role` |

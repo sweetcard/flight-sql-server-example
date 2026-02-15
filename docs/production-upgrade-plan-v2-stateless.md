@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-14（v2.2 三次审核后修订）
+**最后更新：** 2026-02-14（v2.3 四次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 二次/三次审核完成（v2.2，共 3 轮修订）
+**审核状态：** 5 维专家审核 + 4 轮修订完成（v2.3），可进入实现阶段
 
 ---
 
@@ -42,7 +42,7 @@
 |------|------|------|---------|
 | **RH-01** | 性能估算偏乐观 5-10x（远程 Parquet over S3 的网络延迟未充分考虑） | DuckDB | 第七节性能模型下调，增加网络延迟因子 |
 | **RH-02** | Extension `LOAD` 在无 `INSTALL` 的新容器中会失败 | DuckDB | Dockerfile 中预安装扩展，或使用 `INSTALL ... FROM 'path'` |
-| **RH-03** | `INIT_SQL_COMMANDS` 不支持 `${VAR}` 环境变量替换 | DuckDB | 已在 Phase 1 计划中（P1-05），需前置到 P1-02 同期实现 |
+| **RH-03** | `INIT_SQL_COMMANDS` 不支持 `${VAR}` 环境变量替换 | DuckDB | Phase 1（P1-02）：Secret Manager + 环境变量替换同期实现 |
 | **RH-04** | `READONLY` 模式与 catalog 同步（DDL 执行）互斥 | DuckDB | 移除 READONLY 依赖，改用 SQL 审计层实现读保护 |
 | **RH-05** | S3 乐观并发控制（OCC）在标准 S3 协议上无法实现 | 分布式 | MinIO 支持 `If-Match` / `If-None-Match` 条件写入；标准 S3 需改用 DynamoDB 做分布式锁或 leader election |
 | **RH-06** | CPU-only HPA 不适合 OLAP（瓶颈通常是内存和 IO） | K8s | 增加自定义 metrics（活跃查询数、MinIO 请求延迟）作为 HPA 指标 |
@@ -335,10 +335,12 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
             // 2. 在内存中构建新 catalog（不碰本地 DuckDB）
             auto new_catalog = catalog.ApplyDDL(sql);
 
-            // 3. 预验证：在临时连接上试执行，确认 SQL 合法
+            // 3. 预验证：在事务中试执行，然后 ROLLBACK（不实际改动本地）
             //    （防止提交坏 catalog 导致全集群同步失败）
             auto validate_conn = CreateDedicatedConnection();
+            validate_conn.Execute("BEGIN TRANSACTION");
             auto validate_result = TryReconcile(validate_conn, new_catalog);
+            validate_conn.Execute("ROLLBACK");  // 无论成功失败都回滚
             if (!validate_result.ok()) {
                 return Status::Invalid("DDL 预验证失败: ",
                                        validate_result.message());
@@ -375,11 +377,13 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
 ```
 
 > **三阶段安全保证**：
-> 1. **预验证**（步骤 3）：在临时 DuckDB 连接上 dry-run 新 catalog，拦截语法错误、VIEW 定义引用不存在的函数等问题。预验证失败 → 不提交，直接返回错误。
+> 1. **预验证**（步骤 3）：在独立连接上 `BEGIN TRANSACTION` → reconcile 新 catalog → `ROLLBACK`。事务包裹确保 dry-run 不改动本地 DuckDB 状态。验证通过只证明 SQL 语法和引用合法，ROLLBACK 后本地无残留。预验证失败 → 不提交，直接返回错误。
 > 2. **CAS 提交**（步骤 4）：预验证通过才写入 MinIO。CAS 确保并发安全。
-> 3. **降级语义**（步骤 5）：如果提交后本地 reconcile 意外失败（极低概率——预验证已通过），不回滚全局 catalog（它是正确的），而是将本实例标记为 not-ready。同步线程下一轮会重新 reconcile。其他实例不受影响。
+> 3. **降级语义**（步骤 5）：如果提交后本地 reconcile 意外失败（极低概率——预验证已通过），不回滚全局 catalog（它是正确的），而是将本实例标记为 `mark_not_ready_`，`IsReady()` 返回 false，K8s readinessProbe 将该实例从 Service Endpoints 摘除。同步线程下一轮会重新 reconcile，成功后清除 `mark_not_ready_`。其他实例不受影响。
 >
 > **DDL 与事务**：VIEW DDL 操作的是集群级 catalog（MinIO），不属于单实例 DuckDB 事务范畴。`transaction_id != ""` 时直接拒绝 VIEW DDL，避免语义混乱。
+>
+> **Read-after-write 一致性说明**：正常路径下（步骤 5 reconcile 成功），DDL 发起实例立即可见新 VIEW。在降级路径（极低概率：CAS 成功但本地 reconcile 失败），该实例被摘除，客户端重连后打到其他已同步的实例。对于 Q8（DI 是否期望 DDL 后立即可查），答案是：同连接（同实例）上正常路径保证 read-after-write；降级路径牺牲了可用性（实例下线）而非一致性（catalog 已正确持久化）。跨实例的一致性为最终一致（5-10s 同步间隔）。
 
 **Catalog 格式**（`catalog.json`，单对象）：
 
@@ -412,6 +416,18 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
 **Reconcile 算法**（本地 DuckDB 按快照对齐）：
 
 ```cpp
+// 标识符安全引用：双引号包裹 + 内部双引号转义（SQL 标准）
+std::string QuoteIdentifier(const std::string& name) {
+    std::string escaped = name;
+    // 将 name 中的 " 替换为 ""（SQL 标准转义）
+    size_t pos = 0;
+    while ((pos = escaped.find('"', pos)) != std::string::npos) {
+        escaped.insert(pos, 1, '"');
+        pos += 2;
+    }
+    return "\"" + escaped + "\"";
+}
+
 // 将本地 DuckDB 的 VIEW 集合与 catalog 快照完全对齐
 void ReconcileLocal(Connection& conn, const Catalog& catalog) {
     // 1. 获取本地当前所有 VIEW
@@ -419,18 +435,22 @@ void ReconcileLocal(Connection& conn, const Catalog& catalog) {
     //    → {"orders": "SELECT ...", "customers": "SELECT ...", "old_view": "SELECT ..."}
 
     // 2. 遍历 catalog 快照：CREATE OR REPLACE 所有 VIEW
+    //    VIEW 名使用 QuoteIdentifier 安全引用（防止关键字冲突 / SQL 注入）
     for (auto& [name, def] : catalog.views) {
-        conn.Execute("CREATE OR REPLACE VIEW " + name + " AS " + def.sql);
+        conn.Execute("CREATE OR REPLACE VIEW " + QuoteIdentifier(name)
+                     + " AS " + def.sql);
     }
 
     // 3. 删除 catalog 中不存在的 VIEW（传播 DROP VIEW 语义）
     for (auto& [name, _] : local_views) {
         if (catalog.views.find(name) == catalog.views.end()) {
-            conn.Execute("DROP VIEW IF EXISTS " + name);
+            conn.Execute("DROP VIEW IF EXISTS " + QuoteIdentifier(name));
         }
     }
 }
 ```
+
+> **标识符安全**（v2.3 新增）：VIEW 名来自用户 DDL，可能包含 SQL 关键字（如 `order`）、双引号或特殊字符。`QuoteIdentifier()` 用 SQL 标准双引号包裹标识符并转义内部引号，防止 SQL 拼接注入和语法错误。此函数也应用于 DDL 拦截时的 `catalog.ApplyDDL(sql)` 内部——将用户 DDL 中的 VIEW 名标准化后存入 catalog.json。
 
 > **DROP VIEW 传播**（v2.1 新增）：原设计仅用 `CREATE OR REPLACE`，无法传播 DROP VIEW。新的 reconcile 算法显式对比本地 VIEW 集合与 catalog 快照，删除 catalog 中不存在的 VIEW。这确保了：
 > - DROP VIEW 在执行实例 → CAS 更新 catalog（删除条目）→ 其他实例 reconcile 时检测到 VIEW 消失 → DROP
@@ -477,8 +497,18 @@ void CatalogSyncThread() {
 bool IsReady() {
     return catalog_sync_alive_                   // 同步线程存活
         && initial_sync_done_                    // 首次同步已完成（含空 catalog 场景）
+        && !mark_not_ready_                      // 未因 DDL 本地应用失败而降级
         && (now() - last_sync_time_) < 60s;      // 最近 60s 内有过同步心跳
 }
+```
+
+> **降级与恢复**（v2.3 修正）：`mark_not_ready_` 在 DDL 提交后本地 reconcile 失败时被设为 `true`，`IsReady()` 返回 `false`，K8s 摘除该实例。同步线程下一轮 reconcile 成功后清除该标志：
+
+```cpp
+// CatalogSyncThread 中 reconcile 成功后
+ReconcileLocal(sync_connection, catalog);
+// ... 如果 reconcile 成功：
+mark_not_ready_ = false;  // 恢复就绪状态
 ```
 
 **新实例冷启动**：同步线程首次运行时 `last_etag=""` 必然触发全量同步。如果 MinIO 上尚无 catalog.json（全新部署），则创建空 catalog 并标记 `initial_sync_done_=true`。无需 initContainer。
@@ -657,13 +687,22 @@ CREATE SECRET minio_secret (
 
 **解决方案：SQL 审计层**
 
-在 `DoPutCommandStatementUpdate` 和 `GetFlightInfoStatement` 入口处增加 SQL 审计：
+在**所有接收 SQL 的 Flight SQL 入口点**增加 SQL 审计（共 4 个入口）：
+
+| 入口方法 | 触发场景 | 含 SQL |
+|---------|---------|--------|
+| `GetFlightInfoStatement` | 客户端发送 ad-hoc SELECT | query |
+| `DoPutCommandStatementUpdate` | 客户端发送 ad-hoc DDL/DML | query |
+| `CreatePreparedStatement` | 客户端创建 Prepared Statement | request.query |
+| `DoPutPreparedStatementUpdate` | 客户端执行 PS 的 UPDATE 语句 | 已在 CreatePS 时审计 |
+
+> **v2.3 修正**：原设计仅覆盖前两个入口，Prepared Statement 路径（`CreatePreparedStatement`）可绕过审计。修正为在 `CreatePreparedStatement` 入口同样执行 AST 白名单检查（SQL 在创建 PS 时即已确定）。`DoGetPreparedStatement` 和 `DoPutPreparedStatementUpdate` 执行的是已审计通过的 PS，无需重复检查。
 
 ```
-用户 SQL 请求
+用户 SQL 请求（ad-hoc 或 PreparedStatement 创建）
     ↓
 ┌─────────────────────────────────────────┐
-│ SQL 审计层（新增）                        │
+│ SQL 审计层（新增，所有 SQL 入口统一调用） │
 │                                          │
 │ 1. 解析 SQL 类型（SELECT/DDL/DML/其他）   │
 │ 2. 检查用户角色                           │
@@ -1437,3 +1476,13 @@ spec:
 | V22-03 | HIGH | Secret Manager 说明与旧 `SET s3_*` 示例冲突 | 4.2 + 6.1 K8s YAML：统一改为 `CREATE SECRET`，添加不用 SET 的说明 |
 | V22-04 | MEDIUM | 残留旧术语（DDL回滚、views.sql、catalog_sync.cpp、readiness 注释） | 全文清理：DDL回滚→Catalog-first CAS、views.sql→catalog.json、统一为 catalog_manager.cpp、readiness 改为 initial_sync_done_ |
 | V22-05 | MEDIUM | VIEW DDL 在事务内执行的语义不明确 | 4.1.3：DDL 伪代码显式检查 `transaction_id`，非空时拒绝 VIEW DDL |
+
+### 附录 D：v2.3 四次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.3 修复 |
+|------|--------|------|----------|
+| V23-01 | CRITICAL | 预验证 `TryReconcile` 实际修改本地 DB，非真正 dry-run | 4.1.3：`BEGIN TRANSACTION` → reconcile → `ROLLBACK` 事务包裹，确保预验证无副作用 |
+| V23-02 | CRITICAL | SQL 审计仅覆盖 ad-hoc 入口，PreparedStatement 路径可绕过 | 4.3.1：审计覆盖 4 个入口（GetFlightInfoStatement、DoPutCommandStatementUpdate、**CreatePreparedStatement**、DoPutPreparedStatementUpdate），PS 在创建时即审计 |
+| V23-03 | HIGH | `mark_not_ready_` 未接入 `IsReady()`，降级语义不闭环 | 4.1.3：`IsReady()` 增加 `!mark_not_ready_` 条件；同步线程 reconcile 成功后清除标志恢复就绪 |
+| V23-04 | HIGH | Reconcile SQL 拼接未做标识符安全处理，注入/语法错误风险 | 4.1.3：新增 `QuoteIdentifier()` 函数，VIEW 名用 SQL 标准双引号包裹+转义 |
+| V23-05 | MEDIUM | RH-03 路线图映射错误（指向 P1-05 而非 P1-02） | 〇节 HIGH 表：RH-03 修正映射到 P1-02 |

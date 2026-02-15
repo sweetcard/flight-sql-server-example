@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.13 十四次审核后修订）
+**最后更新：** 2026-02-15（v2.14 十五次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 14 轮修订完成（v2.13）；架构设计已收敛，**需先验证 Q9（MinIO If-Match 支持）后方可启动 Phase 1 实现**
+**审核状态：** 5 维专家审核 + 15 轮修订完成（v2.14）；架构设计已收敛，**需先验证 Q9（MinIO If-Match 支持）后方可启动 Phase 1 实现**
 
 ---
 
@@ -344,11 +344,16 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
                 auto rollback_guard = MakeScopeGuard([&] noexcept {
                     try { validate_conn.Execute("ROLLBACK"); } catch (...) {}
                 });
-                auto validate_result = ReconcileCore(validate_conn, new_catalog);
-                // rollback_guard 在作用域结束时析构 → ROLLBACK
-                if (!validate_result.ok()) {
-                    return Status::Invalid("DDL 预验证失败: ",
-                                           validate_result.message());
+                try {
+                    auto validate_result = ReconcileCore(validate_conn, new_catalog);
+                    if (!validate_result.ok()) {
+                        return Status::Invalid("DDL 预验证失败: ",
+                                               validate_result.message());
+                    }
+                } catch (const std::exception& e) {
+                    // ReconcileCore 内部 Execute 抛异常 → 转为业务错误返回
+                    // rollback_guard 析构时自动 ROLLBACK
+                    return Status::Invalid("DDL 预验证异常: ", e.what());
                 }
             }  // ← validate_conn + rollback_guard 析构，事务已回滚
 
@@ -548,9 +553,12 @@ void CatalogSyncThread() {
                         if (consecutive_failures >= kMaxConsecutiveFailures) {
                             mark_not_ready_ = true;
                         }
+                    }
                 } else {
                     // 其他错误（网络等）→ 计入失败，保持 not-ready
                     ++consecutive_failures;
+                    ARROW_LOG(ERROR) << "Bootstrap other error ("
+                                     << consecutive_failures << "/" << kMaxConsecutiveFailures << ")";
                     if (consecutive_failures >= kMaxConsecutiveFailures) {
                         mark_not_ready_ = true;
                     }
@@ -593,8 +601,13 @@ void CatalogSyncThread() {
                 last_sync_time_ = now();  // ETag 未变（无需 reconcile），刷新心跳
             }
         } catch (const std::exception& e) {
-            ARROW_LOG(ERROR) << "Catalog sync error: " << e.what();
-            // 网络异常等：不刷新 last_sync_time_，靠心跳超时兜底
+            ++consecutive_failures;
+            ARROW_LOG(ERROR) << "Catalog sync error (" << consecutive_failures
+                             << "/" << kMaxConsecutiveFailures << "): " << e.what();
+            if (consecutive_failures >= kMaxConsecutiveFailures) {
+                mark_not_ready_ = true;
+            }
+            // 不刷新 last_sync_time_ → 心跳超时兜底
         }
         sleep(sync_interval_);
     }
@@ -606,20 +619,20 @@ void CatalogSyncThread() {
 
 > **v2.1+ 修正**：`IsReady()` 由 4 条件组成（见下方代码）。空 catalog 首次部署时，同步线程读取到空 catalog.json 后设置 `initial_sync_done_ = true`，结合其他 3 条件共同决定就绪状态。
 >
-> **并发安全**：`IsReady()` 在 HTTP 健康检查线程调用，而这 4 个字段在同步线程和 DDL 路径写入。为避免数据竞争，这些字段声明为 `std::atomic`（布尔和时间戳均支持 lock-free atomic）。`catalog_mutex_` 仅保护 `local_catalog_` 和 `ReconcileLocal` 操作，不覆盖这些标量字段。
+> **并发安全**：`IsReady()` 在 HTTP 健康检查线程调用，而这 4 个字段在同步线程和 DDL 路径写入。为避免数据竞争，布尔字段声明为 `std::atomic<bool>`（保证 lock-free）。时间戳字段使用 `std::mutex` 或 `std::atomic<int64_t>`（存储 epoch ms）替代，因为 `std::atomic<time_point>` 是否 lock-free 取决于平台实现。`catalog_mutex_` 仅保护 `local_catalog_` 和 `ReconcileLocal` 操作。
 
 ```cpp
 // 字段声明（类成员）
 std::atomic<bool> catalog_sync_alive_{false};
 std::atomic<bool> initial_sync_done_{false};
 std::atomic<bool> mark_not_ready_{false};
-std::atomic<std::chrono::steady_clock::time_point> last_sync_time_{};
+std::atomic<int64_t> last_sync_epoch_ms_{0};  // epoch ms，保证 lock-free
 
 bool IsReady() {
-    return catalog_sync_alive_.load()              // 同步线程存活
-        && initial_sync_done_.load()               // 首次同步已完成（含空 catalog 场景）
-        && !mark_not_ready_.load()                 // 未因 DDL 本地应用失败而降级
-        && (now() - last_sync_time_.load()) < 60s; // 最近 60s 内有过同步心跳
+    return catalog_sync_alive_.load()                          // 同步线程存活
+        && initial_sync_done_.load()                           // 首次同步已完成（含空 catalog 场景）
+        && !mark_not_ready_.load()                             // 未因 DDL 本地应用失败而降级
+        && (now_ms() - last_sync_epoch_ms_.load()) < 60000;   // 最近 60s 内有过同步心跳
 }
 ```
 
@@ -1745,3 +1758,13 @@ spec:
 | V213-07 | MEDIUM | P3-03 与 P1-03 职责重叠（CAS 乐观锁已在 Phase 1） | P3-03 改为"DDL 冲突可视化：重试计数 metrics + 告警"，标注 CAS 基础已合并至 P1-03 |
 | V213-08 | MEDIUM | 审核状态"可进入实现阶段"与 Q9 等关键前提待确认并存 | 审核状态改为"架构已收敛，需先验证 Q9 后启动 Phase 1" |
 | V213-09 | LOW | 章节编号重复（两个 `1.3`） | 重新编号为 1.3→1.4→1.5 |
+
+### 附录 O：v2.14 十五次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.14 修复 |
+|------|--------|------|----------|
+| V214-01 | HIGH | 412 分支 `if/else` 后缺少闭合 `}`，控制流不闭合 | 补全花括号，412 分支 `else` 正确闭合后才进入"其他错误"分支 |
+| V214-02 | HIGH | DDL 预验证 `ReconcileCore` 抛异常直接逃逸，错误类型不可控 | 预验证作用域内加 `try/catch`，异常转为 `Status::Invalid` 业务错误返回 |
+| V214-03 | MEDIUM | 404"其他错误"分支缺 `ARROW_LOG(ERROR)`（V213-03 修复不完整） | 该分支补充错误日志，含 `consecutive_failures` 计数 |
+| V214-04 | MEDIUM | 同步线程 `catch` 路径不计入 `consecutive_failures`，与主失败策略不一致 | catch 中 `++consecutive_failures` + 阈值降级 + 日志，不再纯依赖心跳超时 |
+| V214-05 | LOW | "`time_point` 支持 lock-free atomic"表述不严谨 | 改为 `std::atomic<int64_t>`（epoch ms），明确布尔 lock-free、时间戳用 int64 |

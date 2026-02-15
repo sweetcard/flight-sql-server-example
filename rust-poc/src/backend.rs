@@ -1548,3 +1548,471 @@ fn parse_statement_handle(handle: &str) -> (Option<String>, String, Option<Vec<u
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+// ---- Unit Tests ----
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::*;
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use std::sync::Arc;
+
+    // ---- hex_encode ----
+
+    #[test]
+    fn test_hex_encode_empty() {
+        assert_eq!(hex_encode(&[]), "");
+    }
+
+    #[test]
+    fn test_hex_encode_bytes() {
+        assert_eq!(hex_encode(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
+        assert_eq!(hex_encode(&[0x00, 0xff]), "00ff");
+    }
+
+    // ---- parse_statement_handle ----
+
+    #[test]
+    fn test_parse_handle_with_txn() {
+        let handle = "handle:abc-123|txn:txn-456|SELECT 1";
+        let (ticket, sql, txn_id) = parse_statement_handle(handle);
+        assert_eq!(ticket.unwrap(), "abc-123");
+        assert_eq!(sql, "SELECT 1");
+        assert_eq!(txn_id.unwrap(), b"txn-456");
+    }
+
+    #[test]
+    fn test_parse_handle_without_txn() {
+        let handle = "handle:abc-123|SELECT * FROM t";
+        let (ticket, sql, txn_id) = parse_statement_handle(handle);
+        assert_eq!(ticket.unwrap(), "abc-123");
+        assert_eq!(sql, "SELECT * FROM t");
+        assert!(txn_id.is_none());
+    }
+
+    #[test]
+    fn test_parse_handle_legacy_sql_only() {
+        let handle = "SELECT 1";
+        let (ticket, sql, txn_id) = parse_statement_handle(handle);
+        assert!(ticket.is_none());
+        assert_eq!(sql, "SELECT 1");
+        assert!(txn_id.is_none());
+    }
+
+    #[test]
+    fn test_parse_handle_legacy_txn_prefix() {
+        let handle = "txn:some-id|INSERT INTO t VALUES(1)";
+        let (ticket, sql, txn_id) = parse_statement_handle(handle);
+        assert!(ticket.is_none());
+        assert_eq!(sql, "INSERT INTO t VALUES(1)");
+        assert_eq!(txn_id.unwrap(), b"some-id");
+    }
+
+    #[test]
+    fn test_parse_handle_sql_with_pipes() {
+        // SQL containing pipe characters: only first pipe splits txn from sql
+        let handle = "handle:h1|txn:t1|SELECT a || b FROM t";
+        let (ticket, sql, txn_id) = parse_statement_handle(handle);
+        assert_eq!(ticket.unwrap(), "h1");
+        // Only the first '|' after "txn:t1" splits — remainder is the SQL
+        assert_eq!(sql, "SELECT a || b FROM t");
+        assert!(txn_id.is_some());
+    }
+
+    // ---- rewrap_batches ----
+
+    #[test]
+    fn test_rewrap_batches_changes_nullability() {
+        let original_schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, true), // nullable
+        ]));
+        let arr: ArrayRef = Arc::new(StringArray::from(vec!["hello"]));
+        let batch = RecordBatch::try_new(original_schema, vec![arr]).unwrap();
+
+        let expected_schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false), // non-nullable
+        ]));
+        let result = rewrap_batches(&expected_schema, vec![batch]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].schema(), expected_schema);
+    }
+
+    #[test]
+    fn test_rewrap_batches_empty() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+        let result = rewrap_batches(&schema, vec![]);
+        assert!(result.is_empty());
+    }
+
+    // ---- arrow_params_to_duckdb_values ----
+
+    #[test]
+    fn test_arrow_params_empty() {
+        let result = arrow_params_to_duckdb_values(&[]).unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_arrow_params_null_type() {
+        use duckdb::types::Value as DV;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("p0", DataType::Null, true)]));
+        let null_arr: ArrayRef = Arc::new(NullArray::new(1));
+        let batch = RecordBatch::try_new(schema, vec![null_arr]).unwrap();
+        let values = arrow_params_to_duckdb_values(&[batch]).unwrap();
+        assert_eq!(values.len(), 1);
+        assert!(matches!(values[0], DV::Null));
+    }
+
+    #[test]
+    fn test_arrow_params_int_types() {
+        use duckdb::types::Value as DV;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p0", DataType::Int32, false),
+            Field::new("p1", DataType::Int64, false),
+            Field::new("p2", DataType::Float64, false),
+        ]));
+        let col0: ArrayRef = Arc::new(Int32Array::from(vec![42]));
+        let col1: ArrayRef = Arc::new(Int64Array::from(vec![999_i64]));
+        let col2: ArrayRef = Arc::new(Float64Array::from(vec![3.14]));
+        let batch = RecordBatch::try_new(schema, vec![col0, col1, col2]).unwrap();
+        let values = arrow_params_to_duckdb_values(&[batch]).unwrap();
+
+        assert_eq!(values.len(), 3);
+        assert!(matches!(values[0], DV::Int(42)));
+        assert!(matches!(values[1], DV::BigInt(999)));
+        if let DV::Double(v) = values[2] {
+            assert!((v - 3.14).abs() < 1e-10);
+        } else {
+            panic!("Expected Double, got {:?}", values[2]);
+        }
+    }
+
+    #[test]
+    fn test_arrow_params_string() {
+        use duckdb::types::Value as DV;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("p0", DataType::Utf8, false)]));
+        let col: ArrayRef = Arc::new(StringArray::from(vec!["hello"]));
+        let batch = RecordBatch::try_new(schema, vec![col]).unwrap();
+        let values = arrow_params_to_duckdb_values(&[batch]).unwrap();
+
+        assert_eq!(values.len(), 1);
+        assert!(matches!(&values[0], DV::Text(s) if s == "hello"));
+    }
+
+    #[test]
+    fn test_arrow_params_nullable_int_with_null() {
+        use duckdb::types::Value as DV;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("p0", DataType::Int32, true)]));
+        let col: ArrayRef = Arc::new(Int32Array::from(vec![None as Option<i32>]));
+        let batch = RecordBatch::try_new(schema, vec![col]).unwrap();
+        let values = arrow_params_to_duckdb_values(&[batch]).unwrap();
+
+        assert_eq!(values.len(), 1);
+        assert!(matches!(values[0], DV::Null));
+    }
+
+    #[test]
+    fn test_arrow_params_boolean() {
+        use duckdb::types::Value as DV;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("p0", DataType::Boolean, false)]));
+        let col: ArrayRef = Arc::new(BooleanArray::from(vec![true]));
+        let batch = RecordBatch::try_new(schema, vec![col]).unwrap();
+        let values = arrow_params_to_duckdb_values(&[batch]).unwrap();
+
+        assert_eq!(values.len(), 1);
+        assert!(matches!(values[0], DV::Boolean(true)));
+    }
+
+    #[test]
+    fn test_arrow_params_unsigned_types() {
+        use duckdb::types::Value as DV;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p0", DataType::UInt8, false),
+            Field::new("p1", DataType::UInt16, false),
+            Field::new("p2", DataType::UInt32, false),
+            Field::new("p3", DataType::UInt64, false),
+        ]));
+        let col0: ArrayRef = Arc::new(UInt8Array::from(vec![10u8]));
+        let col1: ArrayRef = Arc::new(UInt16Array::from(vec![200u16]));
+        let col2: ArrayRef = Arc::new(UInt32Array::from(vec![3000u32]));
+        let col3: ArrayRef = Arc::new(UInt64Array::from(vec![40000u64]));
+        let batch = RecordBatch::try_new(schema, vec![col0, col1, col2, col3]).unwrap();
+        let values = arrow_params_to_duckdb_values(&[batch]).unwrap();
+
+        assert_eq!(values.len(), 4);
+        assert!(matches!(values[0], DV::UTinyInt(10)));
+        assert!(matches!(values[1], DV::USmallInt(200)));
+        assert!(matches!(values[2], DV::UInt(3000)));
+        assert!(matches!(values[3], DV::UBigInt(40000)));
+    }
+
+    // ---- duckdb_type_to_arrow ----
+
+    #[test]
+    fn test_duckdb_type_mapping_via_c_api() {
+        // Test type mapping by actually preparing statements through the C API
+        let db = SharedDb::open_in_memory().unwrap();
+
+        let test_cases = vec![
+            ("SELECT true::BOOLEAN", DataType::Boolean),
+            ("SELECT 1::TINYINT", DataType::Int8),
+            ("SELECT 1::SMALLINT", DataType::Int16),
+            ("SELECT 1::INTEGER", DataType::Int32),
+            ("SELECT 1::BIGINT", DataType::Int64),
+            ("SELECT 1::UTINYINT", DataType::UInt8),
+            ("SELECT 1::USMALLINT", DataType::UInt16),
+            ("SELECT 1::UINTEGER", DataType::UInt32),
+            ("SELECT 1::UBIGINT", DataType::UInt64),
+            ("SELECT 1.0::FLOAT", DataType::Float32),
+            ("SELECT 1.0::DOUBLE", DataType::Float64),
+            ("SELECT 'hello'::VARCHAR", DataType::Utf8),
+            ("SELECT '\\x00'::BLOB", DataType::Binary),
+            ("SELECT CURRENT_DATE", DataType::Date32),
+            (
+                "SELECT '12:00:00'::TIME",
+                DataType::Time64(TimeUnit::Microsecond),
+            ),
+            (
+                "SELECT CURRENT_TIMESTAMP::TIMESTAMP",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+            ),
+            (
+                "SELECT CURRENT_TIMESTAMP::TIMESTAMPTZ",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            ),
+        ];
+
+        for (sql, expected_type) in test_cases {
+            let (schema, _param_schema) = get_prepared_schemas(db.raw(), sql)
+                .unwrap_or_else(|e| panic!("Failed for '{}': {}", sql, e));
+            let actual_type = schema.field(0).data_type().clone();
+            assert_eq!(
+                actual_type, expected_type,
+                "Type mismatch for '{}': got {:?}, expected {:?}",
+                sql, actual_type, expected_type
+            );
+        }
+    }
+
+    #[test]
+    fn test_duckdb_decimal_type() {
+        let db = SharedDb::open_in_memory().unwrap();
+        let (schema, _) = get_prepared_schemas(db.raw(), "SELECT 1.23::DECIMAL(10,2)").unwrap();
+        match schema.field(0).data_type() {
+            DataType::Decimal128(p, s) => {
+                assert_eq!(*p, 10);
+                assert_eq!(*s, 2);
+            }
+            other => panic!("Expected Decimal128, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_duckdb_interval_type() {
+        let db = SharedDb::open_in_memory().unwrap();
+        let (schema, _) = get_prepared_schemas(db.raw(), "SELECT INTERVAL '1 day'").unwrap();
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano)
+        );
+    }
+
+    // ---- get_prepared_schemas ----
+
+    #[test]
+    fn test_get_prepared_schemas_simple_select() {
+        let db = SharedDb::open_in_memory().unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch("CREATE TABLE test_schemas (id INTEGER, name VARCHAR, score DOUBLE)")
+            .unwrap();
+
+        let (schema, param_schema) =
+            get_prepared_schemas(db.raw(), "SELECT * FROM test_schemas").unwrap();
+
+        assert_eq!(schema.fields().len(), 3);
+        assert_eq!(schema.field(0).name(), "id");
+        assert_eq!(schema.field(0).data_type(), &DataType::Int32);
+        assert_eq!(schema.field(1).name(), "name");
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(2).name(), "score");
+        assert_eq!(schema.field(2).data_type(), &DataType::Float64);
+        assert_eq!(param_schema.fields().len(), 0);
+    }
+
+    #[test]
+    fn test_get_prepared_schemas_with_params() {
+        let db = SharedDb::open_in_memory().unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch("CREATE TABLE test_params (id INTEGER, name VARCHAR)")
+            .unwrap();
+
+        let (schema, param_schema) =
+            get_prepared_schemas(db.raw(), "SELECT * FROM test_params WHERE id = ? AND name = ?")
+                .unwrap();
+
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(param_schema.fields().len(), 2);
+        assert_eq!(param_schema.field(0).data_type(), &DataType::Int32);
+        assert_eq!(param_schema.field(1).data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn test_get_prepared_schemas_invalid_sql() {
+        let db = SharedDb::open_in_memory().unwrap();
+        let result = get_prepared_schemas(db.raw(), "SELECT * FROM nonexistent_table_xyz");
+        assert!(result.is_err());
+    }
+
+    // ---- schema_to_ipc_bytes ----
+
+    #[test]
+    fn test_schema_to_ipc_roundtrip() {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]);
+        let bytes = schema_to_ipc_bytes(&schema).unwrap();
+        assert!(!bytes.is_empty());
+    }
+
+    // ---- DuckDBFlightSqlServer integration ----
+
+    #[tokio::test]
+    async fn test_server_new_in_memory() {
+        let server = DuckDBFlightSqlServer::new(":memory:", false, "", false).unwrap();
+        // Verify basic query on default connection
+        let (schema, batches) = server.execute_query("SELECT 42 AS answer").await.unwrap();
+        assert_eq!(schema.field(0).name(), "answer");
+        assert_eq!(batches.len(), 1);
+        let col = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(col.value(0), 42);
+    }
+
+    #[tokio::test]
+    async fn test_server_init_sql() {
+        let server = DuckDBFlightSqlServer::new(
+            ":memory:",
+            false,
+            "CREATE TABLE init_test (x INT); INSERT INTO init_test VALUES (1), (2), (3)",
+            false,
+        )
+        .unwrap();
+        let (_, batches) = server.execute_query("SELECT COUNT(*) AS cnt FROM init_test").await.unwrap();
+        let col = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(col.value(0), 3);
+    }
+
+    #[tokio::test]
+    async fn test_server_execute_query_with_params() {
+        let server = DuckDBFlightSqlServer::new(":memory:", false, "", false).unwrap();
+        let _ = server
+            .execute_query("CREATE TABLE param_test (id INT, name VARCHAR)")
+            .await
+            .unwrap();
+        let _ = server
+            .execute_update_on("INSERT INTO param_test VALUES (1, 'alice'), (2, 'bob')", None, &[])
+            .await
+            .unwrap();
+
+        // Query with Arrow parameter binding
+        let param_schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int32, false)]));
+        let param_col: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let param_batch = RecordBatch::try_new(param_schema, vec![param_col]).unwrap();
+
+        let (_, batches) = server
+            .execute_query_on("SELECT * FROM param_test WHERE id = ?", None, &[param_batch])
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_server_execute_update() {
+        let server = DuckDBFlightSqlServer::new(":memory:", false, "", false).unwrap();
+        let _ = server
+            .execute_query("CREATE TABLE update_test (id INT)")
+            .await
+            .unwrap();
+        let rows = server
+            .execute_update_on("INSERT INTO update_test VALUES (1), (2)", None, &[])
+            .await
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[tokio::test]
+    async fn test_server_open_new_connection() {
+        let server = DuckDBFlightSqlServer::new(":memory:", false, "", false).unwrap();
+        let _ = server
+            .execute_query("CREATE TABLE conn_test (id INT)")
+            .await
+            .unwrap();
+
+        // New connection should see the same catalog
+        let conn = server.open_new_connection().unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM conn_test").unwrap();
+        let result = stmt.query_arrow([]).unwrap();
+        let _batches: Vec<RecordBatch> = result.collect();
+    }
+
+    // ---- SqlInfo static data ----
+
+    #[test]
+    fn test_sql_info_data_loads() {
+        // Force lazy initialization and verify it doesn't panic
+        let _ = &*SQL_INFO_DATA;
+    }
+
+    #[test]
+    fn test_sql_keywords_no_duplicates() {
+        let mut seen = std::collections::HashSet::new();
+        for kw in SQL_KEYWORDS {
+            assert!(seen.insert(*kw), "Duplicate keyword: {}", kw);
+        }
+    }
+
+    #[test]
+    fn test_sql_keywords_max_length() {
+        // C++ server's test rejects keywords > 30 chars
+        for kw in SQL_KEYWORDS {
+            assert!(
+                kw.len() <= 30,
+                "Keyword '{}' is {} chars (max 30)",
+                kw,
+                kw.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_sql_numeric_functions_no_empty() {
+        assert!(!SQL_NUMERIC_FUNCTIONS.is_empty());
+        for f in SQL_NUMERIC_FUNCTIONS {
+            assert!(!f.is_empty(), "Empty numeric function name");
+        }
+    }
+
+    #[test]
+    fn test_sql_string_functions_no_empty() {
+        assert!(!SQL_STRING_FUNCTIONS.is_empty());
+        for f in SQL_STRING_FUNCTIONS {
+            assert!(!f.is_empty(), "Empty string function name");
+        }
+    }
+}

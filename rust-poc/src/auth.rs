@@ -183,3 +183,71 @@ fn grpc_unauthenticated(msg: &str) -> http::Response<tonic::body::Body> {
         .body(tonic::body::Body::default())
         .unwrap()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> AuthConfig {
+        AuthConfig {
+            username: "test_user".to_string(),
+            password: "test_pass".to_string(),
+            secret: "test_secret_key_12345".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_issue_and_validate_token() {
+        let config = test_config();
+        let token = config.issue_token("test_user").unwrap();
+        assert!(!token.is_empty());
+
+        let subject = config.validate_token(&token).unwrap();
+        assert_eq!(subject, "test_user");
+    }
+
+    #[test]
+    fn test_issue_token_custom_subject() {
+        let config = test_config();
+        let token = config.issue_token("admin").unwrap();
+        let subject = config.validate_token(&token).unwrap();
+        assert_eq!(subject, "admin");
+    }
+
+    #[test]
+    fn test_validate_token_wrong_secret() {
+        let config = test_config();
+        let token = config.issue_token("test_user").unwrap();
+
+        let other_config = AuthConfig {
+            username: "test_user".to_string(),
+            password: "test_pass".to_string(),
+            secret: "wrong_secret_key".to_string(),
+        };
+
+        let result = other_config.validate_token(&token);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_token_garbage() {
+        let config = test_config();
+        let result = config.validate_token("not-a-valid-jwt");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_token_empty() {
+        let config = test_config();
+        let result = config.validate_token("");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_grpc_unauthenticated_response() {
+        let resp = grpc_unauthenticated("test error");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("grpc-status").unwrap(), "16");
+        assert_eq!(resp.headers().get("grpc-message").unwrap(), "test error");
+    }
+}

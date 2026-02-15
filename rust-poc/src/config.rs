@@ -88,3 +88,76 @@ impl ServerConfig {
         Ok(Some(tls))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_config() -> ServerConfig {
+        ServerConfig {
+            backend: "duckdb".to_string(),
+            hostname: "0.0.0.0".to_string(),
+            port: 31337,
+            database_filename: "".to_string(),
+            username: "flight_username".to_string(),
+            password: "flight_password".to_string(),
+            secret_key: "".to_string(),
+            tls: None,
+            mtls_ca_cert_filename: None,
+            init_sql_commands: "".to_string(),
+            init_sql_commands_file: "".to_string(),
+            print_queries: false,
+            readonly: false,
+            query_timeout: 0,
+            log_level: "info".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_effective_secret_generates_uuid_when_empty() {
+        let config = default_config();
+        let secret1 = config.effective_secret();
+        let secret2 = config.effective_secret();
+        assert!(!secret1.is_empty());
+        // Each call generates a new UUID
+        assert_ne!(secret1, secret2);
+    }
+
+    #[test]
+    fn test_effective_secret_uses_provided_key() {
+        let mut config = default_config();
+        config.secret_key = "my-secret-key".to_string();
+        assert_eq!(config.effective_secret(), "my-secret-key");
+    }
+
+    #[test]
+    fn test_listen_addr_default() {
+        let config = default_config();
+        let addr = config.listen_addr();
+        assert_eq!(addr.to_string(), "0.0.0.0:31337");
+    }
+
+    #[test]
+    fn test_listen_addr_custom() {
+        let mut config = default_config();
+        config.hostname = "127.0.0.1".to_string();
+        config.port = 8080;
+        let addr = config.listen_addr();
+        assert_eq!(addr.to_string(), "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn test_tls_config_none_when_not_set() {
+        let config = default_config();
+        let tls = config.tls_config().unwrap();
+        assert!(tls.is_none());
+    }
+
+    #[test]
+    fn test_tls_config_none_with_single_path() {
+        let mut config = default_config();
+        config.tls = Some(vec![PathBuf::from("cert.pem")]);
+        let tls = config.tls_config().unwrap();
+        assert!(tls.is_none());
+    }
+}

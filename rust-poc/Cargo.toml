@@ -4,33 +4,38 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.84.1"
 
+# Phase 1: Main binary — CLI-compatible with C++ flight_sql_server
+[[bin]]
+name = "flight_sql_server"
+path = "src/main.rs"
+
+# Phase 0 reference binaries
 [[bin]]
 name = "poc-server"
-path = "src/server.rs"
+path = "src/poc_server.rs"
 
 [[bin]]
 name = "poc-phase0-verify"
 path = "src/phase0_verify.rs"
 
 [dependencies]
-# Arrow ecosystem (all 56.x — compatible with duckdb 1.4.4)
+# Arrow ecosystem (56.x — aligned with duckdb 1.4.4)
 arrow = { version = "56", features = ["ipc"] }
 arrow-flight = { version = "56", features = ["flight-sql"] }
 arrow-schema = "56"
 arrow-array = "56"
 
-# DuckDB 1.4.4 (depends on arrow ^56, version-aligned)
+# DuckDB 1.4.4 (arrow ^56)
 duckdb = { version = "1.4.4", features = ["bundled"] }
 
-# gRPC server (0.13 — matches arrow-flight 56.x's tonic dependency)
+# gRPC (0.13 — matches arrow-flight 56.x)
 tonic = { version = "0.13", features = ["tls-ring"] }
 tonic-health = "0.13"
 prost = "0.13"
 
-# Tower middleware (for auth layer)
+# Tower middleware
 tower = { version = "0.5", features = ["util"] }
 http = "1"
-hyper = "1"
 base64 = "0.22"
 
 # Async runtime
@@ -41,6 +46,11 @@ futures = "0.3"
 jsonwebtoken = "9"
 serde = { version = "1", features = ["derive"] }
 
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+
 # Utilities
 uuid = { version = "1", features = ["v4"] }
 dashmap = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

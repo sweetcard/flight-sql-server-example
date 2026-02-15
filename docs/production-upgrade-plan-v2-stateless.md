@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.9 十次审核后修订）
+**最后更新：** 2026-02-15（v2.10 十一次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 10 轮修订完成（v2.9），可进入实现阶段
+**审核状态：** 5 维专家审核 + 11 轮修订完成（v2.10），可进入实现阶段
 
 ---
 
@@ -465,8 +465,8 @@ Status ReconcileCore(Connection& conn, const Catalog& catalog) {
 // 事务化 reconcile：包裹 BEGIN/COMMIT，失败 ROLLBACK（DDL 步骤 5 和同步线程使用）
 // 注意：不得在事务块内使用 ARROW_RETURN_NOT_OK 等早返回宏，否则会绕过 ROLLBACK。
 Status ReconcileLocal(Connection& conn, const Catalog& catalog) {
-    conn.Execute("BEGIN TRANSACTION");
     try {
+        conn.Execute("BEGIN TRANSACTION");
         auto status = ReconcileCore(conn, catalog);
         if (!status.ok()) {
             conn.Execute("ROLLBACK");
@@ -475,7 +475,8 @@ Status ReconcileLocal(Connection& conn, const Catalog& catalog) {
         conn.Execute("COMMIT");
         return Status::OK();
     } catch (const std::exception& e) {
-        conn.Execute("ROLLBACK");
+        // BEGIN 可能已成功，best-effort ROLLBACK（若 BEGIN 本身失败则 ROLLBACK 也无害）
+        try { conn.Execute("ROLLBACK"); } catch (...) {}
         return Status::IOError("ReconcileLocal failed: ", e.what());
     }
 }
@@ -509,14 +510,34 @@ void CatalogSyncThread() {
                 Catalog empty_catalog{0, {}};
                 auto bootstrap = WriteCatalogToMinIO(empty_catalog, /*If-None-Match:*/ "*");
                 if (bootstrap.ok()) {
+                    // 本实例创建成功：空 catalog 无需 reconcile（本地已是空）
                     last_etag = bootstrap.etag();
                     local_catalog_ = empty_catalog;
+                    last_sync_time_ = now();
+                    initial_sync_done_ = true;
+                    consecutive_failures = 0;
                 } else if (bootstrap.Is412Conflict()) {
-                    // 其他实例已创建，回读即可（下轮循环会 HEAD 到 ETag）
+                    // 其他实例已创建 → 必须 GET + reconcile 才能就绪
+                    auto [catalog, fetched_etag] = ReadCatalogFromMinIO();
+                    std::lock_guard<std::mutex> lock(catalog_mutex_);
+                    auto rc = ReconcileLocal(sync_connection, catalog);
+                    if (rc.ok()) {
+                        local_catalog_ = catalog;
+                        last_etag = fetched_etag;
+                        last_sync_time_ = now();
+                        initial_sync_done_ = true;
+                        consecutive_failures = 0;
+                    } else {
+                        ++consecutive_failures;
+                        // 不设 initial_sync_done_，保持 not-ready
+                    }
+                } else {
+                    // 其他错误（网络等）→ 计入失败，保持 not-ready
+                    ++consecutive_failures;
+                    if (consecutive_failures >= kMaxConsecutiveFailures) {
+                        mark_not_ready_ = true;
+                    }
                 }
-                last_sync_time_ = now();
-                initial_sync_done_ = true;
-                consecutive_failures = 0;
                 continue;
             }
             auto [new_etag, _] = *head_result;  // 正常 200
@@ -1566,7 +1587,7 @@ spec:
 | RC-03 | CRITICAL | DDL 本地执行后持久化失败 | 4.1.3：Catalog-first CAS，MinIO 成功才本地 reconcile | P1-03 |
 | RC-04 | CRITICAL | 任意 SQL 执行无限制 | 4.3.1：Phase 1 AST 白名单（DuckDB Parser） | P1-05 |
 | RC-05 | CRITICAL | S3 凭证通过 `duckdb_settings()` 泄露 | 4.3.2：Phase 1 Secret Manager + AST 白名单双重保护 | P1-02, P1-05 |
-| RC-06 | CRITICAL | 新 Pod catalog 未加载即接收流量 | 4.1.3：`initial_sync_done_` 标志（兼容空 catalog） | P1-04, P1-07 |
+| RC-06 | CRITICAL | 新 Pod catalog 未加载即接收流量 | 4.1.3：4 条件 `IsReady()`（sync 存活 + 首次同步 + 未降级 + 心跳） | P1-04, P1-07 |
 | RC-07 | CRITICAL | Catalog 同步与用户查询冲突 | 4.1.3：独立 Connection + reconcile（含 DROP 传播） | P1-04 |
 | RH-01 | HIGH | 性能估算偏乐观 | 7.1-7.4：冷/热区分，下调 5-10x | — |
 | RH-02 | HIGH | Extension LOAD 无 INSTALL 失败 | 4.4：Dockerfile 预安装 | P1-09 |
@@ -1664,3 +1685,11 @@ spec:
 | V29-04 | MEDIUM | `DoGetStatement` 先 erase 再鉴权，错误身份可"抢票作废"导致 DoS | 改为先校验 `sub+role`，通过后再 erase 消费 |
 | V29-05 | MEDIUM | `ReadCatalogFromMinIO()` 返回契约不一致（DDL 路径用 tuple，同步线程用单值） | 统一为 `Result<CatalogWithETag>`，所有调用点均使用结构化绑定 `auto [catalog, etag]` |
 | V29-06 | MEDIUM | `/ready` 语义在 RC-06、P1-07、下一步行动、readiness 注释中仍残留旧描述 `initial_sync_done` | 全部更新为"4 条件 `IsReady()`"一致表述 |
+
+### 附录 K：v2.10 十一次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.10 修复 |
+|------|--------|------|----------|
+| V210-01 | HIGH | 404 bootstrap 不论成功/412/失败都设 `initial_sync_done_=true`，提前就绪 | 按结果分支：成功→就绪；412→GET+reconcile 成功才就绪；其他错误→计入 `consecutive_failures`，保持 not-ready |
+| V210-02 | MEDIUM | `ReconcileLocal` 的 `BEGIN TRANSACTION` 在 `try` 块外，抛异常绕过错误处理 | `BEGIN` 移入 `try`，catch 中 best-effort `ROLLBACK`（内层再 `try/catch` 吞异常） |
+| V210-03 | MEDIUM | 附录 A RC-06 仍写 `initial_sync_done_` 标志，与正文 4 条件不一致 | 更新为"4 条件 `IsReady()`"一致表述 |

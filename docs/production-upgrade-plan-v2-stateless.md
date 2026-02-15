@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.15 Iceberg/DuckLake 借鉴后修订）
+**最后更新：** 2026-02-15（v2.16 第十六次审核修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 15 轮修订 + Iceberg/DuckLake 架构借鉴完成（v2.15）；架构设计已收敛，**需先验证 Q9（MinIO If-Match 支持）后方可启动 Phase 1 实现**
+**审核状态：** 5 维专家审核 + 16 轮修订 + Iceberg/DuckLake 架构借鉴完成（v2.16）；架构设计已收敛，**需先验证 Q9（MinIO If-Match 支持）后方可启动 Phase 1 实现**
 
 ---
 
@@ -517,7 +517,8 @@ Status ReconcileLocal(Connection& conn, const Catalog& catalog) {
 
 ```cpp
 void CatalogSyncThread() {
-    auto sync_connection = CreateDedicatedConnection();
+    // sync_connection_ 是类成员，DDL 路径和同步线程共享同一连接（通过 catalog_mutex_ 串行化）
+    sync_connection_ = CreateDedicatedConnection();
     catalog_sync_alive_ = true;
     std::string last_etag = "";
     int consecutive_failures = 0;
@@ -536,12 +537,12 @@ void CatalogSyncThread() {
                     // 本实例创建成功 → reconcile 到空 catalog
                     // 注意：不能假设本地一定为空（运行中 catalog.json 被误删时本地可能有旧 VIEW）
                     std::lock_guard<std::mutex> lock(catalog_mutex_);
-                    auto rc = ReconcileLocal(sync_connection, empty_catalog);
+                    auto rc = ReconcileLocal(sync_connection_, empty_catalog);
                     if (rc.ok()) {
                         last_etag = bootstrap.etag();
                         local_catalog_ = empty_catalog;
                         mark_not_ready_ = false;
-                        last_sync_time_ = now();
+                        last_sync_epoch_ms_ = now_ms();
                         initial_sync_done_ = true;
                         consecutive_failures = 0;
                     } else {
@@ -556,12 +557,12 @@ void CatalogSyncThread() {
                     // 其他实例已创建 → 必须 GET + reconcile 才能就绪
                     auto [catalog, fetched_etag] = ReadCatalogFromMinIO();
                     std::lock_guard<std::mutex> lock(catalog_mutex_);
-                    auto rc = ReconcileLocal(sync_connection, catalog);
+                    auto rc = ReconcileLocal(sync_connection_, catalog);
                     if (rc.ok()) {
                         local_catalog_ = catalog;
                         mark_not_ready_ = false;  // 恢复就绪（与普通同步一致）
                         last_etag = fetched_etag;
-                        last_sync_time_ = now();
+                        last_sync_epoch_ms_ = now_ms();
                         initial_sync_done_ = true;
                         consecutive_failures = 0;
                     } else {
@@ -581,6 +582,7 @@ void CatalogSyncThread() {
                         mark_not_ready_ = true;
                     }
                 }
+                sleep(sync_interval_);  // 避免 bootstrap 失败时热循环
                 continue;
             }
             auto [new_etag, _] = *head_result;  // 正常 200
@@ -591,7 +593,7 @@ void CatalogSyncThread() {
                 Status rc;
                 {
                     std::lock_guard<std::mutex> lock(catalog_mutex_);
-                    rc = ReconcileLocal(sync_connection, catalog);
+                    rc = ReconcileLocal(sync_connection_, catalog);
                     if (rc.ok()) {
                         local_catalog_ = catalog;
                         mark_not_ready_ = false;  // reconcile 成功，恢复就绪
@@ -600,7 +602,7 @@ void CatalogSyncThread() {
                 }
                 if (rc.ok()) {
                     last_etag = fetched_etag;  // 用实际 GET 的 ETag，避免 HEAD/GET 间并发更新引入多余 reconcile
-                    last_sync_time_ = now();  // 仅成功时刷新心跳
+                    last_sync_epoch_ms_ = now_ms();  // 仅成功时刷新心跳
                     initial_sync_done_ = true;
                     ARROW_LOG(INFO) << "Catalog synced to version " << catalog.version;
                 } else {
@@ -613,10 +615,11 @@ void CatalogSyncThread() {
                         mark_not_ready_ = true;  // 持续失败，主动降级
                         ARROW_LOG(ERROR) << "连续同步失败达阈值，实例置为 not-ready";
                     }
-                    // 不更新 last_etag → 下轮重试；不刷新 last_sync_time_ → 心跳超时兜底
+                    // 不更新 last_etag → 下轮重试；不刷新 last_sync_epoch_ms_ → 心跳超时兜底
                 }
             } else {
-                last_sync_time_ = now();  // ETag 未变（无需 reconcile），刷新心跳
+                last_sync_epoch_ms_ = now_ms();  // ETag 未变（无需 reconcile），刷新心跳
+                consecutive_failures = 0;        // 系统正常，清零连续失败计数
             }
         } catch (const std::exception& e) {
             ++consecutive_failures;
@@ -625,7 +628,7 @@ void CatalogSyncThread() {
             if (consecutive_failures >= kMaxConsecutiveFailures) {
                 mark_not_ready_ = true;
             }
-            // 不刷新 last_sync_time_ → 心跳超时兜底
+            // 不刷新 last_sync_epoch_ms_ → 心跳超时兜底
         }
         sleep(sync_interval_);
     }
@@ -637,14 +640,14 @@ void CatalogSyncThread() {
 
 > **v2.1+ 修正**：`IsReady()` 由 4 条件组成（见下方代码）。空 catalog 首次部署时，同步线程读取到空 catalog.json 后设置 `initial_sync_done_ = true`，结合其他 3 条件共同决定就绪状态。
 >
-> **并发安全**：`IsReady()` 在 HTTP 健康检查线程调用，而这 4 个字段在同步线程和 DDL 路径写入。为避免数据竞争，布尔字段声明为 `std::atomic<bool>`（保证 lock-free）。时间戳字段使用 `std::mutex` 或 `std::atomic<int64_t>`（存储 epoch ms）替代，因为 `std::atomic<time_point>` 是否 lock-free 取决于平台实现。`catalog_mutex_` 仅保护 `local_catalog_` 和 `ReconcileLocal` 操作。
+> **并发安全**：`IsReady()` 在 HTTP 健康检查线程调用，而这 4 个字段在同步线程和 DDL 路径写入。为避免数据竞争，布尔字段声明为 `std::atomic<bool>`，时间戳字段使用 `std::atomic<int64_t>`（存储 epoch ms）。注意：`std::atomic` 是否 lock-free 取决于平台和类型，实现时应通过 `static_assert(atomic<T>::is_always_lock_free)` 验证，或改用 `std::mutex` 保护。`catalog_mutex_` 仅保护 `local_catalog_` 和 `ReconcileLocal` 操作。
 
 ```cpp
 // 字段声明（类成员）
 std::atomic<bool> catalog_sync_alive_{false};
 std::atomic<bool> initial_sync_done_{false};
 std::atomic<bool> mark_not_ready_{false};
-std::atomic<int64_t> last_sync_epoch_ms_{0};  // epoch ms，保证 lock-free
+std::atomic<int64_t> last_sync_epoch_ms_{0};  // epoch ms（实现时 static_assert is_always_lock_free）
 
 bool IsReady() {
     return catalog_sync_alive_.load()                          // 同步线程存活
@@ -1081,9 +1084,14 @@ TTL：    兜底过期（如 1 小时），防止事件丢失
 // 启动时记录时间，同步线程每轮检查存活时长
 if (now() - startup_time_ > kMaxInstanceLifetime) {   // 默认 4h
     ARROW_LOG(INFO) << "Max instance lifetime reached, initiating graceful shutdown";
-    server->Shutdown();  // 触发 gRPC graceful shutdown，K8s 自动重建 Pod
+    running_ = false;            // 通知同步线程退出
+    server->Shutdown();          // 停止接受新 RPC，等待在途请求完成
+    // Shutdown() 返回后 Serve() 退出 → main() 返回 → 进程退出（exit code 0）
+    // K8s 检测到容器退出，自动按 Deployment 策略重建 Pod
 }
 ```
+
+> **注意**：`server->Shutdown()` 会使 `server->Serve()` 返回，进而使 `main()` 正常退出（`exit(0)`）。这确保进程退出而非仅停止 gRPC 监听。`/healthz` 在 Shutdown 后不再响应（端口已关闭），不存在"Pod 存活但不服务"的情况。
 
 效果：
 - PS 泄漏、事务泄漏、内存碎片，都被实例重启自然清理
@@ -1803,3 +1811,14 @@ spec:
 | L1 | DuckLake | CAS 重试可配置 + 指数退避 | 4.1.3 DDL 伪代码、6.1 K8s YAML | 原硬编码 `retry < 3` 无退避 → 可配置 `CATALOG_MAX_RETRY`(5)、`CATALOG_RETRY_WAIT_MS`(100)、`CATALOG_RETRY_BACKOFF`(2.0)，指数退避 100→200→400→800ms |
 | L2 | Iceberg | CAS 成功后归档旧版 catalog | 4.1.3 DDL 伪代码 CAS 成功分支 | 借鉴 Iceberg 不可变历史：CAS 成功后 best-effort `CopyObject` 旧版本到 `catalog-v{N}.json`，失败仅 WARNING 不阻塞 |
 | — | DuckLake | P1-03 描述扩展 | 五、路线图 Phase 1 | P1-03 追加"可配置指数退避 + 旧版本归档" |
+
+### 附录 Q：v2.16 第十六次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.16 修复 |
+|------|--------|------|----------|
+| V216-01 | CRITICAL | `last_sync_time_ = now()` 与声明 `last_sync_epoch_ms_`（int64 epoch ms）类型/命名不匹配，所有写入点语义不一致 | 全文统一为 `last_sync_epoch_ms_ = now_ms()`，确保赋值类型与声明一致 |
+| V216-02 | HIGH | 404 分支 `continue` 跳过循环末尾 `sleep(sync_interval_)`，导致热循环 | 404 分支 `continue` 前加 `sleep(sync_interval_)` |
+| V216-03 | MEDIUM | ETag 未变分支仅更新时间戳，未清零 `consecutive_failures`，偶发网络抖动后长期保持失败计数 | ETag 未变分支加 `consecutive_failures = 0`，系统正常运转时及时复位 |
+| V216-04 | MEDIUM | `sync_connection`（无下划线）与 `sync_connection_`（成员变量）命名不一致 | 统一为 `sync_connection_`，线程入口处 `sync_connection_ = CreateDedicatedConnection()` |
+| V216-05 | MEDIUM | 生命周期自退出仅 `server->Shutdown()` 无 `running_ = false`，且未说明进程如何退出 | 加 `running_ = false` + 注释说明 `Shutdown()→Serve()` 返回→`main()` 退出→K8s 重启 Pod |
+| V216-06 | LOW | "lock-free on all major platforms" 表述仍过于绝对 | 改为推荐 `static_assert(std::atomic<T>::is_always_lock_free)` 编译期验证 |

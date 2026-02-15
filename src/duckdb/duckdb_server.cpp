@@ -875,6 +875,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             if (search == prepared_statements_.end()) {
                                 return Status::Invalid("Prepared statement not found");
                             }
+                            search->second.last_used = std::chrono::steady_clock::now();
                             statement = search->second.statement;
                         }
 
@@ -943,6 +944,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                 return Status::KeyError("Prepared statement not found");
                             }
                             search->second.statement->bind_parameters = std::move(params);
+                            search->second.last_used = std::chrono::steady_clock::now();
                         }
 
                         return Status::OK();
@@ -969,6 +971,7 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             auto &entry = search->second;
                             sql = entry.statement->GetDuckDBStmt()->query;
                             txn_id = entry.transaction_id;
+                            entry.last_used = std::chrono::steady_clock::now();
                         }
 
                         ARROW_ASSIGN_OR_RAISE(auto lc, GetConnection(txn_id));

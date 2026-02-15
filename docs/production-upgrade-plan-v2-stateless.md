@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.4 五次审核后修订）
+**最后更新：** 2026-02-15（v2.5 六次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 5 轮修订完成（v2.4），可进入实现阶段
+**审核状态：** 5 维专家审核 + 6 轮修订完成（v2.5），可进入实现阶段
 
 ---
 
@@ -47,7 +47,7 @@
 | **RH-05** | S3 乐观并发控制（OCC）在标准 S3 协议上无法实现 | 分布式 | MinIO 支持 `If-Match` / `If-None-Match` 条件写入；标准 S3 需改用 DynamoDB 做分布式锁或 leader election |
 | **RH-06** | CPU-only HPA 不适合 OLAP（瓶颈通常是内存和 IO） | K8s | 增加自定义 metrics（活跃查询数、MinIO 请求延迟）作为 HPA 指标 |
 | **RH-07** | exec probe 开销大且 password 暴露在进程列表 | K8s | 改为 gRPC health check（`grpc_health_v1.Health`）或 HTTP `/healthz` 端点 |
-| **RH-08** | 未定义 PodDisruptionBudget | K8s | 添加 PDB `minAvailable: 1` 防止滚动更新/驱逐导致全部实例不可用 |
+| **RH-08** | 未定义 PodDisruptionBudget | K8s | 添加 PDB `minAvailable: 2`（3 副本场景）防止滚动更新/驱逐导致可用实例不足 |
 | **RH-09** | 未定义 Pod 反亲和规则 | K8s | 添加 `podAntiAffinity` 确保实例分布在不同节点 |
 | **RH-10** | DDL 无访问控制，任何认证用户可 CREATE/DROP VIEW | 安全 | 区分只读用户和管理员角色（至少两级：query / admin） |
 | **RH-11** | JWT SECRET_KEY 全实例共享且无轮转机制 | 安全 | Phase 4 中 P4-06 已规划，但需在 Phase 2 加入密钥通过 K8s Secret 统一管理 |
@@ -434,24 +434,34 @@ std::string QuoteIdentifier(const std::string& name) {
     return "\"" + escaped + "\"";
 }
 
-// 将本地 DuckDB 的 VIEW 集合与 catalog 快照完全对齐
-void ReconcileLocal(Connection& conn, const Catalog& catalog) {
-    // 1. 获取本地当前所有 VIEW
-    auto local_views = QueryLocalViews(conn);
-    //    → {"orders": "SELECT ...", "customers": "SELECT ...", "old_view": "SELECT ..."}
+// 将本地 DuckDB 的 VIEW 集合与 catalog 快照完全对齐（事务化）
+Status ReconcileLocal(Connection& conn, const Catalog& catalog) {
+    // 事务包裹：全量 reconcile 原子生效，失败则 ROLLBACK（无半更新状态）
+    conn.Execute("BEGIN TRANSACTION");
 
-    // 2. 遍历 catalog 快照：CREATE OR REPLACE 所有 VIEW
-    //    VIEW 名使用 QuoteIdentifier 安全引用（防止关键字冲突 / SQL 注入）
-    for (auto& [name, def] : catalog.views) {
-        conn.Execute("CREATE OR REPLACE VIEW " + QuoteIdentifier(name)
-                     + " AS " + def.sql);
-    }
+    try {
+        // 1. 获取本地当前所有 VIEW
+        auto local_views = QueryLocalViews(conn);
 
-    // 3. 删除 catalog 中不存在的 VIEW（传播 DROP VIEW 语义）
-    for (auto& [name, _] : local_views) {
-        if (catalog.views.find(name) == catalog.views.end()) {
-            conn.Execute("DROP VIEW IF EXISTS " + QuoteIdentifier(name));
+        // 2. 遍历 catalog 快照：CREATE OR REPLACE 所有 VIEW
+        //    VIEW 名使用 QuoteIdentifier 安全引用（防止关键字冲突 / SQL 注入）
+        for (auto& [name, def] : catalog.views) {
+            conn.Execute("CREATE OR REPLACE VIEW " + QuoteIdentifier(name)
+                         + " AS " + def.sql);
         }
+
+        // 3. 删除 catalog 中不存在的 VIEW（传播 DROP VIEW 语义）
+        for (auto& [name, _] : local_views) {
+            if (catalog.views.find(name) == catalog.views.end()) {
+                conn.Execute("DROP VIEW IF EXISTS " + QuoteIdentifier(name));
+            }
+        }
+
+        conn.Execute("COMMIT");
+        return Status::OK();
+    } catch (const std::exception& e) {
+        conn.Execute("ROLLBACK");  // 回滚到 reconcile 前状态，无残留
+        return Status::IOError("ReconcileLocal failed: ", e.what());
     }
 }
 ```
@@ -696,16 +706,37 @@ CREATE SECRET minio_secret (
 
 **解决方案：SQL 审计层**
 
-在**所有接收 SQL 的 Flight SQL 入口点**增加 SQL 审计（共 4 个入口）：
+在**所有接收或执行 SQL 的 Flight SQL 入口点**增加审计或票据防伪（共 5 个入口）：
 
-| 入口方法 | 触发场景 | 含 SQL |
-|---------|---------|--------|
-| `GetFlightInfoStatement` | 客户端发送 ad-hoc SELECT | query |
-| `DoPutCommandStatementUpdate` | 客户端发送 ad-hoc DDL/DML | query |
-| `CreatePreparedStatement` | 客户端创建 Prepared Statement | request.query |
+| 入口方法 | 触发场景 | 审计策略 |
+|---------|---------|---------|
+| `GetFlightInfoStatement` | 客户端发送 ad-hoc SELECT | **AST 审计** query，生成签名票据 |
+| `DoGetStatement` | 客户端用票据取数据 | **验签兜底**：校验 HMAC，拒绝伪造票据 |
+| `DoPutCommandStatementUpdate` | 客户端发送 ad-hoc DDL/DML | **AST 审计** query |
+| `CreatePreparedStatement` | 客户端创建 Prepared Statement | **AST 审计** request.query |
 | `DoPutPreparedStatementUpdate` | 客户端执行 PS 的 UPDATE 语句 | 已在 CreatePS 时审计 |
 
-> **v2.3 修正**：原设计仅覆盖前两个入口，Prepared Statement 路径（`CreatePreparedStatement`）可绕过审计。修正为在 `CreatePreparedStatement` 入口同样执行 AST 白名单检查（SQL 在创建 PS 时即已确定）。`DoGetPreparedStatement` 和 `DoPutPreparedStatementUpdate` 执行的是已审计通过的 PS，无需重复检查。
+> **v2.5 修正：`DoGetStatement` 票据伪造风险**：当前实现中 `GetFlightInfoStatement` 将 SQL 明文编码到 ticket（`EncodeTransactionQuery`，`duckdb_server.cpp:565`），`DoGetStatement` 从 ticket 解码后直接执行（`duckdb_server.cpp:715`）。恶意客户端可伪造 ticket 内容，绕过 `GetFlightInfoStatement` 的审计。
+>
+> **防御方案（二选一，推荐方案 A）**：
+>
+> **方案 A（推荐）：服务端 handle 映射**——`GetFlightInfoStatement` 审计通过后，将 SQL 保存在服务端 map 中（key 为随机 UUID handle），ticket 仅携带 handle。`DoGetStatement` 用 handle 查找 SQL 执行。handle 不可猜测，客户端无法注入任意 SQL。
+> ```cpp
+> // GetFlightInfoStatement 中（审计通过后）
+> auto handle = GenerateUUID();
+> statement_cache_[handle] = {sql, transaction_id, now()};
+> auto ticket = Ticket{handle};  // ticket 不含 SQL 明文
+>
+> // DoGetStatement 中
+> auto it = statement_cache_.find(ticket.ticket);
+> if (it == statement_cache_.end()) return Status::KeyError("Invalid ticket");
+> auto& [sql, txn_id, created] = it->second;
+> // 直接执行（SQL 已在 GetFlightInfo 时审计过）
+> ```
+>
+> **方案 B：HMAC 签名**——保留 SQL-in-ticket 模式，但对 ticket 内容附加 HMAC 签名（用 JWT SECRET_KEY），`DoGetStatement` 先验签再执行。伪造 ticket 会因 HMAC 不匹配被拒绝。缺点：ticket 包含 SQL 明文（可被客户端读取）。
+>
+> **无论哪种方案，`DoGetStatement` 入口都增加权限校验兜底**：验证当前用户的 JWT role 有权执行该类型 SQL（与 `GetFlightInfoStatement` 一致）。即使 handle/HMAC 有效，角色不匹配也拒绝。
 
 ```
 用户 SQL 请求（ad-hoc 或 PreparedStatement 创建）
@@ -1024,7 +1055,7 @@ Instance #2 被 K8s 杀掉
 | P1-02 | MinIO/S3 连接配置：DuckDB Secret Manager + 环境变量替换 | `flight_sql_library.cpp` | **CRITICAL** | RC-05, RH-03 |
 | P1-03 | Catalog-first DDL：CAS 写入 catalog.json + ETag 条件写入 | `duckdb_server.cpp`, 新增 `catalog_manager.cpp` | **CRITICAL** | RC-02, RC-03 |
 | P1-04 | Catalog 同步线程（独立 Connection + ETag 轮询 + reconcile + watchdog） | 新增 `catalog_manager.cpp` | **CRITICAL** | RC-06, RC-07, RH-13 |
-| P1-05 | SQL 审计层：AST 白名单（仅允许 SELECT FROM 注册 VIEW + admin DDL） | `duckdb_server.cpp`, 新增 `sql_audit.cpp` | **CRITICAL** | RC-04, RC-05 |
+| P1-05 | SQL 审计层：AST 白名单 + 多语句逐条审计 + 票据防伪（handle 映射或 HMAC） | `duckdb_server.cpp`, 新增 `sql_audit.cpp` | **CRITICAL** | RC-04, RC-05 |
 | P1-06 | 双用户认证 + JWT role claim（query/admin 独立密码） | `flight_sql_security.cpp`, `duckdb_server.cpp` | **CRITICAL** | RH-10 |
 | P1-07 | HTTP 健康检查端点（`/healthz` + `/ready` 基于 `initial_sync_done`） | 新增 `health_check.cpp`, K8s YAML | **HIGH** | RH-07, RC-06 |
 | P1-08 | K8s Deployment + Service + PDB（反亲和 + 拓扑分散 + startupProbe） | 新增 `k8s/` | **HIGH** | RH-08, RH-09 |
@@ -1513,3 +1544,11 @@ spec:
 | V24-01 | HIGH | 多语句绕过：审计只查首条语句，尾部语句可逃逸 | 4.3.1：审计层使用 `duckdb::Parser` 解析后遍历 **每条** 语句逐一检查，任一不合规则整体拒绝 |
 | V24-02 | MEDIUM | 降级路径 read-after-write 描述偏乐观（已有连接不受 readiness 摘除影响） | 4.1.3：明确区分正常路径（保证）vs 降级路径（不保证，已有连接短暂窗口），增加缓解措施说明 |
 | V24-03 | MEDIUM | DDL 路径与同步线程并发 ReconcileLocal 无串行化 | 4.1.3：新增 `catalog_mutex_` 互斥锁，DDL 步骤 5 和同步线程 reconcile 均持锁执行。预验证（步骤 3）在独立连接+事务中，不需持锁 |
+
+### 附录 F：v2.5 六次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.5 修复 |
+|------|--------|------|----------|
+| V25-01 | CRITICAL | `DoGetStatement` 票据含 SQL 明文，客户端可伪造绕过审计 | 4.3.1：推荐方案 A（服务端 handle 映射，ticket 不含 SQL），备选方案 B（HMAC 签名）。两种方案均在 `DoGetStatement` 增加角色校验兜底。P1-05 增加票据防伪任务 |
+| V25-02 | HIGH | `ReconcileLocal` 逐条执行无事务包裹，失败时本地 catalog 半更新 | 4.1.3：ReconcileLocal 用 `BEGIN`/`COMMIT` 事务包裹，失败 `ROLLBACK`，返回 Status 供调用方判断 |
+| V25-03 | MEDIUM | RH-08 HIGH 表仍写 `minAvailable: 1`（应为 2） | 〇节 HIGH 表：修正为 `minAvailable: 2` |

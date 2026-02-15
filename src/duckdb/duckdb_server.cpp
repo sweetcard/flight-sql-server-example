@@ -412,6 +412,23 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         std::condition_variable cv_;
                         std::thread worker_;
                         std::atomic<bool> shutdown_{false};
+                        static constexpr size_t kCompactionThreshold = 1000;
+
+                        // Rebuild the queue without already-completed entries to bound memory.
+                        // Must be called with mutex_ held.
+                        void CompactQueue() {
+                            std::vector<TimeoutEntry> active;
+                            while (!queue_.empty()) {
+                                auto entry = std::move(const_cast<TimeoutEntry&>(queue_.top()));
+                                queue_.pop();
+                                if (!entry.done_flag->load(std::memory_order_relaxed)) {
+                                    active.push_back(std::move(entry));
+                                }
+                            }
+                            for (auto &e : active) {
+                                queue_.push(std::move(e));
+                            }
+                        }
 
                         void Run() {
                             std::unique_lock<std::mutex> lock(mutex_);
@@ -440,6 +457,11 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                             lock.lock();
                                         }
                                     }
+                                }
+
+                                // Periodically compact to reclaim memory from completed entries
+                                if (queue_.size() > kCompactionThreshold) {
+                                    CompactQueue();
                                 }
                             }
                         }
@@ -588,6 +610,20 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         return std::make_pair(std::move(query), std::move(transaction_id));
                     }
 
+                    void InvalidatePreparedStatementsForTransaction(const std::string &transaction_id) {
+                        std::scoped_lock guard(prepared_statements_mutex_);
+                        for (auto it = prepared_statements_.begin(); it != prepared_statements_.end(); ) {
+                            if (it->second.transaction_id == transaction_id) {
+                                ARROW_LOG(INFO) << "Invalidating prepared statement "
+                                                << it->first << " (transaction ended: "
+                                                << transaction_id << ")";
+                                it = prepared_statements_.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    }
+
                     void CleanupExpiredResources() {
                         auto now = std::chrono::steady_clock::now();
                         // Cleanup expired prepared statements
@@ -627,8 +663,9 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                 }
                             }
                         }
-                        // Phase 2: Rollback outside global lock
+                        // Phase 2: Invalidate associated prepared statements and rollback outside global lock
                         for (auto &[id, entry] : expired_txns) {
+                            InvalidatePreparedStatementsForTransaction(id);
                             std::unique_lock<std::mutex> txn_lock(entry->mutex);
                             ARROW_LOG(WARNING) << "Expiring idle transaction: " << id;
                             (void)ExecuteSql(entry->connection, "ROLLBACK");
@@ -647,9 +684,15 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                         // Allow override via environment variable (useful for testing)
                         if (auto env = std::getenv("PREPARED_STATEMENT_TTL_SECONDS")) {
                             try {
-                                prepared_statement_ttl_seconds_ = std::stoi(env);
-                                ARROW_LOG(INFO) << "Prepared statement TTL set to "
-                                                << prepared_statement_ttl_seconds_ << "s (from env)";
+                                int val = std::stoi(env);
+                                if (val > 0) {
+                                    prepared_statement_ttl_seconds_ = val;
+                                    ARROW_LOG(INFO) << "Prepared statement TTL set to "
+                                                    << prepared_statement_ttl_seconds_ << "s (from env)";
+                                } else {
+                                    ARROW_LOG(WARNING) << "PREPARED_STATEMENT_TTL_SECONDS must be positive, using default ("
+                                                       << kDefaultPreparedStatementTTLSeconds << "s)";
+                                }
                             } catch (...) {
                                 ARROW_LOG(WARNING) << "Invalid PREPARED_STATEMENT_TTL_SECONDS, using default";
                             }
@@ -1183,6 +1226,8 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             entry = it->second;
                             open_transactions_.erase(it);
                         }
+                        // Invalidate any prepared statements bound to this transaction
+                        InvalidatePreparedStatementsForTransaction(request.transaction_id);
                         // Lock per-transaction mutex to wait for any in-flight operations
                         std::unique_lock<std::mutex> txn_lock(entry->mutex);
                         Status status;

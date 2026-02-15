@@ -26,6 +26,7 @@
 #include <boost/algorithm/string.hpp>
 
 #include <arrow/flight/sql/column_metadata.h>
+#include <arrow/array/array_primitive.h>
 #include <arrow/c/bridge.h>
 #include "duckdb_server.h"
 
@@ -194,6 +195,16 @@ namespace arrow {
                     ARROW_ASSIGN_OR_RAISE(auto batch, FetchResult());
                     if (batch == nullptr) {
                         return 0;
+                    }
+                    // DuckDB DML returns a single-row batch with a Count column
+                    // (e.g., INSERT 5 rows → batch has 1 row with Count=5).
+                    // Read the actual affected row count from column 0.
+                    if (batch->num_columns() > 0 && batch->num_rows() > 0) {
+                        auto col = batch->column(0);
+                        if (col->type_id() == arrow::Type::INT64) {
+                            auto int_array = std::static_pointer_cast<arrow::Int64Array>(col);
+                            return int_array->Value(0);
+                        }
                     }
                     return batch->num_rows();
                 }

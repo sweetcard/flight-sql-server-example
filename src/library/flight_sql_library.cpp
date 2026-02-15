@@ -326,17 +326,17 @@ arrow::Result<std::shared_ptr<arrow::flight::sql::FlightSqlServerBase>> CreateFl
 
     if (init_sql_commands_file.empty()) {
         init_sql_commands_file = fs::path(SafeGetEnvVarValue("INIT_SQL_COMMANDS_FILE"));
-        if (!init_sql_commands_file.empty()) {
-            init_sql_commands_file = fs::absolute(init_sql_commands_file);
-            if (!fs::exists(init_sql_commands_file)) {
-                return arrow::Status::Invalid(
-                        "INIT_SQL_COMMANDS_FILE does not exist: " + init_sql_commands_file.string());
-            } else {
-                std::ifstream ifs(init_sql_commands_file);
-                std::string init_sql_commands_file_contents((std::istreambuf_iterator<char>(ifs)),
-                                                            (std::istreambuf_iterator<char>()));
-                init_sql_commands += init_sql_commands_file_contents;
-            }
+    }
+    if (!init_sql_commands_file.empty()) {
+        init_sql_commands_file = fs::absolute(init_sql_commands_file);
+        if (!fs::exists(init_sql_commands_file)) {
+            return arrow::Status::Invalid(
+                    "INIT_SQL_COMMANDS_FILE does not exist: " + init_sql_commands_file.string());
+        } else {
+            std::ifstream ifs(init_sql_commands_file);
+            std::string init_sql_commands_file_contents((std::istreambuf_iterator<char>(ifs)),
+                                                        (std::istreambuf_iterator<char>()));
+            init_sql_commands += init_sql_commands_file_contents;
         }
     }
 

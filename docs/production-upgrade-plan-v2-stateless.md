@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.12 十三次审核后修订）
+**最后更新：** 2026-02-15（v2.13 十四次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 13 轮修订完成（v2.12），可进入实现阶段
+**审核状态：** 5 维专家审核 + 14 轮修订完成（v2.13）；架构设计已收敛，**需先验证 Q9（MinIO If-Match 支持）后方可启动 Phase 1 实现**
 
 ---
 
@@ -103,7 +103,7 @@
 > }
 > ```
 
-### 1.3 架构本质
+### 1.4 架构本质
 
 ```
 传统架构：  Client → Flight SQL → DuckDB → 本地 .duckdb 文件（有状态，文件锁）
@@ -112,7 +112,7 @@
 
 DuckDB 从"有状态数据库"变为"无状态 Parquet 查询引擎"。这一转变消除了原方案中最困难的两个问题：水平扩展和读写分离。
 
-### 1.4 典型 VIEW 定义示例
+### 1.5 典型 VIEW 定义示例
 
 ```sql
 -- MinIO 连接配置（通过 INIT_SQL_COMMANDS 注入，使用 Secret Manager）
@@ -341,8 +341,8 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
             {
                 auto validate_conn = CreateDedicatedConnection();
                 validate_conn.Execute("BEGIN TRANSACTION");
-                auto rollback_guard = MakeScopeGuard([&] {
-                    validate_conn.Execute("ROLLBACK");
+                auto rollback_guard = MakeScopeGuard([&] noexcept {
+                    try { validate_conn.Execute("ROLLBACK"); } catch (...) {}
                 });
                 auto validate_result = ReconcileCore(validate_conn, new_catalog);
                 // rollback_guard 在作用域结束时析构 → ROLLBACK
@@ -510,15 +510,25 @@ void CatalogSyncThread() {
                 Catalog empty_catalog{0, {}};
                 auto bootstrap = WriteCatalogToMinIO(empty_catalog, /*If-None-Match:*/ "*");
                 if (bootstrap.ok()) {
-                    // 本实例创建成功：空 catalog 无需 reconcile（本地已是空）
-                    // 持锁写入共享状态，与普通同步分支保持一致
+                    // 本实例创建成功 → reconcile 到空 catalog
+                    // 注意：不能假设本地一定为空（运行中 catalog.json 被误删时本地可能有旧 VIEW）
                     std::lock_guard<std::mutex> lock(catalog_mutex_);
-                    last_etag = bootstrap.etag();
-                    local_catalog_ = empty_catalog;
-                    mark_not_ready_ = false;
-                    last_sync_time_ = now();
-                    initial_sync_done_ = true;
-                    consecutive_failures = 0;
+                    auto rc = ReconcileLocal(sync_connection, empty_catalog);
+                    if (rc.ok()) {
+                        last_etag = bootstrap.etag();
+                        local_catalog_ = empty_catalog;
+                        mark_not_ready_ = false;
+                        last_sync_time_ = now();
+                        initial_sync_done_ = true;
+                        consecutive_failures = 0;
+                    } else {
+                        ++consecutive_failures;
+                        ARROW_LOG(ERROR) << "Bootstrap reconcile failed ("
+                                         << consecutive_failures << "/" << kMaxConsecutiveFailures << ")";
+                        if (consecutive_failures >= kMaxConsecutiveFailures) {
+                            mark_not_ready_ = true;
+                        }
+                    }
                 } else if (bootstrap.Is412Conflict()) {
                     // 其他实例已创建 → 必须 GET + reconcile 才能就绪
                     auto [catalog, fetched_etag] = ReadCatalogFromMinIO();
@@ -533,8 +543,11 @@ void CatalogSyncThread() {
                         consecutive_failures = 0;
                     } else {
                         ++consecutive_failures;
-                        // 不设 initial_sync_done_，保持 not-ready
-                    }
+                        ARROW_LOG(ERROR) << "Bootstrap 412 reconcile failed ("
+                                         << consecutive_failures << "/" << kMaxConsecutiveFailures << ")";
+                        if (consecutive_failures >= kMaxConsecutiveFailures) {
+                            mark_not_ready_ = true;
+                        }
                 } else {
                     // 其他错误（网络等）→ 计入失败，保持 not-ready
                     ++consecutive_failures;
@@ -592,13 +605,21 @@ void CatalogSyncThread() {
 **就绪检查逻辑**：
 
 > **v2.1+ 修正**：`IsReady()` 由 4 条件组成（见下方代码）。空 catalog 首次部署时，同步线程读取到空 catalog.json 后设置 `initial_sync_done_ = true`，结合其他 3 条件共同决定就绪状态。
+>
+> **并发安全**：`IsReady()` 在 HTTP 健康检查线程调用，而这 4 个字段在同步线程和 DDL 路径写入。为避免数据竞争，这些字段声明为 `std::atomic`（布尔和时间戳均支持 lock-free atomic）。`catalog_mutex_` 仅保护 `local_catalog_` 和 `ReconcileLocal` 操作，不覆盖这些标量字段。
 
 ```cpp
+// 字段声明（类成员）
+std::atomic<bool> catalog_sync_alive_{false};
+std::atomic<bool> initial_sync_done_{false};
+std::atomic<bool> mark_not_ready_{false};
+std::atomic<std::chrono::steady_clock::time_point> last_sync_time_{};
+
 bool IsReady() {
-    return catalog_sync_alive_                   // 同步线程存活
-        && initial_sync_done_                    // 首次同步已完成（含空 catalog 场景）
-        && !mark_not_ready_                      // 未因 DDL 本地应用失败而降级
-        && (now() - last_sync_time_) < 60s;      // 最近 60s 内有过同步心跳
+    return catalog_sync_alive_.load()              // 同步线程存活
+        && initial_sync_done_.load()               // 首次同步已完成（含空 catalog 场景）
+        && !mark_not_ready_.load()                 // 未因 DDL 本地应用失败而降级
+        && (now() - last_sync_time_.load()) < 60s; // 最近 60s 内有过同步心跳
 }
 ```
 
@@ -618,8 +639,8 @@ bool IsReady() {
 场景 A：同步线程发现 404（catalog 不存在）
   → 创建空 catalog（`{"version":0, "views":{}}`）
   → CAS 写入 MinIO，使用 If-None-Match: *（仅当对象不存在时写入）
-    ├── 成功（201）→ initial_sync_done_ = true，正常服务
-    └── 412 冲突（其他实例已创建）→ GET 读取已有 catalog → reconcile → initial_sync_done_ = true
+    ├── 成功（201）→ reconcile 到空 catalog（清理可能残留的旧 VIEW）→ 就绪
+    └── 412 冲突（其他实例已创建）→ GET 读取已有 catalog → reconcile → 就绪
 
 场景 B：DDL 请求到达但 catalog.json 不存在
   → ReadCatalogFromMinIO() 返回 404
@@ -821,6 +842,11 @@ CREATE SECRET minio_secret (
 >     auto it = statement_cache_.find(ticket.ticket);
 >     if (it == statement_cache_.end())
 >         return Status::KeyError("Invalid or expired ticket handle");
+>     // TTL 到期判定（不依赖后台清理线程）
+>     if (now() - it->second.created_at > kStatementCacheTTL) {
+>         statement_cache_.erase(it);
+>         return Status::KeyError("Ticket expired");
+>     }
 >     // 先鉴权再消费：防止错误身份用户"抢票作废"（DoS）
 >     if (current_sub != it->second.sub || current_role != it->second.role)
 >         return Status::Unauthorized("Identity mismatch");
@@ -1019,19 +1045,13 @@ TTL：    兜底过期（如 1 小时），防止事件丢失
 
 无状态实例可以利用**定期轮替**简化资源泄漏问题：
 
-```yaml
-# K8s Deployment 配置
-spec:
-  template:
-    spec:
-      containers:
-        - name: flight-sql
-          # 实例最大存活时间（4 小时后优雅退出）
-          # 通过自定义逻辑或 K8s CronJob + 滚动重启实现
-          livenessProbe:
-            exec:
-              command: ["check-uptime", "--max-hours=4"]
-            periodSeconds: 60
+```cpp
+// 应用层自退出（避免 exec livenessProbe，与 RH-07 结论一致）
+// 启动时记录时间，同步线程每轮检查存活时长
+if (now() - startup_time_ > kMaxInstanceLifetime) {   // 默认 4h
+    ARROW_LOG(INFO) << "Max instance lifetime reached, initiating graceful shutdown";
+    server->Shutdown();  // 触发 gRPC graceful shutdown，K8s 自动重建 Pod
+}
 ```
 
 效果：
@@ -1195,7 +1215,7 @@ Instance #2 被 K8s 杀掉
 |------|------|---------|--------|-----------|
 | P3-01 | Helm Chart（参数化多环境部署） | 新增 `helm/` | **HIGH** | — |
 | P3-02 | HPA 自动扩缩（CPU + memory + 自定义 metrics） | `k8s/hpa.yaml` | **HIGH** | RH-06 |
-| P3-03 | Catalog 并发 DDL 乐观锁（MinIO ETag 条件写入） | `catalog_manager.cpp` | **MEDIUM** | RH-05 |
+| P3-03 | ~~已合并至 P1-03~~ DDL 冲突可视化：重试计数 metrics + 冲突告警 | `catalog_manager.cpp`, Grafana | **MEDIUM** | RH-05 |
 | P3-04 | 实例定期轮替（maxLifetime + 优雅退出） | K8s 配置 + 应用逻辑 | **MEDIUM** | — |
 | P3-05 | 连接池（实例内 DuckDB Connection Pool） | `duckdb_server.cpp` | **MEDIUM** | — |
 | P3-06 | 锁优化（shared_mutex） | `duckdb_server.cpp` | **MEDIUM** | — |
@@ -1711,3 +1731,17 @@ spec:
 | 编号 | 严重度 | 问题 | v2.12 修复 |
 |------|--------|------|----------|
 | V212-01 | HIGH | 预验证 `rollback_guard` 生命周期跨越 CAS 和本地 ReconcileLocal，事务回滚过晚 | 将预验证（`validate_conn` + `BEGIN` + `guard` + `ReconcileCore`）包裹在独立 `{}` 作用域内，guard 在 `}` 处析构完成 ROLLBACK，再进入步骤 4 CAS |
+
+### 附录 N：v2.13 十四次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.13 修复 |
+|------|--------|------|----------|
+| V213-01 | HIGH | 404 bootstrap 成功分支假设"本地一定空"，运行中 catalog 被删时本地残留旧 VIEW | 成功分支执行 `ReconcileLocal(empty_catalog)` 清理可能残留的旧 VIEW，不再假设本地为空 |
+| V213-02 | HIGH | `IsReady()` 共享字段（4 个 bool/时间戳）在同步线程写、HTTP 线程读，无原子/锁保护 | 4 个字段声明为 `std::atomic`（布尔 + `time_point`），`catalog_mutex_` 仅保护 `local_catalog_` |
+| V213-03 | MEDIUM | 404→412 和 bootstrap reconcile 失败分支缺少阈值降级和错误日志（与主分支不一致） | 两处失败分支均加 `ARROW_LOG(ERROR)` + `consecutive_failures >= kMaxConsecutiveFailures → mark_not_ready_` |
+| V213-04 | MEDIUM | `DoGetStatement` TTL 仅依赖后台清理线程，消费路径不做到期判定 | 消费路径加 `now() - created_at > kStatementCacheTTL` 检查，到期直接 erase + 返回 KeyError |
+| V213-05 | MEDIUM | 预验证 `rollback_guard` 回调未做异常吞并，析构期二次异常可致进程终止 | 回调标记 `noexcept`，内部 `try/catch(...){}` 吞并回滚异常 |
+| V213-06 | MEDIUM | 4.5 节 exec livenessProbe 示例与 RH-07 结论冲突 | 改为应用层 `kMaxInstanceLifetime` 自退出 + `server->Shutdown()`，移除 exec probe |
+| V213-07 | MEDIUM | P3-03 与 P1-03 职责重叠（CAS 乐观锁已在 Phase 1） | P3-03 改为"DDL 冲突可视化：重试计数 metrics + 告警"，标注 CAS 基础已合并至 P1-03 |
+| V213-08 | MEDIUM | 审核状态"可进入实现阶段"与 Q9 等关键前提待确认并存 | 审核状态改为"架构已收敛，需先验证 Q9 后启动 Phase 1" |
+| V213-09 | LOW | 章节编号重复（两个 `1.3`） | 重新编号为 1.3→1.4→1.5 |

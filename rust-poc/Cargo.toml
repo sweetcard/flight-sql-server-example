@@ -1,0 +1,36 @@
+[package]
+name = "flight-sql-poc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84.1"
+
+[[bin]]
+name = "poc-server"
+path = "src/server.rs"
+
+[dependencies]
+# Arrow ecosystem (all 56.x — compatible with duckdb 1.4.4)
+arrow = { version = "56", features = ["ipc"] }
+arrow-flight = { version = "56", features = ["flight-sql"] }
+arrow-schema = "56"
+arrow-array = "56"
+
+# DuckDB 1.4.4 (depends on arrow ^56, version-aligned)
+duckdb = { version = "1.4.4", features = ["bundled"] }
+
+# gRPC server (0.13 — matches arrow-flight 56.x's tonic dependency)
+tonic = "0.13"
+tonic-health = "0.13"
+prost = "0.13"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+
+# Auth
+jsonwebtoken = "9"
+serde = { version = "1", features = ["derive"] }
+
+# Utilities
+uuid = { version = "1", features = ["v4"] }
+dashmap = "6"

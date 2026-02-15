@@ -1,9 +1,12 @@
 # Flight SQL Server — Rust 移植可行性评估与实施方案
 
-> **状态:** 待审核
+> **状态:** Phase 0 PoC 已通过 (2026-02-15)，待审核后进入 Phase 1
 > **日期:** 2026-02-15
 > **范围:** 将 C++ Flight SQL Server (DuckDB 后端) 完整移植到 Rust
 > **预估工作量:** ~22 个工作日 (约 4.5 人周)
+>
+> **Phase 0 PoC 结果:** 7/7 测试全部通过。Arrow 版本完全兼容 (无需 IPC 桥接)，
+> 核心数据路径 DuckDB → FlightDataEncoder → gRPC → ADBC 端到端验证成功。
 
 ---
 
@@ -244,10 +247,10 @@ Rust 统一使用 `Result<T, E>` + `?` 算符：
 |---------|------|------|
 | FlightSqlService trait | 成熟 | 46 方法，production-ready |
 | duckdb-rs Arrow 集成 | 成熟 | 原生 `query_arrow()` 返回 RecordBatch |
-| JWT 认证 | 成熟 | `jsonwebtoken` 10.x，完整算法支持 |
+| JWT 认证 | 成熟 | `jsonwebtoken` 9.x/10.x，完整算法支持 |
 | TLS/mTLS | 成熟 | `tonic` 原生支持，API 简洁 |
 | 参考实现 | 存在 | DataFusion Flight SQL Server, InfluxDB 3 |
-| Arrow 版本对齐 | 有风险 | 但有明确解决路径 (IPC 桥接) |
+| Arrow 版本对齐 | **已验证** | duckdb 1.4.4 (arrow ^56) + arrow-flight 56.x **完全兼容** |
 
 **核心依据:**
 - InfluxDB 3 (GA 2025-04) 已证明 Rust Flight SQL server 在生产环境的可行性
@@ -279,27 +282,26 @@ Rust 统一使用 `Result<T, E>` + `?` 算符：
 
 ```toml
 [dependencies]
-# Arrow Flight SQL
-arrow = { version = "57", features = ["ipc"] }
-arrow-flight = { version = "57", features = ["flight-sql"] }
-arrow-schema = "57"
-arrow-array = "57"
-arrow-cast = "57"
+# Arrow ecosystem (56.x — aligned with duckdb 1.4.4's arrow ^56 dependency)
+arrow = { version = "56", features = ["ipc"] }
+arrow-flight = { version = "56", features = ["flight-sql"] }
+arrow-schema = "56"
+arrow-array = "56"
 
-# gRPC
-tonic = { version = "0.14", features = ["tls-ring"] }
-tonic-health = "0.14"
+# gRPC (0.13 — matches arrow-flight 56.x's tonic dependency)
+tonic = "0.13"
+tonic-health = "0.13"
 prost = "0.13"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 
-# DuckDB
-duckdb = { version = "1.4.4", features = ["bundled", "vtab-arrow"] }
+# DuckDB (1.4.4 depends on arrow ^56 — version-aligned with arrow-flight)
+duckdb = { version = "1.4.4", features = ["bundled"] }
 
 # Auth
-jsonwebtoken = "10"
+jsonwebtoken = "9"
 subtle = "2"               # 常量时间比较
 
 # CLI & Config
@@ -746,7 +748,7 @@ jobs:
 
 | # | 风险 | 影响 | 概率 | 缓解策略 |
 |---|------|------|------|---------|
-| R1 | Arrow 版本不对齐 (duckdb ~53.x vs arrow-flight 57.x) | 高 | 中 | Phase 0 做 PoC 验证，IPC 桥接作为备选方案 |
+| R1 | ~~Arrow 版本不对齐~~ **已消除** | ~~高~~ | ~~中~~ | **PoC 验证通过**: duckdb 1.4.4 (arrow ^56) + arrow-flight 56.x 完全兼容，零拷贝，无需 IPC 桥接 |
 | R2 | duckdb-rs 缺少某些 DuckDB C API 功能 | 中 | 低 | 可通过 FFI (`libduckdb-sys`) 直接调用 C API |
 | R3 | tonic 中间件模型与 C++ gRPC 中间件差异 | 中 | 低 | tonic 支持 interceptor + tower layer，能力等价 |
 | R4 | 性能回归 (Rust vs C++) | 中 | 极低 | Phase 6 做 criterion 基准对比，瓶颈在 DuckDB 引擎层 |

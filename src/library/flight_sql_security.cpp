@@ -103,9 +103,17 @@ namespace arrow {
                                                  std::string &password) {
             std::string encoded_credentials =
                     FindKeyValPrefixInCallHeaders(incoming_headers, kAuthHeader, kBasicPrefix);
-            std::stringstream decoded_stream(arrow::util::base64_decode(encoded_credentials));
-            std::getline(decoded_stream, username, ':');
-            std::getline(decoded_stream, password, ':');
+            std::string decoded = arrow::util::base64_decode(encoded_credentials);
+            // RFC 7617: credentials = user-id ":" password
+            // user-id must not contain ':', but password may.
+            auto colon_pos = decoded.find(':');
+            if (colon_pos != std::string::npos) {
+                username = decoded.substr(0, colon_pos);
+                password = decoded.substr(colon_pos + 1);
+            } else {
+                username = decoded;
+                password.clear();
+            }
         }
 
         // ----------------------------------------

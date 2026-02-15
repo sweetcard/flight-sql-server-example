@@ -208,11 +208,12 @@ namespace arrow {
 
                     // Read parameter values from a Flight stream into a local vector.
                     // Decoupled from statement mutation to allow lock-protected assignment.
-                    // Only single-row parameter sets are supported; multi-row batches are
-                    // rejected with a clear error rather than silently flattened.
+                    // Only a single parameter row is supported across the entire stream;
+                    // multi-row batches or multiple single-row batches are rejected.
                     arrow::Result<duckdb::vector<duckdb::Value>>
                     ReadParametersFromStream(FlightMessageReader *reader) {
                         duckdb::vector<duckdb::Value> params;
+                        bool has_row = false;
                         while (true) {
                             ARROW_ASSIGN_OR_RAISE(FlightStreamChunk chunk, reader->Next())
                             const std::shared_ptr<RecordBatch> &record_batch = chunk.data;
@@ -221,17 +222,17 @@ namespace arrow {
                             const int64_t num_rows = record_batch->num_rows();
                             const int &num_columns = record_batch->num_columns();
 
-                            if (num_rows > 1) {
+                            if (num_rows > 1 || (num_rows == 1 && has_row)) {
                                 return Status::Invalid(
-                                    "Batch parameter binding supports only single-row parameter sets, "
-                                    "but received ", num_rows, " rows");
+                                    "Parameter binding supports only a single row of parameters "
+                                    "across the entire stream");
                             }
 
-                            for (int row_index = 0; row_index < num_rows; ++row_index) {
+                            if (num_rows == 1) {
+                                has_row = true;
                                 for (int column_index = 0; column_index < num_columns; ++column_index) {
                                     const std::shared_ptr<Array> &column = record_batch->column(column_index);
-                                    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<Scalar> scalar, column->GetScalar(row_index))
-
+                                    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<Scalar> scalar, column->GetScalar(0))
                                     params.push_back(ArrowScalarToDuckDBValue(scalar));
                                 }
                             }
@@ -679,10 +680,12 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                 }
                             }
                         }
-                        // Phase 2: Invalidate associated prepared statements and rollback outside global lock
+                        // Phase 2: Rollback and invalidate outside global lock.
+                        // Lock order: entry->mutex first, then prepared_statements_mutex_
+                        // (matches CreatePreparedStatement's lock order).
                         for (auto &[id, entry] : expired_txns) {
-                            InvalidatePreparedStatementsForTransaction(id);
                             std::unique_lock<std::mutex> txn_lock(entry->mutex);
+                            InvalidatePreparedStatementsForTransaction(id);
                             ARROW_LOG(WARNING) << "Expiring idle transaction: " << id;
                             (void)ExecuteSql(entry->connection, "ROLLBACK");
                         }
@@ -1242,10 +1245,15 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                             entry = it->second;
                             open_transactions_.erase(it);
                         }
-                        // Invalidate any prepared statements bound to this transaction
-                        InvalidatePreparedStatementsForTransaction(request.transaction_id);
-                        // Lock per-transaction mutex to wait for any in-flight operations
+                        // Lock per-transaction mutex to wait for any in-flight operations.
+                        // Must acquire txn lock BEFORE prepared_statements_mutex_ to match
+                        // the lock order in CreatePreparedStatement (which holds txn lock
+                        // via GetConnection, then acquires prepared_statements_mutex_).
                         std::unique_lock<std::mutex> txn_lock(entry->mutex);
+                        // Invalidate prepared statements bound to this transaction
+                        // (safe: txn already removed from open_transactions_, so no new
+                        // statements can be created against it via GetConnection).
+                        InvalidatePreparedStatementsForTransaction(request.transaction_id);
                         Status status;
                         if (request.action == ActionEndTransactionRequest::kCommit) {
                             status = ExecuteSql(entry->connection, "COMMIT");

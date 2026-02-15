@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.6 七次审核后修订）
+**最后更新：** 2026-02-15（v2.7 八次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 7 轮修订完成（v2.6），可进入实现阶段
+**审核状态：** 5 维专家审核 + 8 轮修订完成（v2.7），可进入实现阶段
 
 ---
 
@@ -335,11 +335,12 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
             // 2. 在内存中构建新 catalog（不碰本地 DuckDB）
             auto new_catalog = catalog.ApplyDDL(sql);
 
-            // 3. 预验证：在事务中试执行，然后 ROLLBACK（不实际改动本地）
+            // 3. 预验证：在事务中试执行核心 DDL，然后 ROLLBACK（不改动本地）
+            //    使用 ReconcileCore（无事务版本），外层自行管理事务边界
             //    （防止提交坏 catalog 导致全集群同步失败）
             auto validate_conn = CreateDedicatedConnection();
             validate_conn.Execute("BEGIN TRANSACTION");
-            auto validate_result = TryReconcile(validate_conn, new_catalog);
+            auto validate_result = ReconcileCore(validate_conn, new_catalog);
             validate_conn.Execute("ROLLBACK");  // 无论成功失败都回滚
             if (!validate_result.ok()) {
                 return Status::Invalid("DDL 预验证失败: ",
@@ -378,7 +379,7 @@ arrow::Result<int64_t> DoPutCommandStatementUpdate(...) {
 ```
 
 > **三阶段安全保证**：
-> 1. **预验证**（步骤 3）：在独立连接上 `BEGIN TRANSACTION` → reconcile 新 catalog → `ROLLBACK`。事务包裹确保 dry-run 不改动本地 DuckDB 状态。验证通过只证明 SQL 语法和引用合法，ROLLBACK 后本地无残留。预验证失败 → 不提交，直接返回错误。
+> 1. **预验证**（步骤 3）：在独立连接上 `BEGIN TRANSACTION` → `ReconcileCore()`（无事务版本）→ `ROLLBACK`。由外层管理事务边界，避免与 `ReconcileLocal` 内部事务嵌套。ROLLBACK 后本地无残留。预验证失败 → 不提交，直接返回错误。
 > 2. **CAS 提交**（步骤 4）：预验证通过才写入 MinIO。CAS 确保并发安全。
 > 3. **降级语义**（步骤 5）：如果提交后本地 reconcile 意外失败（极低概率——预验证已通过），不回滚全局 catalog（它是正确的），而是将本实例标记为 `mark_not_ready_`，`IsReady()` 返回 false，K8s readinessProbe 将该实例从 Service Endpoints 摘除。同步线程下一轮会重新 reconcile，成功后清除 `mark_not_ready_`。其他实例不受影响。
 >
@@ -434,33 +435,37 @@ std::string QuoteIdentifier(const std::string& name) {
     return "\"" + escaped + "\"";
 }
 
-// 将本地 DuckDB 的 VIEW 集合与 catalog 快照完全对齐（事务化）
+// 核心 reconcile 逻辑（无事务管理，由调用方控制事务边界）
+// 预验证和正式 reconcile 共用此函数，避免逻辑分叉
+Status ReconcileCore(Connection& conn, const Catalog& catalog) {
+    // 1. 获取本地当前所有 VIEW
+    auto local_views = QueryLocalViews(conn);
+
+    // 2. 遍历 catalog 快照：CREATE OR REPLACE 所有 VIEW
+    //    VIEW 名使用 QuoteIdentifier 安全引用（防止关键字冲突 / SQL 注入）
+    for (auto& [name, def] : catalog.views) {
+        conn.Execute("CREATE OR REPLACE VIEW " + QuoteIdentifier(name)
+                     + " AS " + def.sql);
+    }
+
+    // 3. 删除 catalog 中不存在的 VIEW（传播 DROP VIEW 语义）
+    for (auto& [name, _] : local_views) {
+        if (catalog.views.find(name) == catalog.views.end()) {
+            conn.Execute("DROP VIEW IF EXISTS " + QuoteIdentifier(name));
+        }
+    }
+    return Status::OK();
+}
+
+// 事务化 reconcile：包裹 BEGIN/COMMIT，失败 ROLLBACK（DDL 步骤 5 和同步线程使用）
 Status ReconcileLocal(Connection& conn, const Catalog& catalog) {
-    // 事务包裹：全量 reconcile 原子生效，失败则 ROLLBACK（无半更新状态）
     conn.Execute("BEGIN TRANSACTION");
-
     try {
-        // 1. 获取本地当前所有 VIEW
-        auto local_views = QueryLocalViews(conn);
-
-        // 2. 遍历 catalog 快照：CREATE OR REPLACE 所有 VIEW
-        //    VIEW 名使用 QuoteIdentifier 安全引用（防止关键字冲突 / SQL 注入）
-        for (auto& [name, def] : catalog.views) {
-            conn.Execute("CREATE OR REPLACE VIEW " + QuoteIdentifier(name)
-                         + " AS " + def.sql);
-        }
-
-        // 3. 删除 catalog 中不存在的 VIEW（传播 DROP VIEW 语义）
-        for (auto& [name, _] : local_views) {
-            if (catalog.views.find(name) == catalog.views.end()) {
-                conn.Execute("DROP VIEW IF EXISTS " + QuoteIdentifier(name));
-            }
-        }
-
+        ARROW_RETURN_NOT_OK(ReconcileCore(conn, catalog));
         conn.Execute("COMMIT");
         return Status::OK();
     } catch (const std::exception& e) {
-        conn.Execute("ROLLBACK");  // 回滚到 reconcile 前状态，无残留
+        conn.Execute("ROLLBACK");
         return Status::IOError("ReconcileLocal failed: ", e.what());
     }
 }
@@ -489,15 +494,25 @@ void CatalogSyncThread() {
 
             if (new_etag != last_etag) {
                 auto catalog = ReadCatalogFromMinIO();
+                Status rc;
                 {
                     std::lock_guard<std::mutex> lock(catalog_mutex_);
-                    ReconcileLocal(sync_connection, catalog);
-                    local_catalog_ = catalog;
-                    mark_not_ready_ = false;  // reconcile 成功，恢复就绪
+                    rc = ReconcileLocal(sync_connection, catalog);
+                    if (rc.ok()) {
+                        local_catalog_ = catalog;
+                        mark_not_ready_ = false;  // reconcile 成功，恢复就绪
+                    }
+                    // 失败时：不更新 local_catalog_、不清 mark_not_ready_、不更新 last_etag
+                    // 下一轮循环 ETag 仍不匹配，会重试 reconcile
                 }
-                last_etag = new_etag;
-                initial_sync_done_ = true;  // 首次同步完成标记
-                ARROW_LOG(INFO) << "Catalog synced to version " << catalog.version;
+                if (rc.ok()) {
+                    last_etag = new_etag;
+                    initial_sync_done_ = true;  // 首次同步完成标记
+                    ARROW_LOG(INFO) << "Catalog synced to version " << catalog.version;
+                } else {
+                    ARROW_LOG(ERROR) << "Catalog reconcile failed: " << rc.message()
+                                     << " — will retry next cycle";
+                }
             }
             last_sync_time_ = now();
         } catch (const std::exception& e) {
@@ -1272,7 +1287,7 @@ spec:
           # [RC-06] readinessProbe 检查 catalog 已加载
           readinessProbe:
             httpGet:
-              path: /ready    # 内部检查: initial_sync_done_ && sync_thread_alive
+              path: /ready    # 内部检查: sync_alive && initial_sync_done_ && !mark_not_ready_ && 心跳<60s
               port: health
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -1579,3 +1594,11 @@ spec:
 |------|--------|------|----------|
 | V26-01 | HIGH | `statement_cache_` 无 TTL/容量/一次性消费，内存增长与重放风险 | 4.3.1：一次性消费（erase after get）+ TTL 300s + 容量上限 10000 + 复用 CleanupExpiredResources 清理。P1-05 明确包含生命周期治理 |
 | V26-02 | MEDIUM | 票据防伪 A/B 二选一表述导致实现分叉 | 4.3.1：确定方案 A（handle 映射）为唯一落地方案，方案 B（HMAC）降级为弃用备选。入口表和 P1-05 统一为 handle 映射 |
+
+### 附录 H：v2.7 八次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.7 修复 |
+|------|--------|------|----------|
+| V27-01 | CRITICAL | 同步线程未检查 `ReconcileLocal` 返回 Status，失败时误标恢复 | 同步线程显式检查 Status：失败时不更新 `local_catalog_`/`last_etag`/`mark_not_ready_`，下一轮自动重试 |
+| V27-02 | HIGH | 预验证外层 BEGIN/ROLLBACK 与 `ReconcileLocal` 内层事务嵌套冲突 | 拆分为 `ReconcileCore`（纯 DDL，无事务）+ `ReconcileLocal`（包裹 BEGIN/COMMIT）。预验证调用 `ReconcileCore`，外层自行管理事务 |
+| V27-03 | MEDIUM | YAML readiness 注释不完整（缺 `!mark_not_ready_` 和心跳条件） | 注释更新为完整的 4 条件：`sync_alive && initial_sync_done_ && !mark_not_ready_ && 心跳<60s` |

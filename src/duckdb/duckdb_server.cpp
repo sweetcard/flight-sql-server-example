@@ -397,7 +397,9 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                     class QueryTimeoutWatchdog {
                         struct TimeoutEntry {
                             std::chrono::steady_clock::time_point deadline;
-                            std::shared_ptr<duckdb::Connection> connection;
+                            // Keep only a weak reference so completed fast queries
+                            // can release per-request connections immediately.
+                            std::weak_ptr<duckdb::Connection> connection;
                             std::shared_ptr<std::atomic<bool>> done_flag;
                             bool operator>(const TimeoutEntry &other) const {
                                 return deadline > other.deadline;
@@ -431,10 +433,12 @@ WHERE constraint_type = 'FOREIGN KEY') WHERE )";
                                     auto entry = queue_.top();
                                     queue_.pop();
                                     if (!entry.done_flag->load(std::memory_order_relaxed)) {
-                                        lock.unlock();
-                                        ARROW_LOG(WARNING) << "Query timeout exceeded, interrupting";
-                                        entry.connection->Interrupt();
-                                        lock.lock();
+                                        if (auto conn = entry.connection.lock()) {
+                                            lock.unlock();
+                                            ARROW_LOG(WARNING) << "Query timeout exceeded, interrupting";
+                                            conn->Interrupt();
+                                            lock.lock();
+                                        }
                                     }
                                 }
                             }

@@ -91,7 +91,7 @@ namespace arrow {
 
             std::mutex rate_limit_mutex_;
             std::unordered_map<std::string, RateLimitEntry> rate_limits_;
-            size_t total_failures_in_window_ = 0;
+            std::deque<std::chrono::steady_clock::time_point> global_failed_attempts_;
             std::chrono::steady_clock::time_point global_lockout_until_{};
 
             static bool ConstantTimeCompare(const std::string &a, const std::string &b);

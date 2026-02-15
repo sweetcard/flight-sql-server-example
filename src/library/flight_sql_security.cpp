@@ -219,14 +219,19 @@ namespace arrow {
                                            << kLockoutSeconds << "s";
                     }
 
-                    // Update global failure counter
-                    ++total_failures_in_window_;
-                    if (total_failures_in_window_ >= kGlobalMaxFailedAttempts) {
+                    // Update global sliding window
+                    global_failed_attempts_.push_back(now);
+                    while (!global_failed_attempts_.empty() &&
+                           global_failed_attempts_.front() < window_start) {
+                        global_failed_attempts_.pop_front();
+                    }
+                    if (global_failed_attempts_.size() >= kGlobalMaxFailedAttempts) {
                         global_lockout_until_ = now + std::chrono::seconds(kGlobalLockoutSeconds);
                         ARROW_LOG(WARNING) << "Global login rate limit triggered ("
-                                           << total_failures_in_window_ << " failures), locking out all for "
+                                           << global_failed_attempts_.size() << " failures in "
+                                           << kRateLimitWindowSeconds << "s), locking out all for "
                                            << kGlobalLockoutSeconds << "s";
-                        total_failures_in_window_ = 0;
+                        global_failed_attempts_.clear();
                     }
 
                     // Prune stale peer entries when map grows too large

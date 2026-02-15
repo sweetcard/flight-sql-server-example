@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.10 十一次审核后修订）
+**最后更新：** 2026-02-15（v2.11 十二次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 11 轮修订完成（v2.10），可进入实现阶段
+**审核状态：** 5 维专家审核 + 12 轮修订完成（v2.11），可进入实现阶段
 
 ---
 
@@ -511,8 +511,11 @@ void CatalogSyncThread() {
                 auto bootstrap = WriteCatalogToMinIO(empty_catalog, /*If-None-Match:*/ "*");
                 if (bootstrap.ok()) {
                     // 本实例创建成功：空 catalog 无需 reconcile（本地已是空）
+                    // 持锁写入共享状态，与普通同步分支保持一致
+                    std::lock_guard<std::mutex> lock(catalog_mutex_);
                     last_etag = bootstrap.etag();
                     local_catalog_ = empty_catalog;
+                    mark_not_ready_ = false;
                     last_sync_time_ = now();
                     initial_sync_done_ = true;
                     consecutive_failures = 0;
@@ -523,6 +526,7 @@ void CatalogSyncThread() {
                     auto rc = ReconcileLocal(sync_connection, catalog);
                     if (rc.ok()) {
                         local_catalog_ = catalog;
+                        mark_not_ready_ = false;  // 恢复就绪（与普通同步一致）
                         last_etag = fetched_etag;
                         last_sync_time_ = now();
                         initial_sync_done_ = true;
@@ -556,7 +560,7 @@ void CatalogSyncThread() {
                     }
                 }
                 if (rc.ok()) {
-                    last_etag = new_etag;
+                    last_etag = fetched_etag;  // 用实际 GET 的 ETag，避免 HEAD/GET 间并发更新引入多余 reconcile
                     last_sync_time_ = now();  // 仅成功时刷新心跳
                     initial_sync_done_ = true;
                     ARROW_LOG(INFO) << "Catalog synced to version " << catalog.version;
@@ -1693,3 +1697,11 @@ spec:
 | V210-01 | HIGH | 404 bootstrap 不论成功/412/失败都设 `initial_sync_done_=true`，提前就绪 | 按结果分支：成功→就绪；412→GET+reconcile 成功才就绪；其他错误→计入 `consecutive_failures`，保持 not-ready |
 | V210-02 | MEDIUM | `ReconcileLocal` 的 `BEGIN TRANSACTION` 在 `try` 块外，抛异常绕过错误处理 | `BEGIN` 移入 `try`，catch 中 best-effort `ROLLBACK`（内层再 `try/catch` 吞异常） |
 | V210-03 | MEDIUM | 附录 A RC-06 仍写 `initial_sync_done_` 标志，与正文 4 条件不一致 | 更新为"4 条件 `IsReady()`"一致表述 |
+
+### 附录 L：v2.11 十二次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.11 修复 |
+|------|--------|------|----------|
+| V211-01 | MEDIUM | 404 bootstrap 成功分支写入 `local_catalog_` 等共享状态未持锁，与普通同步分支不一致 | 成功分支加 `std::lock_guard<std::mutex> lock(catalog_mutex_)` 保护共享状态写入 |
+| V211-02 | MEDIUM | 404→412→GET+reconcile 成功后未清 `mark_not_ready_`，降级恢复路径不完整 | 412 成功分支加 `mark_not_ready_ = false`；bootstrap 成功分支同步加入（与普通同步一致） |
+| V211-03 | LOW | 普通同步成功后 `last_etag = new_etag`（HEAD 的值），与实际 GET 的 `fetched_etag` 不一致 | 改为 `last_etag = fetched_etag`，锚定实际应用的快照版本 |

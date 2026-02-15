@@ -1,11 +1,11 @@
 # Flight SQL Server 生产级升级方案 v2：无状态计算架构
 
 **创建日期：** 2026-02-14
-**最后更新：** 2026-02-15（v2.5 六次审核后修订）
+**最后更新：** 2026-02-15（v2.6 七次审核后修订）
 **基于分支：** `duckdb_v1.4.4_gizmosql_arrow23`
 **前置文档：** `docs/production-upgrade-plan.md`（通用分析，保留作为参考）
 **目标场景：** Parquet on MinIO + DuckDB 无状态计算 + Flight SQL 协议接入
-**审核状态：** 5 维专家审核 + 6 轮修订完成（v2.5），可进入实现阶段
+**审核状态：** 5 维专家审核 + 7 轮修订完成（v2.6），可进入实现阶段
 
 ---
 
@@ -710,33 +710,53 @@ CREATE SECRET minio_secret (
 
 | 入口方法 | 触发场景 | 审计策略 |
 |---------|---------|---------|
-| `GetFlightInfoStatement` | 客户端发送 ad-hoc SELECT | **AST 审计** query，生成签名票据 |
-| `DoGetStatement` | 客户端用票据取数据 | **验签兜底**：校验 HMAC，拒绝伪造票据 |
+| `GetFlightInfoStatement` | 客户端发送 ad-hoc SELECT | **AST 审计** query → 存入 `statement_cache_` → ticket 仅携带 handle |
+| `DoGetStatement` | 客户端用票据取数据 | **handle 查找** + **角色校验兜底**：handle 无效或角色不匹配则拒绝 |
 | `DoPutCommandStatementUpdate` | 客户端发送 ad-hoc DDL/DML | **AST 审计** query |
 | `CreatePreparedStatement` | 客户端创建 Prepared Statement | **AST 审计** request.query |
 | `DoPutPreparedStatementUpdate` | 客户端执行 PS 的 UPDATE 语句 | 已在 CreatePS 时审计 |
 
-> **v2.5 修正：`DoGetStatement` 票据伪造风险**：当前实现中 `GetFlightInfoStatement` 将 SQL 明文编码到 ticket（`EncodeTransactionQuery`，`duckdb_server.cpp:565`），`DoGetStatement` 从 ticket 解码后直接执行（`duckdb_server.cpp:715`）。恶意客户端可伪造 ticket 内容，绕过 `GetFlightInfoStatement` 的审计。
+> **v2.6 定稿：`DoGetStatement` 票据防伪——服务端 handle 映射**
 >
-> **防御方案（二选一，推荐方案 A）**：
+> 当前实现中 `GetFlightInfoStatement` 将 SQL 明文编码到 ticket（`EncodeTransactionQuery`，`duckdb_server.cpp:565`），`DoGetStatement` 从 ticket 解码后直接执行（`duckdb_server.cpp:715`）。恶意客户端可伪造 ticket 内容，绕过审计。
 >
-> **方案 A（推荐）：服务端 handle 映射**——`GetFlightInfoStatement` 审计通过后，将 SQL 保存在服务端 map 中（key 为随机 UUID handle），ticket 仅携带 handle。`DoGetStatement` 用 handle 查找 SQL 执行。handle 不可猜测，客户端无法注入任意 SQL。
+> **落地方案：服务端 handle 映射**（原方案 A，v2.6 确定为唯一实现方案）
+>
+> `GetFlightInfoStatement` 审计通过后，将 SQL 保存在服务端 `statement_cache_`（key 为随机 UUID handle），ticket 仅携带 handle。`DoGetStatement` 用 handle 查找 SQL 执行。handle 不可猜测，客户端无法注入任意 SQL。
+>
 > ```cpp
 > // GetFlightInfoStatement 中（审计通过后）
 > auto handle = GenerateUUID();
-> statement_cache_[handle] = {sql, transaction_id, now()};
+> {
+>     std::lock_guard<std::mutex> lock(cache_mutex_);
+>     statement_cache_[handle] = {sql, transaction_id, role, now()};
+> }
 > auto ticket = Ticket{handle};  // ticket 不含 SQL 明文
 >
 > // DoGetStatement 中
+> std::lock_guard<std::mutex> lock(cache_mutex_);
 > auto it = statement_cache_.find(ticket.ticket);
-> if (it == statement_cache_.end()) return Status::KeyError("Invalid ticket");
-> auto& [sql, txn_id, created] = it->second;
-> // 直接执行（SQL 已在 GetFlightInfo 时审计过）
+> if (it == statement_cache_.end())
+>     return Status::KeyError("Invalid or expired ticket handle");
+> auto entry = std::move(it->second);
+> statement_cache_.erase(it);  // 一次性消费，防止重放
+>
+> // 角色校验兜底：验证当前请求的 JWT role 与创建时一致
+> if (current_role != entry.role)
+>     return Status::Unauthorized("Role mismatch");
+> // 执行 SQL（已在 GetFlightInfo 时审计过）
 > ```
 >
-> **方案 B：HMAC 签名**——保留 SQL-in-ticket 模式，但对 ticket 内容附加 HMAC 签名（用 JWT SECRET_KEY），`DoGetStatement` 先验签再执行。伪造 ticket 会因 HMAC 不匹配被拒绝。缺点：ticket 包含 SQL 明文（可被客户端读取）。
+> **`statement_cache_` 生命周期治理**（Phase 1 必须同步实现）：
 >
-> **无论哪种方案，`DoGetStatement` 入口都增加权限校验兜底**：验证当前用户的 JWT role 有权执行该类型 SQL（与 `GetFlightInfoStatement` 一致）。即使 handle/HMAC 有效，角色不匹配也拒绝。
+> | 策略 | 参数 | 说明 |
+> |------|------|------|
+> | **一次性消费** | — | `DoGetStatement` 取出后立即 `erase`，防止重放 |
+> | **TTL 过期** | `kStatementCacheTTL = 300s`（5 分钟） | 超时未消费的条目由清理线程回收 |
+> | **容量上限** | `kMaxStatementCache = 10000` | 超限时拒绝新 `GetFlightInfoStatement`（返回 503），防止内存无限增长 |
+> | **后台清理** | 复用现有 `CleanupExpiredResources()` 循环 | 与 PS TTL、事务 TTL 共用清理线程，每 5s 扫描 |
+>
+> > **弃用方案 B（HMAC 签名）**：保留 SQL-in-ticket 模式并附加 HMAC 签名。缺点：(1) ticket 含 SQL 明文（可被客户端读取/分析）；(2) 无法实现一次性消费语义（无服务端状态则无法标记已用）；(3) 长 SQL 导致 ticket 体积膨胀。仅作为无法维护服务端状态时的降级选项。
 
 ```
 用户 SQL 请求（ad-hoc 或 PreparedStatement 创建）
@@ -1055,7 +1075,7 @@ Instance #2 被 K8s 杀掉
 | P1-02 | MinIO/S3 连接配置：DuckDB Secret Manager + 环境变量替换 | `flight_sql_library.cpp` | **CRITICAL** | RC-05, RH-03 |
 | P1-03 | Catalog-first DDL：CAS 写入 catalog.json + ETag 条件写入 | `duckdb_server.cpp`, 新增 `catalog_manager.cpp` | **CRITICAL** | RC-02, RC-03 |
 | P1-04 | Catalog 同步线程（独立 Connection + ETag 轮询 + reconcile + watchdog） | 新增 `catalog_manager.cpp` | **CRITICAL** | RC-06, RC-07, RH-13 |
-| P1-05 | SQL 审计层：AST 白名单 + 多语句逐条审计 + 票据防伪（handle 映射或 HMAC） | `duckdb_server.cpp`, 新增 `sql_audit.cpp` | **CRITICAL** | RC-04, RC-05 |
+| P1-05 | SQL 审计层：AST 白名单 + 多语句逐条审计 + 票据 handle 映射（含 TTL/容量/一次性消费） | `duckdb_server.cpp`, 新增 `sql_audit.cpp` | **CRITICAL** | RC-04, RC-05 |
 | P1-06 | 双用户认证 + JWT role claim（query/admin 独立密码） | `flight_sql_security.cpp`, `duckdb_server.cpp` | **CRITICAL** | RH-10 |
 | P1-07 | HTTP 健康检查端点（`/healthz` + `/ready` 基于 `initial_sync_done`） | 新增 `health_check.cpp`, K8s YAML | **HIGH** | RH-07, RC-06 |
 | P1-08 | K8s Deployment + Service + PDB（反亲和 + 拓扑分散 + startupProbe） | 新增 `k8s/` | **HIGH** | RH-08, RH-09 |
@@ -1552,3 +1572,10 @@ spec:
 | V25-01 | CRITICAL | `DoGetStatement` 票据含 SQL 明文，客户端可伪造绕过审计 | 4.3.1：推荐方案 A（服务端 handle 映射，ticket 不含 SQL），备选方案 B（HMAC 签名）。两种方案均在 `DoGetStatement` 增加角色校验兜底。P1-05 增加票据防伪任务 |
 | V25-02 | HIGH | `ReconcileLocal` 逐条执行无事务包裹，失败时本地 catalog 半更新 | 4.1.3：ReconcileLocal 用 `BEGIN`/`COMMIT` 事务包裹，失败 `ROLLBACK`，返回 Status 供调用方判断 |
 | V25-03 | MEDIUM | RH-08 HIGH 表仍写 `minAvailable: 1`（应为 2） | 〇节 HIGH 表：修正为 `minAvailable: 2` |
+
+### 附录 G：v2.6 七次审核修复项
+
+| 编号 | 严重度 | 问题 | v2.6 修复 |
+|------|--------|------|----------|
+| V26-01 | HIGH | `statement_cache_` 无 TTL/容量/一次性消费，内存增长与重放风险 | 4.3.1：一次性消费（erase after get）+ TTL 300s + 容量上限 10000 + 复用 CleanupExpiredResources 清理。P1-05 明确包含生命周期治理 |
+| V26-02 | MEDIUM | 票据防伪 A/B 二选一表述导致实现分叉 | 4.3.1：确定方案 A（handle 映射）为唯一落地方案，方案 B（HMAC）降级为弃用备选。入口表和 P1-05 统一为 handle 映射 |

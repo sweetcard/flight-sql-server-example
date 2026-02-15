@@ -8,6 +8,10 @@ rust-version = "1.84.1"
 name = "poc-server"
 path = "src/server.rs"
 
+[[bin]]
+name = "poc-phase0-verify"
+path = "src/phase0_verify.rs"
+
 [dependencies]
 # Arrow ecosystem (all 56.x — compatible with duckdb 1.4.4)
 arrow = { version = "56", features = ["ipc"] }
@@ -19,9 +23,15 @@ arrow-array = "56"
 duckdb = { version = "1.4.4", features = ["bundled"] }
 
 # gRPC server (0.13 — matches arrow-flight 56.x's tonic dependency)
-tonic = "0.13"
+tonic = { version = "0.13", features = ["tls-ring"] }
 tonic-health = "0.13"
 prost = "0.13"
+
+# Tower middleware (for auth layer)
+tower = { version = "0.5", features = ["util"] }
+http = "1"
+hyper = "1"
+base64 = "0.22"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

@@ -839,6 +839,7 @@ dependencies = [
  "prost",
  "serde",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tonic-health",
  "tower",

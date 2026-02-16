@@ -12,8 +12,15 @@ use auth::{AuthConfig, AuthLayer};
 use backend::DuckDBFlightSqlServer;
 use config::ServerConfig;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("flight-sql")
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = ServerConfig::parse();
 
     // Initialize tracing

@@ -27,10 +27,11 @@ use dashmap::DashMap;
 use arrow_flight::FlightData;
 use duckdb::Connection;
 use futures::stream;
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::sync::OwnedMutexGuard;
 use once_cell::sync::Lazy;
 use prost::Message;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 // ---- SqlInfo: advertise server capabilities ----
@@ -354,15 +355,104 @@ impl DuckDBFlightSqlServer {
         }
     }
 
-    /// Execute a query on a transaction connection, returning the guard for TransactionLockedStream.
-    async fn execute_query_txn_locked(
+    /// Execute a query on the default connection with channel-based streaming.
+    /// Instead of collecting all RecordBatches into memory, batches are streamed
+    /// through an mpsc channel (buffer=8), reducing peak memory for large results.
+    /// Only used for non-transactional queries in DoGet paths.
+    async fn execute_query_streaming(
+        &self,
+        sql: &str,
+        params: &[RecordBatch],
+    ) -> Result<(Arc<Schema>, ReceiverStream<RecordBatch>), Status> {
+        if self.print_queries {
+            tracing::info!("[Query/Stream] {}", sql);
+        }
+
+        let db = self.db.clone();
+        let sql = sql.to_string();
+        let params = params.to_vec();
+
+        let (schema_tx, schema_rx) =
+            tokio::sync::oneshot::channel::<Result<Arc<Schema>, String>>();
+        let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<RecordBatch>(8);
+
+        tokio::task::spawn_blocking(move || {
+            let conn = match db.lock() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = schema_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = schema_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+
+            let result = if params.is_empty() {
+                match stmt.query_arrow([]) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = schema_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                }
+            } else {
+                match arrow_params_to_duckdb_values(&params) {
+                    Ok(values) => {
+                        let refs: Vec<&dyn duckdb::ToSql> =
+                            values.iter().map(|v| v as &dyn duckdb::ToSql).collect();
+                        match stmt.query_arrow(refs.as_slice()) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = schema_tx.send(Err(e.to_string()));
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = schema_tx.send(Err(e));
+                        return;
+                    }
+                }
+            };
+
+            let schema = result.get_schema();
+            if schema_tx.send(Ok(schema)).is_err() {
+                return; // receiver dropped
+            }
+
+            for batch in result {
+                if batch_tx.blocking_send(batch).is_err() {
+                    break; // receiver dropped (client disconnected)
+                }
+            }
+        });
+
+        let schema = schema_rx
+            .await
+            .map_err(|_| Status::internal("Query streaming failed: channel closed"))?
+            .map_err(Status::internal)?;
+
+        Ok((schema, ReceiverStream::new(batch_rx)))
+    }
+
+    /// Execute a query on a transaction connection with channel-based streaming.
+    /// The OwnedMutexGuard is held inside spawn_blocking during DuckDB iteration,
+    /// then released when all batches are sent to the channel. Data continues
+    /// flowing to the client through the channel independently.
+    async fn execute_query_streaming_txn(
         &self,
         sql: &str,
         txn_id: &[u8],
         params: &[RecordBatch],
-    ) -> Result<(Arc<Schema>, Vec<RecordBatch>, OwnedMutexGuard<Connection>), Status> {
+    ) -> Result<(Arc<Schema>, ReceiverStream<RecordBatch>), Status> {
         if self.print_queries {
-            tracing::info!("[Query] {}", sql);
+            tracing::info!("[Query/Stream] {}", sql);
         }
 
         let entry = self
@@ -373,15 +463,66 @@ impl DuckDBFlightSqlServer {
         let sql = sql.to_string();
         let params = params.to_vec();
 
-        let (result, guard) = tokio::task::spawn_blocking(move || {
-            let r = execute_query_impl(&*guard, &sql, &params);
-            (r, guard)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("Task join error: {e}")))?;
+        let (schema_tx, schema_rx) =
+            tokio::sync::oneshot::channel::<Result<Arc<Schema>, String>>();
+        let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<RecordBatch>(8);
 
-        let (schema, batches) = result.map_err(Status::internal)?;
-        Ok((schema, batches, guard))
+        tokio::task::spawn_blocking(move || {
+            let mut stmt = match guard.prepare(&sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = schema_tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+
+            let result = if params.is_empty() {
+                match stmt.query_arrow([]) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = schema_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                }
+            } else {
+                match arrow_params_to_duckdb_values(&params) {
+                    Ok(values) => {
+                        let refs: Vec<&dyn duckdb::ToSql> =
+                            values.iter().map(|v| v as &dyn duckdb::ToSql).collect();
+                        match stmt.query_arrow(refs.as_slice()) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = schema_tx.send(Err(e.to_string()));
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = schema_tx.send(Err(e));
+                        return;
+                    }
+                }
+            };
+
+            let schema = result.get_schema();
+            if schema_tx.send(Ok(schema)).is_err() {
+                return; // receiver dropped
+            }
+
+            for batch in result {
+                if batch_tx.blocking_send(batch).is_err() {
+                    break; // receiver dropped (client disconnected)
+                }
+            }
+            // guard (OwnedMutexGuard) drops here — connection available for COMMIT/ROLLBACK
+        });
+
+        let schema = schema_rx
+            .await
+            .map_err(|_| Status::internal("Query streaming failed: channel closed"))?
+            .map_err(Status::internal)?;
+
+        Ok((schema, ReceiverStream::new(batch_rx)))
     }
 
     /// Execute a metadata query with direct DuckDB Value parameters (no Arrow RecordBatch overhead).
@@ -1023,12 +1164,29 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         let ticket_handle = uuid::Uuid::new_v4().to_string();
 
         let schema = if let Some(ref tid) = txn_id {
-            // Transactional: execute on the transaction connection (needed for temp table visibility).
-            // Cache results so DoGet doesn't re-execute (avoids double-execution of DML).
-            let (schema, batches) = self.execute_query_on(&sql, Some(tid.clone()), &[]).await?;
-            self.results_cache
-                .insert(ticket_handle.as_bytes().to_vec(), (schema.clone(), batches));
-            schema
+            // Transactional: try prepare-only first (fast, no execution, no caching).
+            // This allows DoGet to stream results via channel instead of serving from cache.
+            // Falls back to execute+cache for temp tables not visible from C API connection.
+            let shared_db = self.shared_db.clone();
+            let sql_clone = sql.clone();
+            let prepare_result = tokio::task::spawn_blocking(move || {
+                get_prepared_schemas(shared_db.raw(), &sql_clone)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("Task join error: {e}")))?;
+
+            match prepare_result {
+                Ok((schema, _param_schema)) => schema, // No caching — DoGet will stream
+                Err(_) => {
+                    // Prepare failed (temp table not visible from C API connection).
+                    // Fall back to executing on txn connection and caching.
+                    let (schema, batches) =
+                        self.execute_query_on(&sql, Some(tid.clone()), &[]).await?;
+                    self.results_cache
+                        .insert(ticket_handle.as_bytes().to_vec(), (schema.clone(), batches));
+                    schema
+                }
+            }
         } else {
             // Non-transactional: use prepare-only to get schema (avoids DML side effects)
             let shared_db = self.shared_db.clone();
@@ -1120,31 +1278,25 @@ impl FlightSqlService for DuckDBFlightSqlServer {
             }
         }
 
-        // No cache hit: execute the query
+        // No cache hit: execute the query with channel-based streaming
         if let Some(tid) = &txn_id {
-            let (schema, batches, guard) =
-                self.execute_query_txn_locked(&sql, tid, &[]).await?;
+            let (schema, batch_stream) =
+                self.execute_query_streaming_txn(&sql, tid, &[]).await?;
 
-            let batch_stream = stream::iter(batches.into_iter().map(Ok));
             let flight_data_stream = FlightDataEncoderBuilder::new()
                 .with_schema(schema)
-                .build(batch_stream)
+                .build(batch_stream.map(Ok))
                 .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
-            let locked_stream = TransactionLockedStream {
-                inner: Box::pin(flight_data_stream),
-                _guard: guard,
-            };
             Ok(Response::new(
-                Box::pin(locked_stream) as <Self as FlightService>::DoGetStream
+                Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
             ))
         } else {
-            let (schema, batches) = self.execute_query(&sql).await?;
+            let (schema, batch_stream) = self.execute_query_streaming(&sql, &[]).await?;
 
-            let batch_stream = stream::iter(batches.into_iter().map(Ok));
             let flight_data_stream = FlightDataEncoderBuilder::new()
                 .with_schema(schema)
-                .build(batch_stream)
+                .build(batch_stream.map(Ok))
                 .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
             Ok(Response::new(
@@ -1314,30 +1466,24 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         };
 
         if let Some(tid) = &txn_id {
-            // Transaction query: hold lock through stream lifetime
-            let (schema, batches, guard) =
-                self.execute_query_txn_locked(&sql, tid, &params).await?;
+            // Transaction query: stream via channel (guard held in spawn_blocking)
+            let (schema, batch_stream) =
+                self.execute_query_streaming_txn(&sql, tid, &params).await?;
 
-            let batch_stream = stream::iter(batches.into_iter().map(Ok));
             let flight_data_stream = FlightDataEncoderBuilder::new()
                 .with_schema(schema)
-                .build(batch_stream)
+                .build(batch_stream.map(Ok))
                 .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
-            let locked_stream = TransactionLockedStream {
-                inner: Box::pin(flight_data_stream),
-                _guard: guard,
-            };
             Ok(Response::new(
-                Box::pin(locked_stream) as <Self as FlightService>::DoGetStream
+                Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
             ))
         } else {
-            let (schema, batches) = self.execute_query_on(&sql, None, &params).await?;
+            let (schema, batch_stream) = self.execute_query_streaming(&sql, &params).await?;
 
-            let batch_stream = stream::iter(batches.into_iter().map(Ok));
             let flight_data_stream = FlightDataEncoderBuilder::new()
                 .with_schema(schema)
-                .build(batch_stream)
+                .build(batch_stream.map(Ok))
                 .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
             Ok(Response::new(

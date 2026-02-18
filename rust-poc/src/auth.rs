@@ -744,4 +744,203 @@ mod tests {
 
         assert!(config.keys_previous.is_none());
     }
+
+    // ---- Security: JWT tampering vectors ----
+
+    #[test]
+    fn test_jwt_tamper_payload() {
+        let config = test_config();
+        let token = config.issue_token("test_user", "user").unwrap();
+        // Tamper with the payload (middle part of the JWT)
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let tampered = format!("{}.{}xx.{}", parts[0], parts[1], parts[2]);
+        assert!(config.validate_token(&tampered).is_err());
+    }
+
+    #[test]
+    fn test_jwt_tamper_signature() {
+        let config = test_config();
+        let token = config.issue_token("test_user", "user").unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        // Flip bytes in signature
+        let mut sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts[2]).unwrap_or_default();
+        if !sig_bytes.is_empty() {
+            sig_bytes[0] ^= 0xFF;
+        }
+        let tampered_sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sig_bytes);
+        let tampered = format!("{}.{}.{}", parts[0], parts[1], tampered_sig);
+        assert!(config.validate_token(&tampered).is_err());
+    }
+
+    #[test]
+    fn test_jwt_none_algorithm_rejected() {
+        let config = test_config();
+        // Attempt "none" algorithm attack: header with alg=none
+        use base64::Engine;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let exp = now_secs() + 3600;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"sub":"admin","exp":{},"role":"admin"}}"#, exp));
+        let forged = format!("{}.{}.", header, payload);
+        assert!(config.validate_token(&forged).is_err());
+    }
+
+    #[test]
+    fn test_jwt_expired_token_rejected() {
+        let config = test_config();
+        let claims = Claims {
+            sub: "test_user".to_string(),
+            exp: (now_secs() - 3600) as usize, // expired 1 hour ago
+            role: "admin".to_string(),
+        };
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(&config.keys.jwt_signing_key),
+        ).unwrap();
+        assert!(config.validate_token(&token).is_err());
+    }
+
+    #[test]
+    fn test_jwt_far_future_exp_accepted() {
+        let config = test_config();
+        let claims = Claims {
+            sub: "test_user".to_string(),
+            exp: (now_secs() + 365 * 86400) as usize, // 1 year
+            role: "user".to_string(),
+        };
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(&config.keys.jwt_signing_key),
+        ).unwrap();
+        // Should still be valid (no max-age check)
+        assert!(config.validate_token(&token).is_ok());
+    }
+
+    // ---- Security: Role escalation vectors ----
+
+    #[test]
+    fn test_role_escalation_via_credentials() {
+        // Regular user password should never grant admin role
+        let config = admin_config();
+        let result = config.validate_credentials("test_user", "test_pass");
+        assert_eq!(result, Some("user".to_string()));
+        assert_ne!(result, Some("admin".to_string()));
+    }
+
+    #[test]
+    fn test_role_escalation_wrong_admin_password() {
+        let config = admin_config();
+        // Try admin password with wrong username
+        assert!(config.validate_credentials("wrong_user", "admin_pass").is_none());
+    }
+
+    #[test]
+    fn test_role_in_token_matches_credential() {
+        let config = admin_config();
+        // Admin login
+        let role = config.validate_credentials("test_user", "admin_pass").unwrap();
+        assert_eq!(role, "admin");
+        let token = config.issue_token("test_user", &role).unwrap();
+        let result = config.validate_token(&token).unwrap();
+        assert_eq!(result.role, "admin");
+
+        // Regular login
+        let role = config.validate_credentials("test_user", "test_pass").unwrap();
+        assert_eq!(role, "user");
+        let token = config.issue_token("test_user", &role).unwrap();
+        let result = config.validate_token(&token).unwrap();
+        assert_eq!(result.role, "user");
+    }
+
+    #[test]
+    fn test_cannot_forge_admin_role_without_key() {
+        let config = test_config();
+        // Forge a token with admin role using a different key
+        let attacker_config = AuthConfig::new(
+            "test_user".to_string(),
+            "test_pass".to_string(),
+            "attacker-secret".to_string(),
+        );
+        let forged_token = attacker_config.issue_token("test_user", "admin").unwrap();
+        assert!(config.validate_token(&forged_token).is_err());
+    }
+
+    // ---- Security: Timing attack resistance ----
+
+    #[test]
+    fn test_constant_time_short_vs_long() {
+        // Verify the function handles different lengths without panic
+        assert!(!constant_time_eq(b"a", b"ab"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn test_constant_time_similar_strings() {
+        // Strings that differ in last byte
+        assert!(!constant_time_eq(b"password1", b"password2"));
+        // Strings that differ in first byte
+        assert!(!constant_time_eq(b"Apassword", b"Bpassword"));
+    }
+
+    // ---- Security: Rate limiter edge cases ----
+
+    #[test]
+    fn test_rate_limiter_exactly_at_threshold() {
+        let mut rl = RateLimiter::new();
+        // Record exactly threshold - 1 failures
+        for _ in 0..(RATE_LIMIT_MAX_FAILURES - 1) {
+            rl.record_failure();
+        }
+        assert!(rl.check().is_ok());
+        // One more triggers lockout
+        rl.record_failure();
+        assert!(rl.check().is_err());
+    }
+
+    #[test]
+    fn test_rate_limiter_continues_after_lockout() {
+        let mut rl = RateLimiter::new();
+        for _ in 0..RATE_LIMIT_MAX_FAILURES {
+            rl.record_failure();
+        }
+        assert!(rl.check().is_err());
+        // Additional failures after lockout don't panic
+        rl.record_failure();
+        assert!(rl.check().is_err());
+    }
+
+    // ---- Security: HKDF key isolation ----
+
+    #[test]
+    fn test_hkdf_different_contexts_produce_different_keys() {
+        let keys = derive_keys("same-secret");
+        // JWT and ticket keys must differ (different HKDF info strings)
+        assert_ne!(keys.jwt_signing_key, keys.ticket_hmac_key);
+    }
+
+    #[test]
+    fn test_hkdf_empty_secret_still_produces_keys() {
+        let keys = derive_keys("");
+        assert_eq!(keys.jwt_signing_key.len(), 32);
+        assert_eq!(keys.ticket_hmac_key.len(), 32);
+        assert_ne!(keys.jwt_signing_key, keys.ticket_hmac_key);
+    }
+
+    // ---- Security: Base64 auth header edge cases ----
+
+    #[test]
+    fn test_grpc_unauthenticated_does_not_leak_internals() {
+        let resp = grpc_unauthenticated("Invalid credentials");
+        // Should not contain stack traces or internal info
+        let msg = resp.headers().get("grpc-message").unwrap().to_str().unwrap();
+        assert_eq!(msg, "Invalid credentials");
+        assert!(!msg.contains("panic"));
+        assert!(!msg.contains("secret"));
+    }
 }

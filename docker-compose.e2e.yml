@@ -1,0 +1,54 @@
+# Multi-instance E2E test configuration
+# Usage: docker compose -f docker-compose.e2e.yml up -d
+version: "3.8"
+
+services:
+  primary:
+    build:
+      context: rust-poc
+      dockerfile: Dockerfile
+    environment:
+      FLIGHT_PASSWORD: testing123
+      SECRET_KEY: e2e-test-secret-key-12345
+      FLIGHT_HOSTNAME: "0.0.0.0"
+      RUN_MODE: primary
+      ADMIN_PASSWORD: admin_pass_123
+      LOG_FORMAT: json
+      QUERY_TIMEOUT: "30"
+      CONNECTION_POOL_SIZE: "4"
+      HEALTH_PORT: "8080"
+    ports:
+      - "31337:31337"
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  replica:
+    build:
+      context: rust-poc
+      dockerfile: Dockerfile
+    environment:
+      FLIGHT_PASSWORD: testing123
+      SECRET_KEY: e2e-test-secret-key-12345
+      FLIGHT_HOSTNAME: "0.0.0.0"
+      RUN_MODE: replica
+      LOG_FORMAT: json
+      QUERY_TIMEOUT: "30"
+      CONNECTION_POOL_SIZE: "4"
+      HEALTH_PORT: "8080"
+    ports:
+      - "31338:31337"
+      - "8081:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      primary:
+        condition: service_healthy

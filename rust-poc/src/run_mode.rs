@@ -139,4 +139,53 @@ mod tests {
         assert_eq!(RunMode::Primary.to_string(), "primary");
         assert_eq!(RunMode::Replica.to_string(), "replica");
     }
+
+    // ---- Security: DDL permission enforcement vectors ----
+
+    #[test]
+    fn test_replica_blocks_all_roles() {
+        // Even "admin" role cannot DDL on replica
+        assert!(RunMode::Replica.check_ddl_permission("admin").is_err());
+        assert!(RunMode::Replica.check_ddl_permission("user").is_err());
+        assert!(RunMode::Replica.check_ddl_permission("").is_err());
+        assert!(RunMode::Replica.check_ddl_permission("superuser").is_err());
+    }
+
+    #[test]
+    fn test_primary_blocks_unknown_roles() {
+        // Only "admin" is allowed; any other role string is denied
+        assert!(RunMode::Primary.check_ddl_permission("Admin").is_err()); // case-sensitive
+        assert!(RunMode::Primary.check_ddl_permission("ADMIN").is_err());
+        assert!(RunMode::Primary.check_ddl_permission("root").is_err());
+        assert!(RunMode::Primary.check_ddl_permission("superuser").is_err());
+        assert!(RunMode::Primary.check_ddl_permission("").is_err());
+    }
+
+    #[test]
+    fn test_standalone_allows_any_role() {
+        assert!(RunMode::Standalone.check_ddl_permission("user").is_ok());
+        assert!(RunMode::Standalone.check_ddl_permission("admin").is_ok());
+        assert!(RunMode::Standalone.check_ddl_permission("").is_ok());
+        assert!(RunMode::Standalone.check_ddl_permission("anything").is_ok());
+    }
+
+    #[test]
+    fn test_from_str_rejects_injection_attempts() {
+        // These should all fail, not match any valid mode
+        assert!(RunMode::from_str("standalone; DROP TABLE").is_err());
+        assert!(RunMode::from_str("primary\n").is_err());
+        assert!(RunMode::from_str("replica ").is_err());
+        assert!(RunMode::from_str(" primary").is_err());
+    }
+
+    #[test]
+    fn test_ddl_error_messages_are_informative() {
+        let err = RunMode::Replica.check_ddl_permission("admin").unwrap_err();
+        assert!(err.contains("not allowed"));
+        assert!(err.contains("replica"));
+
+        let err = RunMode::Primary.check_ddl_permission("user").unwrap_err();
+        assert!(err.contains("admin"));
+        assert!(err.contains("primary"));
+    }
 }

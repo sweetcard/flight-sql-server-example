@@ -1,0 +1,288 @@
+use std::sync::Arc;
+
+use crate::catalog::reconcile::reconcile_local;
+use crate::catalog::s3::S3Client;
+use crate::catalog::sync::{scan_local_views, CatalogState};
+use crate::catalog::Catalog;
+use crate::error::FlightSqlError;
+
+/// CatalogManager owns the shared catalog state and provides CAS DDL operations
+/// for multi-instance mode. All instances are peer-equal — any instance can
+/// execute DDL through the three-phase CAS protocol.
+pub struct CatalogManager {
+    s3: S3Client,
+    /// Protects local_catalog + last_etag during concurrent access
+    catalog_mutex: tokio::sync::Mutex<CatalogInner>,
+    /// Dedicated DuckDB connection for catalog sync operations
+    sync_conn: Arc<std::sync::Mutex<duckdb::Connection>>,
+    /// Health state shared with the sync loop
+    state: Arc<CatalogState>,
+    /// Unique identifier for this instance
+    instance_id: String,
+}
+
+struct CatalogInner {
+    local_catalog: Catalog,
+    last_etag: Option<String>,
+}
+
+impl CatalogManager {
+    /// Create a new CatalogManager.
+    pub fn new(
+        s3: S3Client,
+        sync_conn: Arc<std::sync::Mutex<duckdb::Connection>>,
+        state: Arc<CatalogState>,
+        instance_id: String,
+    ) -> Self {
+        let local_catalog = Catalog::new(&instance_id);
+        Self {
+            s3,
+            catalog_mutex: tokio::sync::Mutex::new(CatalogInner {
+                local_catalog,
+                last_etag: None,
+            }),
+            sync_conn,
+            state,
+            instance_id,
+        }
+    }
+
+    /// Execute DDL via three-phase CAS commit against S3.
+    ///
+    /// 1. **Read**: GET catalog.json + ETag from S3
+    /// 2. **Modify**: Apply DDL to catalog in memory (add/remove view)
+    /// 3. **CAS write**: PUT with If-Match ETag
+    /// 4. **Reconcile locally**: Apply new catalog to local DuckDB
+    /// 5. On 412 conflict → re-read + retry with exponential backoff
+    pub async fn execute_ddl_cas(&self, sql: &str, max_retries: u32) -> Result<(), FlightSqlError> {
+        let mut attempt = 0u32;
+
+        loop {
+            // Phase 1: Read current catalog from S3
+            let (current_catalog, current_etag) = self.read_catalog_from_s3().await?;
+
+            // Phase 2: Apply DDL to catalog in memory
+            let new_catalog =
+                self.apply_ddl_to_catalog(sql, &current_catalog)
+                    .await?;
+
+            // Phase 3: CAS write to S3
+            let json = serde_json::to_string_pretty(&new_catalog)
+                .map_err(|e| FlightSqlError::Internal(format!("JSON serialize: {e}")))?;
+
+            match self
+                .s3
+                .put_object(&json, current_etag.as_deref())
+                .await
+            {
+                Ok(new_etag) => {
+                    // Phase 4: Reconcile locally
+                    self.reconcile_locally(&new_catalog, new_etag).await?;
+
+                    tracing::info!(
+                        "[CAS DDL] Applied v{} ({} views): {}",
+                        new_catalog.version,
+                        new_catalog.views.len(),
+                        truncate_sql(sql, 80)
+                    );
+                    return Ok(());
+                }
+                Err(FlightSqlError::CatalogConflict { .. }) if attempt < max_retries => {
+                    attempt += 1;
+                    let delay = std::time::Duration::from_millis(100 * 2u64.pow(attempt));
+                    tracing::warn!(
+                        "[CAS DDL] Conflict (attempt {}/{}), retrying in {:?}: {}",
+                        attempt,
+                        max_retries,
+                        delay,
+                        truncate_sql(sql, 60)
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(FlightSqlError::CatalogConflict { .. }) => {
+                    return Err(FlightSqlError::CatalogConflict {
+                        retries: max_retries,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Read the current catalog from S3. Returns (Catalog, Option<ETag>).
+    /// If the catalog doesn't exist yet, returns an empty catalog with no ETag.
+    async fn read_catalog_from_s3(&self) -> Result<(Catalog, Option<String>), FlightSqlError> {
+        let head = self.s3.head_object().await?;
+        if !head.exists {
+            return Ok((Catalog::new(&self.instance_id), None));
+        }
+
+        let (json, etag) = self.s3.get_object().await?;
+        let catalog: Catalog = serde_json::from_str(&json)
+            .map_err(|e| FlightSqlError::Internal(format!("Invalid catalog JSON: {e}")))?;
+        Ok((catalog, etag))
+    }
+
+    /// Apply a DDL statement to the catalog in memory.
+    /// Executes the DDL on a temporary DuckDB connection to validate it,
+    /// then updates the catalog data structure.
+    async fn apply_ddl_to_catalog(
+        &self,
+        sql: &str,
+        current_catalog: &Catalog,
+    ) -> Result<Catalog, FlightSqlError> {
+        let sql_owned = sql.to_string();
+        let instance_id = self.instance_id.clone();
+        let current_version = current_catalog.version;
+        // Execute DDL on the sync connection to validate it and capture the resulting state
+        let conn = self.sync_conn.clone();
+        let new_views = tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|e| FlightSqlError::Internal(format!("Lock poisoned: {e}")))?;
+
+            // Execute the DDL
+            conn.execute_batch(&sql_owned)
+                .map_err(|e| FlightSqlError::Internal(format!("DDL failed: {e}")))?;
+
+            // Scan the resulting views
+            scan_local_views(&conn, &instance_id)
+                .map_err(|e| FlightSqlError::Internal(format!("View scan failed: {e}")))
+        })
+        .await
+        .map_err(|e| FlightSqlError::Internal(format!("Task join error: {e}")))?
+        .map(|cat| cat.views)?;
+
+        // Build new catalog with incremented version
+        let mut new_catalog = Catalog::new(&self.instance_id);
+        new_catalog.views = new_views;
+        new_catalog.version = current_version + 1;
+        new_catalog.bump_version(&self.instance_id);
+
+        Ok(new_catalog)
+    }
+
+    /// Reconcile the new catalog state locally after a successful CAS write.
+    async fn reconcile_locally(
+        &self,
+        new_catalog: &Catalog,
+        new_etag: String,
+    ) -> Result<(), FlightSqlError> {
+        let mut inner = self.catalog_mutex.lock().await;
+        inner.local_catalog = new_catalog.clone();
+        inner.last_etag = Some(new_etag);
+
+        // Record success on CatalogState so health checks stay green
+        self.state.record_success();
+
+        Ok(())
+    }
+
+    /// Called by the sync loop to check for and apply remote catalog changes.
+    /// Returns true if changes were applied, false if catalog was up-to-date.
+    pub async fn sync_once(&self) -> Result<bool, FlightSqlError> {
+        let mut inner = self.catalog_mutex.lock().await;
+
+        // HEAD to check if ETag has changed
+        let head = self.s3.head_object().await?;
+
+        if !head.exists {
+            if !inner.local_catalog.views.is_empty() || inner.local_catalog.version > 0 {
+                // Catalog was deleted from S3 — fail-closed
+                return Err(FlightSqlError::Internal(
+                    "Catalog object not found in S3 (possible accidental deletion)".to_string(),
+                ));
+            }
+            // Not yet synced and no catalog exists — nothing to do
+            return Ok(false);
+        }
+
+        // Compare ETags
+        if let (Some(remote_etag), Some(local_etag)) = (&head.etag, &inner.last_etag) {
+            if remote_etag == local_etag {
+                return Ok(false); // No changes
+            }
+        }
+
+        // Download and parse the remote catalog
+        let (json, etag) = self.s3.get_object().await?;
+        let remote_catalog: Catalog = serde_json::from_str(&json)
+            .map_err(|e| FlightSqlError::Internal(format!("Invalid catalog JSON: {e}")))?;
+
+        // Compute DDL diff
+        let ddl_commands = reconcile_local(&inner.local_catalog, &remote_catalog);
+
+        if !ddl_commands.is_empty() {
+            // Execute DDL on local DuckDB
+            let conn = self.sync_conn.clone();
+            let cmds = ddl_commands.clone();
+            tokio::task::spawn_blocking(move || {
+                let conn = conn
+                    .lock()
+                    .map_err(|e| format!("Lock poisoned: {e}"))?;
+                for cmd in &cmds {
+                    conn.execute_batch(cmd)
+                        .map_err(|e| format!("DDL failed: {e}: {cmd}"))?;
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| FlightSqlError::Internal(format!("Task join error: {e}")))?
+            .map_err(|e| FlightSqlError::Internal(e))?;
+
+            tracing::info!(
+                "Sync applied {} DDL commands (v{} -> v{})",
+                ddl_commands.len(),
+                inner.local_catalog.version,
+                remote_catalog.version
+            );
+        }
+
+        inner.local_catalog = remote_catalog;
+        inner.last_etag = etag;
+        Ok(true)
+    }
+
+    /// Get a reference to the S3 client (for health checks).
+    pub fn s3(&self) -> &S3Client {
+        &self.s3
+    }
+
+    /// Get a reference to the CatalogState.
+    pub fn state(&self) -> &Arc<CatalogState> {
+        &self.state
+    }
+}
+
+/// Truncate SQL for logging.
+fn truncate_sql(sql: &str, max_len: usize) -> String {
+    let trimmed = sql.trim();
+    if trimmed.len() <= max_len {
+        trimmed.to_string()
+    } else {
+        format!("{}...", &trimmed[..max_len])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_truncate_sql_short() {
+        assert_eq!(truncate_sql("SELECT 1", 80), "SELECT 1");
+    }
+
+    #[test]
+    fn test_truncate_sql_long() {
+        let long = "A".repeat(100);
+        let result = truncate_sql(&long, 50);
+        assert_eq!(result.len(), 53); // 50 + "..."
+        assert!(result.ends_with("..."));
+    }
+
+    #[test]
+    fn test_truncate_sql_trims_whitespace() {
+        assert_eq!(truncate_sql("  SELECT 1  ", 80), "SELECT 1");
+    }
+}

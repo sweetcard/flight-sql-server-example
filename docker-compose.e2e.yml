@@ -1,4 +1,6 @@
 # Multi-instance E2E test configuration with MinIO catalog sync
+# All instances are peer-equal — same credentials, same role, same capabilities.
+# DDL goes through CAS three-phase commit against S3 from any instance.
 # Usage: docker compose -f docker-compose.e2e.yml up -d
 
 services:
@@ -31,7 +33,7 @@ services:
       exit 0
       "
 
-  primary:
+  instance1:
     build:
       context: rust-poc
       dockerfile: Dockerfile
@@ -40,8 +42,7 @@ services:
       FLIGHT_PASSWORD: testing123
       SECRET_KEY: e2e-test-secret-key-12345
       FLIGHT_HOSTNAME: "0.0.0.0"
-      RUN_MODE: primary
-      ADMIN_PASSWORD: admin_pass_123
+      RUN_MODE: multi-instance
       LOG_FORMAT: json
       QUERY_TIMEOUT: "30"
       CONNECTION_POOL_SIZE: "4"
@@ -68,7 +69,7 @@ services:
       minio-init:
         condition: service_completed_successfully
 
-  replica:
+  instance2:
     build:
       context: rust-poc
       dockerfile: Dockerfile
@@ -77,7 +78,7 @@ services:
       FLIGHT_PASSWORD: testing123
       SECRET_KEY: e2e-test-secret-key-12345
       FLIGHT_HOSTNAME: "0.0.0.0"
-      RUN_MODE: replica
+      RUN_MODE: multi-instance
       LOG_FORMAT: json
       QUERY_TIMEOUT: "30"
       CONNECTION_POOL_SIZE: "4"
@@ -101,5 +102,5 @@ services:
       retries: 10
       start_period: 10s
     depends_on:
-      primary:
-        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully

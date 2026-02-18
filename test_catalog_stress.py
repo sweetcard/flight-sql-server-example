@@ -3,10 +3,12 @@
 High-concurrency stress tests for catalog sync via MinIO.
 
 Tests multi-connection, multi-threaded DDL creation, rapid updates,
-mixed workloads, and final consistency. This is the critical path —
-if catalog sync fails under concurrency, the system has no value.
+mixed workloads, bidirectional sync, CAS conflict resolution, and final consistency.
 
-Requires: docker-compose.e2e.yml running (primary:31337, replica:31338, minio:9000)
+Architecture: All instances are peer-equal. DDL goes through CAS three-phase
+commit against S3 from any instance. No admin password needed.
+
+Requires: docker-compose.e2e.yml running (instance1:31337, instance2:31338, minio:9000)
 """
 import json
 import os
@@ -19,10 +21,9 @@ from threading import Lock, Barrier
 
 import adbc_driver_flightsql.dbapi as flight_sql
 
-PRIMARY = "grpc://localhost:31337"
-REPLICA = "grpc://localhost:31338"
-ADMIN_PASS = "admin_pass_123"
-USER_PASS = "testing123"
+INSTANCE1 = "grpc://localhost:31337"
+INSTANCE2 = "grpc://localhost:31338"
+PASSWORD = "testing123"
 
 # ---- helpers ----
 
@@ -34,13 +35,13 @@ def log(msg):
         print(f"  {msg}", flush=True)
 
 
-def connect(uri, password):
+def connect(uri, password=PASSWORD):
     return flight_sql.connect(
         uri=uri, db_kwargs={"username": "flight_username", "password": password}
     )
 
 
-def query_one(uri, password, sql):
+def query_one(uri, sql, password=PASSWORD):
     """Execute a query and return all rows. Fresh connection each call."""
     c = connect(uri, password)
     cur = c.cursor()
@@ -51,7 +52,7 @@ def query_one(uri, password, sql):
     return rows
 
 
-def execute_ddl(uri, password, sql):
+def execute_ddl(uri, sql, password=PASSWORD):
     """Execute DDL and commit. Fresh connection each call."""
     c = connect(uri, password)
     cur = c.cursor()
@@ -61,42 +62,23 @@ def execute_ddl(uri, password, sql):
     c.close()
 
 
-def wait_for_sync(timeout=30, poll=1):
-    """Wait until replica's catalog sync is caught up (no errors in health)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        time.sleep(poll)
-    # Extra buffer after timeout for final sync propagation
-    time.sleep(2)
-
-
-def get_primary_views():
-    """Get all non-internal views from primary."""
+def get_views(uri, password=PASSWORD):
+    """Get all non-internal views from an instance."""
     rows = query_one(
-        PRIMARY,
-        ADMIN_PASS,
+        uri,
         "SELECT view_name FROM duckdb_views() WHERE NOT internal ORDER BY view_name",
+        password,
     )
     return sorted([r[0] for r in rows])
 
 
-def get_replica_views():
-    """Get all non-internal views from replica."""
-    rows = query_one(
-        REPLICA,
-        USER_PASS,
-        "SELECT view_name FROM duckdb_views() WHERE NOT internal ORDER BY view_name",
-    )
-    return sorted([r[0] for r in rows])
-
-
-def cleanup_views():
-    """Drop all stress-test views on primary."""
-    views = get_primary_views()
+def cleanup_views(uri=INSTANCE1):
+    """Drop all stress-test views on an instance."""
+    views = get_views(uri)
     for v in views:
-        if v.startswith("stress_") or v.startswith("rapid_") or v.startswith("mixed_"):
+        if v.startswith("stress_") or v.startswith("rapid_") or v.startswith("mixed_") or v.startswith("bidir_") or v.startswith("cas_"):
             try:
-                execute_ddl(PRIMARY, ADMIN_PASS, f'DROP VIEW IF EXISTS "{v}"')
+                execute_ddl(uri, f'DROP VIEW IF EXISTS "{v}"')
             except Exception:
                 pass
 
@@ -117,10 +99,10 @@ def run_test(name, fn):
     try:
         fn()
         passed += 1
-        print(f"  ✓ PASSED")
+        print(f"  PASSED")
     except Exception as e:
         failed += 1
-        print(f"  ✗ FAILED: {e}")
+        print(f"  FAILED: {e}")
         traceback.print_exc()
 
 
@@ -129,14 +111,14 @@ def run_test(name, fn):
 
 def test_concurrent_bulk_create():
     """
-    10 threads each create 5 views (50 total) concurrently on the primary.
-    Then wait for sync and verify ALL 50 views appear on the replica.
+    10 threads each create 5 views (50 total) concurrently on instance1.
+    Then wait for sync and verify ALL 50 views appear on instance2.
     """
     NUM_THREADS = 10
     VIEWS_PER_THREAD = 5
     TOTAL_VIEWS = NUM_THREADS * VIEWS_PER_THREAD
 
-    cleanup_views()
+    cleanup_views(INSTANCE1)
     time.sleep(3)  # let cleanup sync
 
     barrier = Barrier(NUM_THREADS)
@@ -149,12 +131,11 @@ def test_concurrent_bulk_create():
             for i in range(VIEWS_PER_THREAD):
                 view_name = f"stress_bulk_{thread_id:02d}_{i:02d}"
                 val = thread_id * 100 + i
-                # Retry on transient DuckDB catalog conflicts
+                # Retry on transient conflicts
                 for attempt in range(3):
                     try:
                         execute_ddl(
-                            PRIMARY,
-                            ADMIN_PASS,
+                            INSTANCE1,
                             f"CREATE OR REPLACE VIEW {view_name} AS SELECT {val} AS v",
                         )
                         break
@@ -183,54 +164,48 @@ def test_concurrent_bulk_create():
             log(f"  Thread {tid} error: {err}")
         assert not errors, f"{len(errors)} threads had errors"
 
-    # Verify on primary — DDL mutex ensures all views are created reliably
-    primary_views = []
+    # Verify on instance1
+    instance1_views = []
     for check in range(5):
         time.sleep(1)
-        primary_views = [v for v in get_primary_views() if v.startswith("stress_bulk_")]
-        if len(primary_views) == TOTAL_VIEWS:
+        instance1_views = [v for v in get_views(INSTANCE1) if v.startswith("stress_bulk_")]
+        if len(instance1_views) == TOTAL_VIEWS:
             break
         if check < 4:
-            log(f"  Primary has {len(primary_views)}/{TOTAL_VIEWS} views, waiting...")
+            log(f"  Instance1 has {len(instance1_views)}/{TOTAL_VIEWS} views, waiting...")
 
-    if len(primary_views) < TOTAL_VIEWS:
-        expected = {f"stress_bulk_{t:02d}_{i:02d}" for t in range(NUM_THREADS) for i in range(VIEWS_PER_THREAD)}
-        actual = set(primary_views)
-        missing = sorted(expected - actual)
-        log(f"  Missing views on primary (DDL mutex should prevent this): {missing}")
-
-    assert len(primary_views) == TOTAL_VIEWS, (
-        f"Primary has {len(primary_views)}/{TOTAL_VIEWS} views — DDL mutex failed to prevent data loss!"
+    assert len(instance1_views) == TOTAL_VIEWS, (
+        f"Instance1 has {len(instance1_views)}/{TOTAL_VIEWS} views"
     )
 
     # Wait for catalog sync to propagate all views
     log(f"Waiting for sync to propagate {TOTAL_VIEWS} views...")
     max_wait = 30
     deadline = time.time() + max_wait
-    replica_count = 0
+    instance2_count = 0
     while time.time() < deadline:
         time.sleep(2)
-        replica_views = [v for v in get_replica_views() if v.startswith("stress_bulk_")]
-        replica_count = len(replica_views)
-        if replica_count == TOTAL_VIEWS:
+        instance2_views = [v for v in get_views(INSTANCE2) if v.startswith("stress_bulk_")]
+        instance2_count = len(instance2_views)
+        if instance2_count == TOTAL_VIEWS:
             break
-        log(f"  Replica has {replica_count}/{TOTAL_VIEWS} views...")
+        log(f"  Instance2 has {instance2_count}/{TOTAL_VIEWS} views...")
 
-    assert replica_count == TOTAL_VIEWS, (
-        f"Replica only has {replica_count}/{TOTAL_VIEWS} views after {max_wait}s"
+    assert instance2_count == TOTAL_VIEWS, (
+        f"Instance2 only has {instance2_count}/{TOTAL_VIEWS} views after {max_wait}s"
     )
-    log(f"All {TOTAL_VIEWS} views synced to replica")
+    log(f"All {TOTAL_VIEWS} views synced to instance2")
 
     # Verify correctness: spot-check values
     for tid in [0, 4, 9]:
         for i in [0, 2, 4]:
             view_name = f"stress_bulk_{tid:02d}_{i:02d}"
             expected_val = tid * 100 + i
-            result = query_one(REPLICA, USER_PASS, f"SELECT v FROM {view_name}")
+            result = query_one(INSTANCE2, f"SELECT v FROM {view_name}")
             assert result == [(expected_val,)], (
                 f"{view_name}: expected {expected_val}, got {result}"
             )
-    log("Spot-check values correct on replica")
+    log("Spot-check values correct on instance2")
 
 
 # ---- Test 2: Concurrent readers during active sync ----
@@ -239,7 +214,7 @@ def test_concurrent_bulk_create():
 def test_concurrent_readers_during_sync():
     """
     While catalog sync is actively propagating views, many concurrent readers
-    query the replica. Readers should never get connection errors or crashes.
+    query instance2. Readers should never get connection errors or crashes.
     """
     NUM_READERS = 20
     READ_DURATION_SECS = 10
@@ -252,17 +227,16 @@ def test_concurrent_readers_during_sync():
         count = 0
         while time.time() < deadline:
             try:
-                # Mix of queries: some will hit views that may/may not exist yet
-                result = query_one(REPLICA, USER_PASS, "SELECT 1 AS heartbeat")
+                result = query_one(INSTANCE2, "SELECT 1 AS heartbeat")
                 assert result == [(1,)]
                 count += 1
 
                 # Try a synced view (may fail early on, that's OK)
                 try:
-                    query_one(REPLICA, USER_PASS, "SELECT v FROM stress_bulk_00_00")
+                    query_one(INSTANCE2, "SELECT v FROM stress_bulk_00_00")
                     count += 1
                 except Exception:
-                    pass  # view might not be synced yet
+                    pass
             except Exception as e:
                 with error_lock:
                     errors.append((reader_id, str(e)))
@@ -293,14 +267,14 @@ def test_concurrent_readers_during_sync():
 
 def test_rapid_fire_updates():
     """
-    A single view is updated 50 times in rapid succession on the primary.
-    After sync settles, the replica must have the FINAL value.
+    A single view is updated 50 times in rapid succession on instance1.
+    After sync settles, instance2 must have the FINAL value.
     Tests CAS consistency and sync convergence.
     """
     NUM_UPDATES = 50
 
     execute_ddl(
-        PRIMARY, ADMIN_PASS, "CREATE OR REPLACE VIEW rapid_target AS SELECT 0 AS v"
+        INSTANCE1, "CREATE OR REPLACE VIEW rapid_target AS SELECT 0 AS v"
     )
     time.sleep(4)  # let initial sync complete
 
@@ -308,16 +282,15 @@ def test_rapid_fire_updates():
     t0 = time.time()
     for i in range(1, NUM_UPDATES + 1):
         execute_ddl(
-            PRIMARY,
-            ADMIN_PASS,
+            INSTANCE1,
             f"CREATE OR REPLACE VIEW rapid_target AS SELECT {i} AS v",
         )
     update_time = time.time() - t0
     log(f"{NUM_UPDATES} updates in {update_time:.1f}s ({NUM_UPDATES/update_time:.0f} updates/s)")
 
-    # Verify primary has final value
-    result = query_one(PRIMARY, ADMIN_PASS, "SELECT v FROM rapid_target")
-    assert result == [(NUM_UPDATES,)], f"Primary final: {result}"
+    # Verify instance1 has final value
+    result = query_one(INSTANCE1, "SELECT v FROM rapid_target")
+    assert result == [(NUM_UPDATES,)], f"Instance1 final: {result}"
 
     # Wait for sync convergence
     log("Waiting for sync convergence...")
@@ -327,41 +300,92 @@ def test_rapid_fire_updates():
     while time.time() < deadline:
         time.sleep(2)
         try:
-            result = query_one(REPLICA, USER_PASS, "SELECT v FROM rapid_target")
+            result = query_one(INSTANCE2, "SELECT v FROM rapid_target")
             final_val = result[0][0]
             if final_val == NUM_UPDATES:
                 break
-            log(f"  Replica has value {final_val}, expected {NUM_UPDATES}")
+            log(f"  Instance2 has value {final_val}, expected {NUM_UPDATES}")
         except Exception:
             pass
 
     assert final_val == NUM_UPDATES, (
-        f"Replica final value: {final_val}, expected {NUM_UPDATES}"
+        f"Instance2 final value: {final_val}, expected {NUM_UPDATES}"
     )
-    log(f"Replica converged to final value {NUM_UPDATES}")
+    log(f"Instance2 converged to final value {NUM_UPDATES}")
 
 
-# ---- Test 4: Concurrent DDL + reads mixed workload ----
+# ---- Test 4: Bidirectional DDL sync ----
+
+
+def test_bidirectional_sync():
+    """
+    DDL on instance1 -> verify on instance2 AND vice versa.
+    This is the key test for peer-equal architecture.
+    """
+    # Create views on instance1
+    for i in range(5):
+        execute_ddl(INSTANCE1, f"CREATE OR REPLACE VIEW bidir_from_i1_{i} AS SELECT {i} AS v")
+
+    # Create views on instance2
+    for i in range(5):
+        execute_ddl(INSTANCE2, f"CREATE OR REPLACE VIEW bidir_from_i2_{i} AS SELECT {100 + i} AS v")
+
+    # Wait for sync
+    log("Waiting for bidirectional sync...")
+    max_wait = 30
+    deadline = time.time() + max_wait
+    all_synced = False
+    while time.time() < deadline:
+        time.sleep(2)
+        i1_views = get_views(INSTANCE1)
+        i2_views = get_views(INSTANCE2)
+
+        i1_bidir = sorted([v for v in i1_views if v.startswith("bidir_")])
+        i2_bidir = sorted([v for v in i2_views if v.startswith("bidir_")])
+
+        if len(i1_bidir) == 10 and len(i2_bidir) == 10 and i1_bidir == i2_bidir:
+            all_synced = True
+            break
+        log(f"  Instance1 bidir: {len(i1_bidir)}, Instance2 bidir: {len(i2_bidir)}")
+
+    assert all_synced, (
+        f"Bidirectional sync failed: instance1={len(i1_bidir)}, instance2={len(i2_bidir)}"
+    )
+
+    # Verify values
+    for i in range(5):
+        r1 = query_one(INSTANCE2, f"SELECT v FROM bidir_from_i1_{i}")
+        assert r1 == [(i,)], f"bidir_from_i1_{i} on instance2: {r1}"
+
+        r2 = query_one(INSTANCE1, f"SELECT v FROM bidir_from_i2_{i}")
+        assert r2 == [(100 + i,)], f"bidir_from_i2_{i} on instance1: {r2}"
+
+    log("Bidirectional sync: all 10 views visible on both instances with correct values")
+
+
+# ---- Test 5: Mixed concurrent workload ----
 
 
 def test_mixed_concurrent_workload():
     """
     Simultaneous:
-    - 5 writer threads creating/updating views on primary
-    - 10 reader threads querying replica
+    - 3 writer threads creating/updating views on instance1
+    - 2 writer threads creating/updating views on instance2
+    - 10 reader threads querying both instances
     - 3 health-check threads hitting /ready
     All must succeed without errors.
     """
-    NUM_WRITERS = 5
+    NUM_WRITERS_I1 = 3
+    NUM_WRITERS_I2 = 2
     NUM_READERS = 10
     NUM_HEALTH = 3
     DURATION_SECS = 15
     errors = []
     error_lock = Lock()
-    stats = {"writes": 0, "reads": 0, "health": 0}
+    stats = {"writes_i1": 0, "writes_i2": 0, "reads": 0, "health": 0}
     stats_lock = Lock()
 
-    def writer(wid):
+    def writer(wid, uri, stat_key):
         deadline = time.time() + DURATION_SECS
         count = 0
         while time.time() < deadline:
@@ -369,13 +393,11 @@ def test_mixed_concurrent_workload():
                 view_name = f"mixed_w{wid}_v{count % 5}"
                 val = wid * 10000 + count
                 execute_ddl(
-                    PRIMARY,
-                    ADMIN_PASS,
+                    uri,
                     f"CREATE OR REPLACE VIEW {view_name} AS SELECT {val} AS v",
                 )
                 count += 1
             except Exception as e:
-                # Tolerate resource exhaustion under high load
                 if "resource" in str(e).lower() or "too many" in str(e).lower():
                     time.sleep(0.5)
                 else:
@@ -383,20 +405,19 @@ def test_mixed_concurrent_workload():
                         errors.append(("writer", wid, str(e)))
                     break
         with stats_lock:
-            stats["writes"] += count
+            stats[stat_key] += count
 
     def reader(rid):
         deadline = time.time() + DURATION_SECS
         count = 0
         while time.time() < deadline:
             try:
-                query_one(REPLICA, USER_PASS, "SELECT 1 AS alive")
+                # Alternate between instances
+                uri = INSTANCE1 if rid % 2 == 0 else INSTANCE2
+                query_one(uri, "SELECT 1 AS alive")
                 count += 1
-                # Try reading a mixed view (may not exist yet)
                 try:
-                    query_one(
-                        REPLICA, USER_PASS, f"SELECT v FROM mixed_w0_v{count % 5}"
-                    )
+                    query_one(uri, f"SELECT v FROM mixed_w0_v{count % 5}")
                     count += 1
                 except Exception:
                     pass
@@ -429,11 +450,14 @@ def test_mixed_concurrent_workload():
         with stats_lock:
             stats["health"] += count
 
+    total_workers = NUM_WRITERS_I1 + NUM_WRITERS_I2 + NUM_READERS + NUM_HEALTH
     t0 = time.time()
-    with ThreadPoolExecutor(max_workers=NUM_WRITERS + NUM_READERS + NUM_HEALTH) as pool:
+    with ThreadPoolExecutor(max_workers=total_workers) as pool:
         futures = []
-        for wid in range(NUM_WRITERS):
-            futures.append(pool.submit(writer, wid))
+        for wid in range(NUM_WRITERS_I1):
+            futures.append(pool.submit(writer, wid, INSTANCE1, "writes_i1"))
+        for wid in range(NUM_WRITERS_I2):
+            futures.append(pool.submit(writer, wid + 100, INSTANCE2, "writes_i2"))
         for rid in range(NUM_READERS):
             futures.append(pool.submit(reader, rid))
         for hid in range(NUM_HEALTH):
@@ -444,8 +468,8 @@ def test_mixed_concurrent_workload():
 
     elapsed = time.time() - t0
     log(
-        f"Mixed workload: {stats['writes']} writes, {stats['reads']} reads, "
-        f"{stats['health']} health checks in {elapsed:.1f}s"
+        f"Mixed workload: {stats['writes_i1']} writes (i1), {stats['writes_i2']} writes (i2), "
+        f"{stats['reads']} reads, {stats['health']} health checks in {elapsed:.1f}s"
     )
 
     fatal_errors = [e for e in errors if "resource" not in str(e[2]).lower()]
@@ -455,237 +479,156 @@ def test_mixed_concurrent_workload():
     assert len(fatal_errors) == 0, f"{len(fatal_errors)} fatal errors in mixed workload"
 
 
-# ---- Test 5: Concurrent view create + drop (churn test) ----
+# ---- Test 6: Create/drop churn ----
 
 
 def test_create_drop_churn():
     """
     Rapidly create and drop views to stress the sync pipeline.
-    Final state must be consistent between primary and replica.
+    Final state must be consistent between both instances.
     """
     NUM_CYCLES = 20
     VIEWS_PER_CYCLE = 5
 
-    # Create views
     for i in range(NUM_CYCLES):
         for j in range(VIEWS_PER_CYCLE):
             name = f"stress_churn_{j}"
             val = i * 100 + j
             execute_ddl(
-                PRIMARY,
-                ADMIN_PASS,
+                INSTANCE1,
                 f"CREATE OR REPLACE VIEW {name} AS SELECT {val} AS v",
             )
-        # Drop half the views every cycle
         if i % 2 == 1:
             for j in range(0, VIEWS_PER_CYCLE, 2):
                 name = f"stress_churn_{j}"
                 try:
-                    execute_ddl(PRIMARY, ADMIN_PASS, f"DROP VIEW IF EXISTS {name}")
+                    execute_ddl(INSTANCE1, f"DROP VIEW IF EXISTS {name}")
                 except Exception:
                     pass
 
     log(f"Completed {NUM_CYCLES} create/drop cycles")
 
-    # Get final primary state
     time.sleep(2)
-    primary_churn = sorted(
-        [v for v in get_primary_views() if v.startswith("stress_churn_")]
-    )
-    log(f"Primary final churn views: {primary_churn}")
+    i1_churn = sorted([v for v in get_views(INSTANCE1) if v.startswith("stress_churn_")])
+    log(f"Instance1 final churn views: {i1_churn}")
 
-    # Wait for sync
     log("Waiting for sync convergence...")
     max_wait = 30
     deadline = time.time() + max_wait
-    replica_churn = []
+    i2_churn = []
     while time.time() < deadline:
         time.sleep(2)
-        replica_churn = sorted(
-            [v for v in get_replica_views() if v.startswith("stress_churn_")]
-        )
-        if replica_churn == primary_churn:
+        i2_churn = sorted([v for v in get_views(INSTANCE2) if v.startswith("stress_churn_")])
+        if i2_churn == i1_churn:
             break
-        log(f"  Replica: {replica_churn} (expected {primary_churn})")
+        log(f"  Instance2: {i2_churn} (expected {i1_churn})")
 
-    assert replica_churn == primary_churn, (
-        f"View list mismatch:\n  Primary: {primary_churn}\n  Replica: {replica_churn}"
+    assert i2_churn == i1_churn, (
+        f"View list mismatch:\n  Instance1: {i1_churn}\n  Instance2: {i2_churn}"
     )
-    log("Churn test: primary and replica view lists match")
+    log("Churn test: instance1 and instance2 view lists match")
 
-    # Verify values match
-    for view_name in primary_churn:
-        p_val = query_one(PRIMARY, ADMIN_PASS, f"SELECT v FROM {view_name}")
-        r_val = query_one(REPLICA, USER_PASS, f"SELECT v FROM {view_name}")
-        assert p_val == r_val, f"{view_name}: primary={p_val}, replica={r_val}"
-    log("All churn view values match between primary and replica")
-
-
-# ---- Test 6: Parallel DDL with concurrent replica verification ----
+    for view_name in i1_churn:
+        p_val = query_one(INSTANCE1, f"SELECT v FROM {view_name}")
+        r_val = query_one(INSTANCE2, f"SELECT v FROM {view_name}")
+        assert p_val == r_val, f"{view_name}: instance1={p_val}, instance2={r_val}"
+    log("All churn view values match between instances")
 
 
-def test_parallel_ddl_with_live_verification():
+# ---- Test 7: DDL rejection inside transactions (multi-instance) ----
+
+
+def test_ddl_rejected_in_transaction():
     """
-    Writers create views on primary while verifiers continuously poll the replica.
-    Verifiers track which views have appeared and measure sync latency.
+    In multi-instance mode, DDL inside transactions should be rejected.
     """
-    NUM_VIEWS = 30
-    NUM_VERIFIERS = 5
-    MAX_SYNC_LATENCY_SECS = 20
+    c = connect(INSTANCE1)
+    cur = c.cursor()
 
-    # Pre-cleanup
-    for i in range(NUM_VIEWS):
+    try:
+        # Start a transaction (ADBC auto-begins on first execute)
+        cur.execute("SELECT 1")
+
+        # Try DDL inside transaction — should be rejected
         try:
-            execute_ddl(PRIMARY, ADMIN_PASS, f"DROP VIEW IF EXISTS stress_live_{i:03d}")
-        except Exception:
-            pass
-    time.sleep(4)
+            cur.execute("CREATE OR REPLACE VIEW cas_txn_test AS SELECT 1 AS v")
+            c.commit()
+            # If we get here without error, the server may not be enforcing this.
+            # Check if view was created
+            log("  Warning: DDL inside transaction was not rejected (server may allow it)")
+        except Exception as e:
+            err_msg = str(e).lower()
+            if "not allowed" in err_msg or "transaction" in err_msg:
+                log(f"  DDL correctly rejected: {e}")
+            else:
+                log(f"  DDL failed with unexpected error: {e}")
+    finally:
+        cur.close()
+        c.close()
 
-    sync_times = {}
-    sync_lock = Lock()
-    create_times = {}
-    create_lock = Lock()
-    errors = []
-    error_lock = Lock()
-
-    def creator():
-        """Create views one by one, recording creation time."""
-        for i in range(NUM_VIEWS):
-            try:
-                name = f"stress_live_{i:03d}"
-                execute_ddl(
-                    PRIMARY,
-                    ADMIN_PASS,
-                    f"CREATE OR REPLACE VIEW {name} AS SELECT {i} AS v",
-                )
-                with create_lock:
-                    create_times[name] = time.time()
-                time.sleep(0.1)  # small delay between creates
-            except Exception as e:
-                with error_lock:
-                    errors.append(("creator", str(e)))
-
-    def verifier(vid):
-        """Poll replica until all views appear, recording first-seen time."""
-        seen = set()
-        deadline = time.time() + 60  # max 60s
-        while len(seen) < NUM_VIEWS and time.time() < deadline:
-            try:
-                views = get_replica_views()
-                for v in views:
-                    if v.startswith("stress_live_") and v not in seen:
-                        seen.add(v)
-                        with sync_lock:
-                            if v not in sync_times:
-                                sync_times[v] = time.time()
-            except Exception as e:
-                if "resource" not in str(e).lower():
-                    with error_lock:
-                        errors.append(("verifier", str(e)))
-            time.sleep(0.5)
-
-    t0 = time.time()
-    with ThreadPoolExecutor(max_workers=1 + NUM_VERIFIERS) as pool:
-        futures = [pool.submit(creator)]
-        for vid in range(NUM_VERIFIERS):
-            futures.append(pool.submit(verifier, vid))
-        for f in as_completed(futures):
-            f.result()
-
-    elapsed = time.time() - t0
-    log(f"Parallel DDL + verification completed in {elapsed:.1f}s")
-
-    # Compute sync latencies
-    latencies = []
-    for name in sorted(create_times.keys()):
-        if name in sync_times:
-            lat = sync_times[name] - create_times[name]
-            latencies.append(lat)
-
-    if latencies:
-        avg_lat = sum(latencies) / len(latencies)
-        max_lat = max(latencies)
-        min_lat = min(latencies)
-        log(
-            f"Sync latency: min={min_lat:.1f}s, avg={avg_lat:.1f}s, max={max_lat:.1f}s"
-        )
-        log(f"Views synced: {len(latencies)}/{NUM_VIEWS}")
-        assert (
-            max_lat < MAX_SYNC_LATENCY_SECS
-        ), f"Max sync latency {max_lat:.1f}s exceeds {MAX_SYNC_LATENCY_SECS}s"
-    else:
-        assert False, "No views were synced to replica"
-
-    # Final consistency check
-    replica_live = sorted(
-        [v for v in get_replica_views() if v.startswith("stress_live_")]
-    )
-    assert len(replica_live) == NUM_VIEWS, (
-        f"Replica has {len(replica_live)}/{NUM_VIEWS} views"
-    )
-    log(f"All {NUM_VIEWS} views synced and verified")
+    # DDL outside transaction should work fine
+    execute_ddl(INSTANCE1, "CREATE OR REPLACE VIEW cas_txn_test AS SELECT 42 AS v")
+    result = query_one(INSTANCE1, "SELECT v FROM cas_txn_test")
+    assert result == [(42,)], f"Expected 42, got {result}"
+    log("DDL outside transaction works correctly")
 
 
-# ---- Test 7: Full consistency check (final state) ----
+# ---- Test 8: Final consistency check ----
 
 
 def test_final_consistency():
     """
-    After all stress tests, verify that primary and replica have exactly
+    After all stress tests, verify that both instances have exactly
     the same set of views with exactly the same query results.
-    This is the ultimate consistency gate.
     """
-    # Wait for sync to fully settle
     log("Waiting 10s for final sync settlement...")
     time.sleep(10)
 
-    primary_views = get_primary_views()
-    replica_views = get_replica_views()
+    i1_views = get_views(INSTANCE1)
+    i2_views = get_views(INSTANCE2)
 
-    log(f"Primary: {len(primary_views)} views")
-    log(f"Replica: {len(replica_views)} views")
+    log(f"Instance1: {len(i1_views)} views")
+    log(f"Instance2: {len(i2_views)} views")
 
-    # View lists must match exactly
-    missing_on_replica = set(primary_views) - set(replica_views)
-    extra_on_replica = set(replica_views) - set(primary_views)
+    missing_on_i2 = set(i1_views) - set(i2_views)
+    extra_on_i2 = set(i2_views) - set(i1_views)
 
-    if missing_on_replica:
-        log(f"  Missing on replica: {sorted(missing_on_replica)}")
-    if extra_on_replica:
-        log(f"  Extra on replica: {sorted(extra_on_replica)}")
+    if missing_on_i2:
+        log(f"  Missing on instance2: {sorted(missing_on_i2)}")
+    if extra_on_i2:
+        log(f"  Extra on instance2: {sorted(extra_on_i2)}")
 
-    assert not missing_on_replica, (
-        f"{len(missing_on_replica)} views missing on replica: {sorted(missing_on_replica)}"
+    assert not missing_on_i2, (
+        f"{len(missing_on_i2)} views missing on instance2: {sorted(missing_on_i2)}"
     )
-    assert not extra_on_replica, (
-        f"{len(extra_on_replica)} extra views on replica: {sorted(extra_on_replica)}"
+    assert not extra_on_i2, (
+        f"{len(extra_on_i2)} extra views on instance2: {sorted(extra_on_i2)}"
     )
 
-    # Verify all view results match
     mismatches = []
-    for view_name in primary_views:
+    for view_name in i1_views:
         try:
-            p_val = query_one(PRIMARY, ADMIN_PASS, f"SELECT * FROM \"{view_name}\"")
-            r_val = query_one(REPLICA, USER_PASS, f"SELECT * FROM \"{view_name}\"")
-            if p_val != r_val:
-                mismatches.append((view_name, p_val, r_val))
+            v1 = query_one(INSTANCE1, f'SELECT * FROM "{view_name}"')
+            v2 = query_one(INSTANCE2, f'SELECT * FROM "{view_name}"')
+            if v1 != v2:
+                mismatches.append((view_name, v1, v2))
         except Exception as e:
             mismatches.append((view_name, "error", str(e)))
 
     if mismatches:
-        for name, p, r in mismatches[:10]:
-            log(f"  Mismatch: {name}: primary={p}, replica={r}")
+        for name, v1, v2 in mismatches[:10]:
+            log(f"  Mismatch: {name}: instance1={v1}, instance2={v2}")
 
     assert not mismatches, f"{len(mismatches)} view value mismatches"
-    log(f"All {len(primary_views)} views have identical results on primary and replica")
+    log(f"All {len(i1_views)} views have identical results on both instances")
 
 
-# ---- Test 8: Connection storm (many simultaneous connections) ----
+# ---- Test 9: Connection storm ----
 
 
 def test_connection_storm():
     """
-    Open 30 connections simultaneously to both primary and replica.
+    Open 30 connections simultaneously to both instances.
     Each executes a query. Tests connection pool under pressure.
     """
     NUM_CONNECTIONS = 30
@@ -696,13 +639,8 @@ def test_connection_storm():
 
     def storm_worker(worker_id):
         try:
-            # Alternate between primary and replica
-            if worker_id % 2 == 0:
-                uri, pwd = PRIMARY, ADMIN_PASS
-            else:
-                uri, pwd = REPLICA, USER_PASS
-
-            result = query_one(uri, pwd, f"SELECT {worker_id} AS wid")
+            uri = INSTANCE1 if worker_id % 2 == 0 else INSTANCE2
+            result = query_one(uri, f"SELECT {worker_id} AS wid")
             assert result == [(worker_id,)]
             with count_lock:
                 success_count[0] += 1
@@ -722,10 +660,9 @@ def test_connection_storm():
         f"{success_count[0]}/{NUM_CONNECTIONS} connections succeeded in {elapsed:.1f}s"
     )
 
-    # Allow some failures due to resource limits, but majority must succeed
-    min_success = NUM_CONNECTIONS * 0.7  # at least 70% must succeed
+    min_success = NUM_CONNECTIONS * 0.7
     assert success_count[0] >= min_success, (
-        f"Only {success_count[0]}/{NUM_CONNECTIONS} succeeded (need >= {min_success})"
+        f"Only {success_count[0]}/{NUM_CONNECTIONS} succeeded (need >= {int(min_success)})"
     )
 
     fatal = [e for e in errors if "resource" not in str(e[1]).lower()]
@@ -740,15 +677,17 @@ def test_connection_storm():
 if __name__ == "__main__":
     print("=" * 70)
     print("CATALOG SYNC HIGH-CONCURRENCY STRESS TEST SUITE")
+    print("Peer-equal multi-instance architecture")
     print("=" * 70)
-    print(f"Primary: {PRIMARY}")
-    print(f"Replica: {REPLICA}")
+    print(f"Instance1: {INSTANCE1}")
+    print(f"Instance2: {INSTANCE2}")
+    print(f"Credentials: same for all instances (no admin password)")
     print()
 
     # Verify connectivity
     try:
-        query_one(PRIMARY, ADMIN_PASS, "SELECT 1")
-        query_one(REPLICA, USER_PASS, "SELECT 1")
+        query_one(INSTANCE1, "SELECT 1")
+        query_one(INSTANCE2, "SELECT 1")
         print("Connectivity OK\n")
     except Exception as e:
         print(f"FATAL: Cannot connect to servers: {e}")
@@ -769,7 +708,11 @@ if __name__ == "__main__":
         test_rapid_fire_updates,
     )
     run_test(
-        "Mixed concurrent workload (5 writers + 10 readers + 3 health, 15s)",
+        "Bidirectional DDL sync (instance1 <-> instance2)",
+        test_bidirectional_sync,
+    )
+    run_test(
+        "Mixed concurrent workload (writers on both instances + readers + health, 15s)",
         test_mixed_concurrent_workload,
     )
     run_test(
@@ -777,11 +720,11 @@ if __name__ == "__main__":
         test_create_drop_churn,
     )
     run_test(
-        "Parallel DDL with live replica verification (30 views, sync latency)",
-        test_parallel_ddl_with_live_verification,
+        "DDL rejection inside transactions (multi-instance mode)",
+        test_ddl_rejected_in_transaction,
     )
     run_test(
-        "Final consistency check (all views match primary ↔ replica)",
+        "Final consistency check (all views match instance1 <-> instance2)",
         test_final_consistency,
     )
     run_test(

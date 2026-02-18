@@ -89,12 +89,13 @@ pub struct ServerConfig {
     #[arg(long, env = "SECRET_KEY_PREVIOUS", default_value = "")]
     pub secret_key_previous: String,
 
-    /// Run mode: "standalone" (default), "primary", or "replica".
-    /// Controls DDL policy and catalog sync behavior.
+    /// Run mode: "standalone" (default, single-node) or "multi-instance" (peer-equal CAS DDL).
+    /// Legacy values "primary"/"replica" are accepted as aliases for "multi-instance" with a warning.
+    /// Auto-detects "multi-instance" if CATALOG_S3_BUCKET is set and run_mode is default.
     #[arg(long, env = "RUN_MODE", default_value = "standalone")]
     pub run_mode: String,
 
-    /// S3 bucket for catalog sync (required for primary/replica modes).
+    /// S3 bucket for catalog sync (required for multi-instance mode).
     #[arg(long, env = "CATALOG_S3_BUCKET", default_value = "")]
     pub catalog_s3_bucket: String,
 
@@ -217,6 +218,26 @@ pub fn build_init_sql(config: &ServerConfig) -> String {
 }
 
 impl ServerConfig {
+    /// Compute the effective run mode string, applying auto-detection.
+    /// If run_mode is "standalone" (the default) but CATALOG_S3_BUCKET is set,
+    /// auto-selects "multi-instance".
+    pub fn effective_run_mode(&self) -> String {
+        let mode = self.run_mode.to_lowercase();
+        // Backward compat: map old values to new names
+        match mode.as_str() {
+            "primary" | "replica" => "multi-instance".to_string(),
+            "standalone" | "" => {
+                // Auto-detect: if S3 bucket is set, use multi-instance
+                if !self.catalog_s3_bucket.is_empty() {
+                    "multi-instance".to_string()
+                } else {
+                    "standalone".to_string()
+                }
+            }
+            other => other.to_string(),
+        }
+    }
+
     pub fn effective_secret(&self) -> String {
         if self.secret_key.is_empty() {
             uuid::Uuid::new_v4().to_string()
@@ -304,11 +325,12 @@ impl ServerConfig {
             ));
         }
 
-        // Validate catalog S3 config for primary/replica modes
-        if self.run_mode == "primary" || self.run_mode == "replica" {
+        // Resolve effective run mode for validation
+        let effective_mode = self.effective_run_mode();
+        if effective_mode == "multi-instance" {
             if self.catalog_s3_bucket.is_empty() {
                 errors.push(
-                    "CATALOG_S3_BUCKET is required when RUN_MODE is primary or replica".to_string(),
+                    "CATALOG_S3_BUCKET is required when RUN_MODE is multi-instance".to_string(),
                 );
             }
             if self.catalog_sync_interval == 0 {

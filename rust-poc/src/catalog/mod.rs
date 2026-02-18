@@ -1,3 +1,4 @@
+pub mod manager;
 pub mod reconcile;
 pub mod s3;
 pub mod sync;

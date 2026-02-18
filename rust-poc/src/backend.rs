@@ -1,5 +1,6 @@
 use crate::audit::{audit_sql, AuditPolicy};
 use crate::cache::QueryCache;
+use crate::catalog::manager::CatalogManager;
 use crate::error::FlightSqlError;
 use crate::keepalive::KeepAliveStream;
 use crate::metrics::ServerMetrics;
@@ -243,11 +244,13 @@ pub struct DuckDBFlightSqlServer {
     shutdown_token: CancellationToken,
     /// HMAC key for stateless ticket signatures
     ticket_hmac_key: Vec<u8>,
-    /// Server run mode (standalone/primary/replica) — controls DDL policy
+    /// Server run mode (single-node/multi-instance) — controls DDL policy
     run_mode: RunMode,
     /// DDL serialization mutex — prevents concurrent catalog modifications
-    /// that can cause silent data loss in DuckDB under high concurrency
+    /// that can cause silent data loss in DuckDB under high concurrency (SingleNode mode)
     ddl_mutex: Arc<tokio::sync::Mutex<()>>,
+    /// CatalogManager for CAS DDL in multi-instance mode (None for SingleNode)
+    catalog_manager: Option<Arc<CatalogManager>>,
 }
 
 impl DuckDBFlightSqlServer {
@@ -255,6 +258,12 @@ impl DuckDBFlightSqlServer {
     /// Useful for creating additional connections (e.g., for catalog sync).
     pub fn shared_db(&self) -> &Arc<SharedDb> {
         &self.shared_db
+    }
+
+    /// Set the CatalogManager for multi-instance CAS DDL.
+    /// Called after build() when the shared_db is available to create the sync connection.
+    pub fn set_catalog_manager(&mut self, manager: Option<Arc<CatalogManager>>) {
+        self.catalog_manager = manager;
     }
 }
 
@@ -275,6 +284,7 @@ pub struct ServerBuildOpts {
     pub shutdown_token: CancellationToken,
     pub ticket_hmac_key: Vec<u8>,
     pub run_mode: RunMode,
+    pub catalog_manager: Option<Arc<CatalogManager>>,
 }
 
 impl DuckDBFlightSqlServer {
@@ -327,7 +337,8 @@ impl DuckDBFlightSqlServer {
             query_cache_ttl_secs: 0,
             shutdown_token,
             ticket_hmac_key: vec![],
-            run_mode: RunMode::Standalone,
+            run_mode: RunMode::SingleNode,
+            catalog_manager: None,
         })
     }
 
@@ -480,6 +491,7 @@ impl DuckDBFlightSqlServer {
             ticket_hmac_key: opts.ticket_hmac_key,
             run_mode: opts.run_mode,
             ddl_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            catalog_manager: opts.catalog_manager,
         })
     }
 
@@ -494,19 +506,15 @@ impl DuckDBFlightSqlServer {
             || upper.starts_with("DETACH")
     }
 
-    /// Check DDL permissions based on run mode and the caller's role from request extensions.
-    fn check_ddl_permission<T>(&self, sql: &str, request: &Request<T>) -> Result<(), Status> {
+    /// Check if DDL is allowed given the current run mode and transaction state.
+    /// In MultiInstance mode, DDL inside transactions is rejected (must use CAS).
+    fn check_ddl_context(&self, sql: &str, has_txn: bool) -> Result<(), Status> {
         if !Self::is_ddl(sql) {
             return Ok(());
         }
-        let role = request
-            .extensions()
-            .get::<crate::auth::AuthResult>()
-            .map(|r| r.role.as_str())
-            .unwrap_or("user");
         self.run_mode
-            .check_ddl_permission(role)
-            .map_err(|msg| Status::permission_denied(msg))
+            .check_ddl_in_transaction(has_txn)
+            .map_err(|msg| Status::invalid_argument(msg))
     }
 
     /// Open a new DuckDB connection on the shared database (for transactions).
@@ -1501,8 +1509,8 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         // SQL audit check
         audit_sql(&sql, &self.audit_policy).map_err(Status::from)?;
 
-        // DDL permission check (run mode + role)
-        self.check_ddl_permission(&sql, &request)?;
+        // DDL context check (multi-instance: reject DDL in transactions)
+        self.check_ddl_context(&sql, txn_id.is_some())?;
 
         // Generate a unique ticket handle
         let ticket_handle = uuid::Uuid::new_v4().to_string();
@@ -1662,15 +1670,16 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_put_statement_update(
         &self,
         ticket: CommandStatementUpdate,
-        request: Request<PeekableFlightDataStream>,
+        _request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
         // SQL audit check
         audit_sql(&ticket.query, &self.audit_policy).map_err(Status::from)?;
 
-        // DDL permission check (run mode + role)
-        self.check_ddl_permission(&ticket.query, &request)?;
-
         let txn_id = ticket.transaction_id.as_ref().map(|b| b.to_vec());
+
+        // DDL context check (multi-instance: reject DDL in transactions)
+        self.check_ddl_context(&ticket.query, txn_id.is_some())?;
+
         self.execute_update_on(&ticket.query, txn_id, &[]).await
     }
 
@@ -1679,7 +1688,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_action_create_prepared_statement(
         &self,
         query: ActionCreatePreparedStatementRequest,
-        request: Request<Action>,
+        _request: Request<Action>,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
         // Capacity check
         if self.prepared_statements.len() >= MAX_PREPARED_STATEMENTS {
@@ -1694,43 +1703,54 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         // SQL audit check
         audit_sql(&sql, &self.audit_policy).map_err(Status::from)?;
 
-        // DDL permission check (run mode + role)
-        self.check_ddl_permission(&sql, &request)?;
+        // DDL context check (multi-instance: reject DDL in transactions)
+        self.check_ddl_context(&sql, txn_id.is_some())?;
 
         if self.print_queries {
             tracing::info!("[Prepare] {}", sql);
         }
 
-        // DDL: execute immediately with DDL mutex (skip get_prepared_schemas which
+        // DDL: execute immediately (skip get_prepared_schemas which
         // executes DDL on the shared_db auto-commit connection without serialization).
         if Self::is_ddl(&sql) {
-            let _ddl_guard = self.ddl_mutex.lock().await;
             tracing::info!("[DDL] {}", sql);
 
-            if let Some(ref tid) = txn_id {
-                let entry = self
-                    .transactions
-                    .get(tid.as_slice())
-                    .ok_or_else(|| Status::not_found("Transaction not found for DDL"))?;
-                let guard = entry.connection.clone().lock_owned().await;
-                drop(entry); // release DashMap ref
-                let sql_clone = sql.clone();
-                tokio::task::spawn_blocking(move || {
-                    guard.execute_batch(&sql_clone)
-                })
-                .await
-                .map_err(|e| Status::internal(format!("DDL task join error: {e}")))?
-                .map_err(|e| Status::internal(format!("DDL failed: {e}")))?;
+            if self.run_mode == RunMode::MultiInstance {
+                // MultiInstance: CAS three-phase DDL via CatalogManager.
+                // DDL is always outside transactions (checked above by check_ddl_context).
+                let mgr = self.catalog_manager.as_ref()
+                    .ok_or_else(|| Status::internal("CatalogManager not initialized for multi-instance mode"))?;
+                mgr.execute_ddl_cas(&sql, 5).await
+                    .map_err(|e| Status::internal(format!("CAS DDL failed: {e}")))?;
             } else {
-                let conn = self.pool.get().await
-                    .map_err(|e| Status::internal(format!("Pool acquire for DDL: {e}")))?;
-                let sql_clone = sql.clone();
-                tokio::task::spawn_blocking(move || {
-                    conn.execute_batch(&sql_clone)
-                })
-                .await
-                .map_err(|e| Status::internal(format!("DDL task join error: {e}")))?
-                .map_err(|e| Status::internal(format!("DDL failed: {e}")))?;
+                // SingleNode: existing ddl_mutex + direct execution
+                let _ddl_guard = self.ddl_mutex.lock().await;
+
+                if let Some(ref tid) = txn_id {
+                    let entry = self
+                        .transactions
+                        .get(tid.as_slice())
+                        .ok_or_else(|| Status::not_found("Transaction not found for DDL"))?;
+                    let guard = entry.connection.clone().lock_owned().await;
+                    drop(entry); // release DashMap ref
+                    let sql_clone = sql.clone();
+                    tokio::task::spawn_blocking(move || {
+                        guard.execute_batch(&sql_clone)
+                    })
+                    .await
+                    .map_err(|e| Status::internal(format!("DDL task join error: {e}")))?
+                    .map_err(|e| Status::internal(format!("DDL failed: {e}")))?;
+                } else {
+                    let conn = self.pool.get().await
+                        .map_err(|e| Status::internal(format!("Pool acquire for DDL: {e}")))?;
+                    let sql_clone = sql.clone();
+                    tokio::task::spawn_blocking(move || {
+                        conn.execute_batch(&sql_clone)
+                    })
+                    .await
+                    .map_err(|e| Status::internal(format!("DDL task join error: {e}")))?
+                    .map_err(|e| Status::internal(format!("DDL failed: {e}")))?;
+                }
             }
 
             // DDL executed — store as prepared statement with empty schemas

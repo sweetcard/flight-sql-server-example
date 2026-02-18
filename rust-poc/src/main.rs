@@ -25,7 +25,8 @@ use tonic::transport::Server;
 use audit::AuditPolicy;
 use auth::{AuthConfig, AuthLayer, RateLimiter};
 use backend::{DuckDBFlightSqlServer, ServerBuildOpts};
-use catalog::sync::{CatalogState, SyncConfig};
+use catalog::manager::CatalogManager;
+use catalog::sync::CatalogState;
 use config::ServerConfig;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -86,8 +87,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("  Init SQL: {}", config::redact_sql(&init_sql));
     }
 
-    // Parse run mode
-    let run_mode = run_mode::RunMode::from_str(&cfg.run_mode)
+    // Parse run mode (using effective_run_mode for auto-detection)
+    let effective_mode = cfg.effective_run_mode();
+    let run_mode = run_mode::RunMode::from_str(&effective_mode)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
     // Auth configuration
@@ -123,8 +125,26 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.max_instance_lifetime,
     );
 
+    // Create CatalogManager for multi-instance mode
+    let (catalog_manager, catalog_state) = if run_mode.should_start_catalog_sync() {
+        let instance_id = uuid::Uuid::new_v4().to_string();
+        let state = Arc::new(CatalogState::new());
+
+        // S3 client will be created inside CatalogManager
+        let s3 = catalog::s3::S3Client::from_env(&cfg.catalog_s3_bucket, &cfg.catalog_s3_key)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { format!("S3 client init: {e}").into() })?;
+
+        // Create a dedicated sync connection — will be created after service.build()
+        // For now, we'll create it after service is built
+        (Some((s3, state.clone(), instance_id)), Some(state))
+    } else {
+        (None, None)
+    };
+
     // Create DuckDB backend with all modules wired in
-    let service = DuckDBFlightSqlServer::build(ServerBuildOpts {
+    // Note: catalog_manager is wired after service is built (needs shared_db for sync conn)
+    let mut service = DuckDBFlightSqlServer::build(ServerBuildOpts {
         database_filename: cfg.database_filename.clone(),
         readonly: cfg.readonly,
         init_sql,
@@ -140,34 +160,34 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_token: shutdown.clone(),
         ticket_hmac_key: auth_config.keys.ticket_hmac_key.clone(),
         run_mode,
+        catalog_manager: None, // Wired below after shared_db is available
     })?;
 
-    // Start catalog sync loop if in primary/replica mode
-    let catalog_state = if run_mode.should_start_catalog_sync() {
+    // Wire CatalogManager now that shared_db is available
+    let catalog_manager_arc = if let Some((s3, state, instance_id)) = catalog_manager {
         let sync_conn = service
             .shared_db()
             .connect()
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         let sync_conn = Arc::new(std::sync::Mutex::new(sync_conn));
 
-        let state = Arc::new(CatalogState::new());
-        let sync_config = SyncConfig {
-            poll_interval: std::time::Duration::from_secs(cfg.catalog_sync_interval),
-            bucket: cfg.catalog_s3_bucket.clone(),
-            key: cfg.catalog_s3_key.clone(),
-            instance_id: uuid::Uuid::new_v4().to_string(),
-            run_mode,
-        };
+        let mgr = Arc::new(CatalogManager::new(s3, sync_conn, state.clone(), instance_id));
 
+        // Start catalog sync loop
+        let mgr_clone = mgr.clone();
         let state_clone = state.clone();
+        let poll_interval = std::time::Duration::from_secs(cfg.catalog_sync_interval);
         tokio::spawn(async move {
-            catalog::sync::catalog_sync_loop(state_clone, sync_config, sync_conn).await;
+            catalog::sync::catalog_sync_loop(mgr_clone, state_clone, poll_interval).await;
         });
 
-        Some(state)
+        Some(mgr)
     } else {
         None
     };
+
+    // Inject CatalogManager into the service (needed for CAS DDL)
+    service.set_catalog_manager(catalog_manager_arc);
 
     let addr = cfg.listen_addr();
 
@@ -224,10 +244,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Mark as ready after server is configured.
-    // For replica mode, readiness also depends on initial catalog sync completing.
+    // For multi-instance mode, readiness also depends on initial catalog sync completing.
     health_state.set_ready(true);
 
-    // Spawn a task to update readiness based on catalog sync state (replica mode)
+    // Spawn a task to update readiness based on catalog sync state (multi-instance mode)
     if let Some(cat_state) = catalog_state {
         let hs = health_state.clone();
         tokio::spawn(async move {

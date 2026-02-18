@@ -1,4 +1,10 @@
+use crate::audit::{audit_sql, AuditPolicy};
+use crate::cache::QueryCache;
 use crate::error::FlightSqlError;
+use crate::keepalive::KeepAliveStream;
+use crate::metrics::ServerMetrics;
+use crate::query_gate::QueryGate;
+use crate::run_mode::RunMode;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -32,6 +38,7 @@ use futures::stream;
 use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::sync::OwnedMutexGuard;
 use once_cell::sync::Lazy;
+use tokio_util::sync::CancellationToken;
 use prost::Message;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
@@ -129,6 +136,8 @@ struct PreparedEntry {
     bound_params: Option<Vec<RecordBatch>>,
     /// Transaction ID this prepared statement belongs to (if any)
     transaction_id: Option<Vec<u8>>,
+    /// Last time this prepared statement was accessed (for TTL cleanup)
+    last_used: Instant,
 }
 
 // ---- Transaction store ----
@@ -160,6 +169,9 @@ impl Stream for TransactionLockedStream {
 }
 
 const TRANSACTION_TTL_SECS: u64 = 30;
+const PREPARED_STATEMENT_TTL_SECS: u64 = 1800; // 30 minutes
+const MAX_PREPARED_STATEMENTS: usize = 10000;
+const MAX_OPEN_TRANSACTIONS: usize = 10000;
 const CLEANUP_INTERVAL_SECS: u64 = 5;
 
 // ---- Shared raw database handle (Send+Sync wrapper) ----
@@ -212,13 +224,46 @@ pub struct DuckDBFlightSqlServer {
     print_queries: bool,
     /// Query timeout in seconds (0 = disabled)
     query_timeout: u64,
-    /// Prepared statements keyed by handle (UUID bytes)
-    prepared_statements: DashMap<Vec<u8>, PreparedEntry>,
+    /// Prepared statements keyed by handle (UUID bytes) — Arc for sharing with TTL cleanup
+    prepared_statements: Arc<DashMap<Vec<u8>, PreparedEntry>>,
     /// Active transactions keyed by transaction ID (Arc for sharing with spawn_blocking)
     transactions: Arc<DashMap<Vec<u8>, TransactionEntry>>,
     /// Results cache: GetFlightInfo stores results here so DoGet doesn't re-execute.
     /// This avoids double-execution of DML and temp-table visibility issues.
     results_cache: DashMap<Vec<u8>, (Arc<Schema>, Vec<RecordBatch>)>,
+    /// Concurrency gate for query execution (limits concurrent queries)
+    query_gate: Arc<QueryGate>,
+    /// SQL audit policy (statement/table/function blocking)
+    audit_policy: AuditPolicy,
+    /// Server metrics for Prometheus export
+    metrics: ServerMetrics,
+    /// Query result cache for non-transactional read-only queries
+    query_cache: Arc<QueryCache>,
+    /// Shutdown token for graceful shutdown propagation
+    shutdown_token: CancellationToken,
+    /// HMAC key for stateless ticket signatures
+    ticket_hmac_key: Vec<u8>,
+    /// Server run mode (standalone/primary/replica) — controls DDL policy
+    run_mode: RunMode,
+}
+
+/// Complete configuration for building a DuckDBFlightSqlServer with all features.
+pub struct ServerBuildOpts {
+    pub database_filename: String,
+    pub readonly: bool,
+    pub init_sql: String,
+    pub print_queries: bool,
+    pub pool_size: usize,
+    pub query_timeout: u64,
+    pub autoinstall: bool,
+    pub query_concurrency_limit: u32,
+    pub audit_policy: AuditPolicy,
+    pub metrics: ServerMetrics,
+    pub query_cache_capacity: usize,
+    pub query_cache_ttl_secs: u64,
+    pub shutdown_token: CancellationToken,
+    pub ticket_hmac_key: Vec<u8>,
+    pub run_mode: RunMode,
 }
 
 impl DuckDBFlightSqlServer {
@@ -250,6 +295,36 @@ impl DuckDBFlightSqlServer {
         query_timeout: u64,
         autoinstall: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Backward-compat wrapper: creates defaults for new fields
+        let shutdown_token = CancellationToken::new();
+        let metrics = {
+            let mut reg = prometheus_client::registry::Registry::default();
+            ServerMetrics::new(&mut reg)
+        };
+        Self::build(ServerBuildOpts {
+            database_filename: database_filename.to_string(),
+            readonly: _readonly,
+            init_sql: init_sql.to_string(),
+            print_queries,
+            pool_size,
+            query_timeout,
+            autoinstall,
+            query_concurrency_limit: u32::MAX,
+            audit_policy: AuditPolicy::default(),
+            metrics,
+            query_cache_capacity: 0,
+            query_cache_ttl_secs: 0,
+            shutdown_token,
+            ticket_hmac_key: vec![],
+            run_mode: RunMode::Standalone,
+        })
+    }
+
+    /// Build a fully-configured DuckDBFlightSqlServer with all modules wired in.
+    pub fn build(opts: ServerBuildOpts) -> Result<Self, Box<dyn std::error::Error>> {
+        let database_filename = &opts.database_filename;
+        let init_sql = &opts.init_sql;
+
         // Open shared database instance via C API
         let shared_db = if database_filename.is_empty() || database_filename == ":memory:" {
             SharedDb::open_in_memory()?
@@ -262,7 +337,7 @@ impl DuckDBFlightSqlServer {
 
         // Extension autoinstall: disabled by default for security (prevents runtime INSTALL)
         // Enable via DUCKDB_AUTOINSTALL=1 env var
-        if autoinstall {
+        if opts.autoinstall {
             conn.execute_batch("SET autoinstall_known_extensions = true")?;
         } else {
             conn.execute_batch("SET autoinstall_known_extensions = false")?;
@@ -293,50 +368,133 @@ impl DuckDBFlightSqlServer {
         let shared_db = Arc::new(shared_db);
 
         // Create connection pool
-        let pool = crate::pool::create_pool(shared_db.clone(), pool_size)?;
+        let pool = crate::pool::create_pool(shared_db.clone(), opts.pool_size)?;
 
         let transactions: Arc<DashMap<Vec<u8>, TransactionEntry>> = Arc::new(DashMap::new());
 
-        // Spawn background TTL cleanup task for abandoned transactions
+        // Create query gate
+        let query_gate = Arc::new(QueryGate::new(
+            opts.query_concurrency_limit,
+            opts.shutdown_token.clone(),
+        ));
+
+        // Create query cache
+        let query_cache = Arc::new(QueryCache::new(
+            opts.query_cache_capacity,
+            opts.query_cache_ttl_secs,
+        ));
+
+        let metrics = opts.metrics.clone();
+        let shutdown_token = opts.shutdown_token.clone();
+
+        // Shared prepared statement map (Arc for cleanup task access)
+        let ps_map: Arc<DashMap<Vec<u8>, PreparedEntry>> = Arc::new(DashMap::new());
+
+        // Spawn background TTL cleanup task for abandoned transactions and stale prepared statements
         {
             let txn_map = transactions.clone();
+            let ps_cleanup = ps_map.clone();
+            let cleanup_metrics = opts.metrics.clone();
+            let cleanup_shutdown = opts.shutdown_token.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(CLEANUP_INTERVAL_SECS)).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(CLEANUP_INTERVAL_SECS)) => {},
+                        _ = cleanup_shutdown.cancelled() => break,
+                    }
                     let now = Instant::now();
-                    let mut expired: Vec<Vec<u8>> = Vec::new();
+
+                    // Clean up expired transactions
+                    let mut expired_txns: Vec<Vec<u8>> = Vec::new();
                     for entry in txn_map.iter() {
                         if now.duration_since(entry.value().created_at).as_secs()
                             >= TRANSACTION_TTL_SECS
                         {
-                            expired.push(entry.key().clone());
+                            expired_txns.push(entry.key().clone());
                         }
                     }
-                    for tid in &expired {
+                    for tid in &expired_txns {
                         if let Some((_, entry)) = txn_map.remove(tid) {
                             tracing::warn!(
                                 "TTL cleanup: rolling back abandoned transaction {}",
                                 hex_encode(tid)
                             );
+                            cleanup_metrics.transactions_expired_total.inc();
+                            cleanup_metrics.transactions_active.dec();
                             // Best-effort rollback
                             if let Ok(guard) = entry.connection.try_lock_owned() {
                                 let _ = guard.execute_batch("ROLLBACK");
                             }
                         }
                     }
+
+                    // Clean up stale prepared statements
+                    let mut expired_ps: Vec<Vec<u8>> = Vec::new();
+                    for entry in ps_cleanup.iter() {
+                        if now.duration_since(entry.value().last_used).as_secs()
+                            >= PREPARED_STATEMENT_TTL_SECS
+                        {
+                            expired_ps.push(entry.key().clone());
+                        }
+                    }
+                    for handle in &expired_ps {
+                        if ps_cleanup.remove(handle).is_some() {
+                            cleanup_metrics.prepared_statements_active.dec();
+                        }
+                    }
+                    if !expired_ps.is_empty() {
+                        tracing::info!(
+                            "TTL cleanup: removed {} stale prepared statements",
+                            expired_ps.len()
+                        );
+                    }
                 }
+                tracing::info!("TTL cleanup task stopped (shutdown)");
             });
         }
 
         Ok(Self {
             pool,
             shared_db,
-            print_queries,
-            query_timeout,
-            prepared_statements: DashMap::new(),
+            print_queries: opts.print_queries,
+            query_timeout: opts.query_timeout,
+            prepared_statements: ps_map,
             transactions,
             results_cache: DashMap::new(),
+            query_gate,
+            audit_policy: opts.audit_policy,
+            metrics,
+            query_cache,
+            shutdown_token,
+            ticket_hmac_key: opts.ticket_hmac_key,
+            run_mode: opts.run_mode,
         })
+    }
+
+    /// Check if the SQL statement is a DDL statement.
+    fn is_ddl(sql: &str) -> bool {
+        let upper = sql.trim_start().to_uppercase();
+        upper.starts_with("CREATE")
+            || upper.starts_with("DROP")
+            || upper.starts_with("ALTER")
+            || upper.starts_with("TRUNCATE")
+            || upper.starts_with("ATTACH")
+            || upper.starts_with("DETACH")
+    }
+
+    /// Check DDL permissions based on run mode and the caller's role from request extensions.
+    fn check_ddl_permission<T>(&self, sql: &str, request: &Request<T>) -> Result<(), Status> {
+        if !Self::is_ddl(sql) {
+            return Ok(());
+        }
+        let role = request
+            .extensions()
+            .get::<crate::auth::AuthResult>()
+            .map(|r| r.role.as_str())
+            .unwrap_or("user");
+        self.run_mode
+            .check_ddl_permission(role)
+            .map_err(|msg| Status::permission_denied(msg))
     }
 
     /// Open a new DuckDB connection on the shared database (for transactions).
@@ -358,9 +516,12 @@ impl DuckDBFlightSqlServer {
         if self.query_timeout > 0 {
             match tokio::time::timeout(Duration::from_secs(self.query_timeout), fut).await {
                 Ok(result) => result,
-                Err(_) => Err(Status::from(FlightSqlError::DeadlineExceeded(
-                    format!("Query exceeded {}s timeout", self.query_timeout),
-                ))),
+                Err(_) => {
+                    self.metrics.query_timeouts_total.inc();
+                    Err(Status::from(FlightSqlError::DeadlineExceeded(
+                        format!("Query exceeded {}s timeout", self.query_timeout),
+                    )))
+                }
             }
         } else {
             fut.await
@@ -393,6 +554,12 @@ impl DuckDBFlightSqlServer {
             tracing::info!("[Query] {}", sql);
         }
 
+        // Acquire concurrency gate permit
+        let _permit = self.query_gate.acquire().await.map_err(|e| {
+            self.metrics.query_gate_rejections_total.inc();
+            e
+        })?;
+
         let sql = sql.to_string();
         let params = params.to_vec();
 
@@ -411,14 +578,36 @@ impl DuckDBFlightSqlServer {
             .map_err(|e| Status::internal(format!("Task join error: {e}")))?
             .map_err(Status::internal)
         } else {
+            // Non-transactional: check query cache first
+            if QueryCache::is_cacheable(&sql) && self.query_cache.is_enabled() {
+                let params_hash = QueryCache::hash_params(&params);
+                if let Some(cached) = self.query_cache.get(&sql, params_hash).await {
+                    tracing::debug!("[Cache hit] {}", sql);
+                    return Ok(cached);
+                }
+            }
+
+            self.metrics.pool_borrows_total.inc();
             let conn = self.pool.get().await
                 .map_err(|e| Status::internal(format!("Pool acquire error: {e}")))?;
-            tokio::task::spawn_blocking(move || {
+            let sql_for_cache = sql.clone();
+            let params_for_cache = params.clone();
+            let result = tokio::task::spawn_blocking(move || {
                 execute_query_impl(&conn, &sql, &params)
             })
             .await
             .map_err(|e| Status::internal(format!("Task join error: {e}")))?
-            .map_err(Status::internal)
+            .map_err(Status::internal)?;
+
+            // Store in cache if cacheable
+            if QueryCache::is_cacheable(&sql_for_cache) && self.query_cache.is_enabled() {
+                let params_hash = QueryCache::hash_params(&params_for_cache);
+                self.query_cache
+                    .put(&sql_for_cache, params_hash, result.0.clone(), result.1.clone())
+                    .await;
+            }
+
+            Ok(result)
         }
     }
 
@@ -435,6 +624,13 @@ impl DuckDBFlightSqlServer {
             tracing::info!("[Query/Stream] {}", sql);
         }
 
+        // Acquire owned permit — moved into spawn_blocking, released when DuckDB iteration completes
+        let permit = self.query_gate.acquire_owned().await.map_err(|e| {
+            self.metrics.query_gate_rejections_total.inc();
+            e
+        })?;
+
+        self.metrics.pool_borrows_total.inc();
         let conn = self.pool.get().await
             .map_err(|e| Status::internal(format!("Pool acquire error: {e}")))?;
         let sql = sql.to_string();
@@ -447,6 +643,8 @@ impl DuckDBFlightSqlServer {
         tokio::task::spawn_blocking(move || {
             // conn (deadpool Object) is moved into this closure and dropped when done,
             // returning the connection to the pool.
+            // permit (OwnedSemaphorePermit) is held for the duration of DuckDB execution.
+            let _permit = permit;
             let conn = &*conn;
 
             let mut stmt = match conn.prepare(&sql) {
@@ -495,6 +693,7 @@ impl DuckDBFlightSqlServer {
                     break; // receiver dropped (client disconnected)
                 }
             }
+            // _permit drops here — connection + gate released
         });
 
         let schema = schema_rx
@@ -519,6 +718,12 @@ impl DuckDBFlightSqlServer {
             tracing::info!("[Query/Stream] {}", sql);
         }
 
+        // Acquire owned permit — moved into spawn_blocking, released when DuckDB iteration completes
+        let permit = self.query_gate.acquire_owned().await.map_err(|e| {
+            self.metrics.query_gate_rejections_total.inc();
+            e
+        })?;
+
         let entry = self
             .transactions
             .get(txn_id)
@@ -532,6 +737,7 @@ impl DuckDBFlightSqlServer {
         let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<RecordBatch>(8);
 
         tokio::task::spawn_blocking(move || {
+            let _permit = permit; // hold gate permit during DuckDB iteration
             let mut stmt = match guard.prepare(&sql) {
                 Ok(s) => s,
                 Err(e) => {
@@ -578,7 +784,7 @@ impl DuckDBFlightSqlServer {
                     break; // receiver dropped (client disconnected)
                 }
             }
-            // guard (OwnedMutexGuard) drops here — connection available for COMMIT/ROLLBACK
+            // guard (OwnedMutexGuard) + _permit drop here — connection + gate released
         });
 
         let schema = schema_rx
@@ -634,6 +840,12 @@ impl DuckDBFlightSqlServer {
             tracing::info!("[Update] {}", sql);
         }
 
+        // Acquire concurrency gate permit
+        let _permit = self.query_gate.acquire().await.map_err(|e| {
+            self.metrics.query_gate_rejections_total.inc();
+            e
+        })?;
+
         let sql = sql.to_string();
         let params = params.to_vec();
 
@@ -652,6 +864,7 @@ impl DuckDBFlightSqlServer {
             .map_err(|e| Status::internal(format!("Task join error: {e}")))?
             .map_err(Status::internal)
         } else {
+            self.metrics.pool_borrows_total.inc();
             let conn = self.pool.get().await
                 .map_err(|e| Status::internal(format!("Pool acquire error: {e}")))?;
             tokio::task::spawn_blocking(move || {
@@ -1015,11 +1228,12 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         let builder = query.into_builder(&SQL_INFO_DATA);
         let schema = builder.schema();
         let batch = builder.build();
-        let stream = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
+        let encoder_stream = FlightDataEncoderBuilder::new()
+            .with_schema(schema.clone())
             .build(futures::stream::once(async { batch }))
             .map_err(Status::from);
-        Ok(Response::new(Box::pin(stream)))
+        let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), schema);
+        Ok(Response::new(Box::pin(ka_stream)))
     }
 
     // ---- Catalogs ----
@@ -1053,11 +1267,12 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         ]));
         let batches = rewrap_batches(&expected, batches);
         let batch_stream = stream::iter(batches.into_iter().map(Ok));
-        let flight_data_stream = FlightDataEncoderBuilder::new()
-            .with_schema(expected)
+        let encoder_stream = FlightDataEncoderBuilder::new()
+            .with_schema(expected.clone())
             .build(batch_stream)
             .map_err(Status::from);
-        Ok(Response::new(Box::pin(flight_data_stream)))
+        let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), expected);
+        Ok(Response::new(Box::pin(ka_stream)))
     }
 
     // ---- Schemas ----
@@ -1109,11 +1324,12 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         ]));
         let batches = rewrap_batches(&expected, batches);
         let batch_stream = stream::iter(batches.into_iter().map(Ok));
-        let flight_data_stream = FlightDataEncoderBuilder::new()
-            .with_schema(expected)
+        let encoder_stream = FlightDataEncoderBuilder::new()
+            .with_schema(expected.clone())
             .build(batch_stream)
             .map_err(Status::from);
-        Ok(Response::new(Box::pin(flight_data_stream)))
+        let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), expected);
+        Ok(Response::new(Box::pin(ka_stream)))
     }
 
     // ---- Tables ----
@@ -1180,11 +1396,12 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         ]));
         let batches = rewrap_batches(&expected, batches);
         let batch_stream = stream::iter(batches.into_iter().map(Ok));
-        let flight_data_stream = FlightDataEncoderBuilder::new()
-            .with_schema(expected)
+        let encoder_stream = FlightDataEncoderBuilder::new()
+            .with_schema(expected.clone())
             .build(batch_stream)
             .map_err(Status::from);
-        Ok(Response::new(Box::pin(flight_data_stream)))
+        let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), expected);
+        Ok(Response::new(Box::pin(ka_stream)))
     }
 
     // ---- Table Types ----
@@ -1218,11 +1435,12 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         ]));
         let batches = rewrap_batches(&expected, batches);
         let batch_stream = stream::iter(batches.into_iter().map(Ok));
-        let flight_data_stream = FlightDataEncoderBuilder::new()
-            .with_schema(expected)
+        let encoder_stream = FlightDataEncoderBuilder::new()
+            .with_schema(expected.clone())
             .build(batch_stream)
             .map_err(Status::from);
-        Ok(Response::new(Box::pin(flight_data_stream)))
+        let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), expected);
+        Ok(Response::new(Box::pin(ka_stream)))
     }
 
     // ---- Statement execution ----
@@ -1233,6 +1451,12 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     ) -> Result<Response<FlightInfo>, Status> {
         let sql = query.query.clone();
         let txn_id = query.transaction_id.as_ref().map(|b| b.to_vec());
+
+        // SQL audit check
+        audit_sql(&sql, &self.audit_policy).map_err(Status::from)?;
+
+        // DDL permission check (run mode + role)
+        self.check_ddl_permission(&sql, &request)?;
 
         // Generate a unique ticket handle
         let ticket_handle = uuid::Uuid::new_v4().to_string();
@@ -1326,27 +1550,29 @@ impl FlightSqlService for DuckDBFlightSqlServer {
                     let guard = entry.connection.clone().lock_owned().await;
 
                     let batch_stream = stream::iter(batches.into_iter().map(Ok));
-                    let flight_data_stream = FlightDataEncoderBuilder::new()
-                        .with_schema(schema)
+                    let encoder_stream = FlightDataEncoderBuilder::new()
+                        .with_schema(schema.clone())
                         .build(batch_stream)
                         .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
                     let locked_stream = TransactionLockedStream {
-                        inner: Box::pin(flight_data_stream),
+                        inner: Box::pin(encoder_stream),
                         _guard: guard,
                     };
+                    let ka_stream = KeepAliveStream::wrap(Box::pin(locked_stream), schema);
                     return Ok(Response::new(
-                        Box::pin(locked_stream) as <Self as FlightService>::DoGetStream
+                        Box::pin(ka_stream) as <Self as FlightService>::DoGetStream
                     ));
                 } else {
                     let batch_stream = stream::iter(batches.into_iter().map(Ok));
-                    let flight_data_stream = FlightDataEncoderBuilder::new()
-                        .with_schema(schema)
+                    let encoder_stream = FlightDataEncoderBuilder::new()
+                        .with_schema(schema.clone())
                         .build(batch_stream)
                         .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
+                    let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), schema);
                     return Ok(Response::new(
-                        Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
+                        Box::pin(ka_stream) as <Self as FlightService>::DoGetStream
                     ));
                 }
             }
@@ -1357,24 +1583,26 @@ impl FlightSqlService for DuckDBFlightSqlServer {
             let (schema, batch_stream) =
                 self.execute_query_streaming_txn(&sql, tid, &[]).await?;
 
-            let flight_data_stream = FlightDataEncoderBuilder::new()
-                .with_schema(schema)
+            let encoder_stream = FlightDataEncoderBuilder::new()
+                .with_schema(schema.clone())
                 .build(batch_stream.map(Ok))
                 .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
+            let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), schema);
             Ok(Response::new(
-                Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
+                Box::pin(ka_stream) as <Self as FlightService>::DoGetStream
             ))
         } else {
             let (schema, batch_stream) = self.execute_query_streaming(&sql, &[]).await?;
 
-            let flight_data_stream = FlightDataEncoderBuilder::new()
-                .with_schema(schema)
+            let encoder_stream = FlightDataEncoderBuilder::new()
+                .with_schema(schema.clone())
                 .build(batch_stream.map(Ok))
                 .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
+            let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), schema);
             Ok(Response::new(
-                Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
+                Box::pin(ka_stream) as <Self as FlightService>::DoGetStream
             ))
         }
     }
@@ -1383,8 +1611,14 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_put_statement_update(
         &self,
         ticket: CommandStatementUpdate,
-        _request: Request<PeekableFlightDataStream>,
+        request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        // SQL audit check
+        audit_sql(&ticket.query, &self.audit_policy).map_err(Status::from)?;
+
+        // DDL permission check (run mode + role)
+        self.check_ddl_permission(&ticket.query, &request)?;
+
         let txn_id = ticket.transaction_id.as_ref().map(|b| b.to_vec());
         self.execute_update_on(&ticket.query, txn_id, &[]).await
     }
@@ -1394,10 +1628,23 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_action_create_prepared_statement(
         &self,
         query: ActionCreatePreparedStatementRequest,
-        _request: Request<Action>,
+        request: Request<Action>,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
+        // Capacity check
+        if self.prepared_statements.len() >= MAX_PREPARED_STATEMENTS {
+            return Err(Status::from(FlightSqlError::ResourceExhausted(
+                "Too many prepared statements".to_string(),
+            )));
+        }
+
         let sql = query.query.clone();
         let txn_id = query.transaction_id.as_ref().map(|b| b.to_vec());
+
+        // SQL audit check
+        audit_sql(&sql, &self.audit_policy).map_err(Status::from)?;
+
+        // DDL permission check (run mode + role)
+        self.check_ddl_permission(&sql, &request)?;
 
         if self.print_queries {
             tracing::info!("[Prepare] {}", sql);
@@ -1469,8 +1716,10 @@ impl FlightSqlService for DuckDBFlightSqlServer {
                 parameter_schema,
                 bound_params: None,
                 transaction_id: txn_id,
+                last_used: Instant::now(),
             },
         );
+        self.metrics.prepared_statements_active.inc();
 
         Ok(ActionCreatePreparedStatementResult {
             prepared_statement_handle: handle.into(),
@@ -1485,7 +1734,9 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         _request: Request<Action>,
     ) -> Result<(), Status> {
         let handle = query.prepared_statement_handle.to_vec();
-        self.prepared_statements.remove(&handle);
+        if self.prepared_statements.remove(&handle).is_some() {
+            self.metrics.prepared_statements_active.dec();
+        }
         Ok(())
     }
 
@@ -1528,10 +1779,11 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         let handle = query.prepared_statement_handle.to_vec();
 
         let (sql, params, txn_id) = {
-            let entry = self
+            let mut entry = self
                 .prepared_statements
-                .get(&handle)
+                .get_mut(&handle)
                 .ok_or_else(|| Status::not_found("Prepared statement not found"))?;
+            entry.last_used = Instant::now();
             (
                 entry.sql.clone(),
                 entry.bound_params.clone().unwrap_or_default(),
@@ -1544,24 +1796,26 @@ impl FlightSqlService for DuckDBFlightSqlServer {
             let (schema, batch_stream) =
                 self.execute_query_streaming_txn(&sql, tid, &params).await?;
 
-            let flight_data_stream = FlightDataEncoderBuilder::new()
-                .with_schema(schema)
+            let encoder_stream = FlightDataEncoderBuilder::new()
+                .with_schema(schema.clone())
                 .build(batch_stream.map(Ok))
                 .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
+            let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), schema);
             Ok(Response::new(
-                Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
+                Box::pin(ka_stream) as <Self as FlightService>::DoGetStream
             ))
         } else {
             let (schema, batch_stream) = self.execute_query_streaming(&sql, &params).await?;
 
-            let flight_data_stream = FlightDataEncoderBuilder::new()
-                .with_schema(schema)
+            let encoder_stream = FlightDataEncoderBuilder::new()
+                .with_schema(schema.clone())
                 .build(batch_stream.map(Ok))
                 .map_err(|e: arrow_flight::error::FlightError| Status::from(e));
 
+            let ka_stream = KeepAliveStream::wrap(Box::pin(encoder_stream), schema);
             Ok(Response::new(
-                Box::pin(flight_data_stream) as <Self as FlightService>::DoGetStream
+                Box::pin(ka_stream) as <Self as FlightService>::DoGetStream
             ))
         }
     }
@@ -1577,6 +1831,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
 
         if let Some(mut entry) = self.prepared_statements.get_mut(&handle) {
             entry.bound_params = Some(batches);
+            entry.last_used = Instant::now();
         } else {
             return Err(Status::not_found("Prepared statement not found"));
         }
@@ -1596,10 +1851,11 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         let batches = collect_flight_data_batches(request).await?;
 
         let (sql, txn_id, params) = {
-            let entry = self
+            let mut entry = self
                 .prepared_statements
-                .get(&handle)
+                .get_mut(&handle)
                 .ok_or_else(|| Status::not_found("Prepared statement not found"))?;
+            entry.last_used = Instant::now();
             // Use batches from the request if available, otherwise fall back to bound_params
             let params = if batches.is_empty() {
                 entry.bound_params.clone().unwrap_or_default()
@@ -1608,6 +1864,9 @@ impl FlightSqlService for DuckDBFlightSqlServer {
             };
             (entry.sql.clone(), entry.transaction_id.clone(), params)
         };
+
+        // SQL audit check on the cached SQL
+        audit_sql(&sql, &self.audit_policy).map_err(Status::from)?;
 
         self.execute_update_on(&sql, txn_id, &params).await
     }
@@ -1619,6 +1878,13 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         _query: ActionBeginTransactionRequest,
         _request: Request<Action>,
     ) -> Result<ActionBeginTransactionResult, Status> {
+        // Capacity check
+        if self.transactions.len() >= MAX_OPEN_TRANSACTIONS {
+            return Err(Status::from(FlightSqlError::ResourceExhausted(
+                "Too many open transactions".to_string(),
+            )));
+        }
+
         let txn_id = uuid::Uuid::new_v4().to_string().into_bytes();
 
         let conn = self.open_new_connection()?;
@@ -1635,6 +1901,8 @@ impl FlightSqlService for DuckDBFlightSqlServer {
                 created_at: Instant::now(),
             },
         );
+        self.metrics.transactions_active.inc();
+        self.metrics.transactions_total.inc();
 
         Ok(ActionBeginTransactionResult {
             transaction_id: txn_id.into(),
@@ -1681,6 +1949,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
 
         // Remove from map after successful commit/rollback
         self.transactions.remove(&txn_id);
+        self.metrics.transactions_active.dec();
 
         Ok(result)
     }

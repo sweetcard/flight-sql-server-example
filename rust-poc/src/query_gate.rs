@@ -1,4 +1,6 @@
-use tokio::sync::Semaphore;
+use std::sync::Arc;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
@@ -7,19 +9,19 @@ use crate::error::FlightSqlError;
 /// Concurrency limiter for query execution.
 /// Uses a semaphore to limit concurrent queries and integrates with shutdown.
 pub struct QueryGate {
-    semaphore: Semaphore,
+    semaphore: Arc<Semaphore>,
     shutdown: CancellationToken,
 }
 
 impl QueryGate {
     pub fn new(max_concurrent: u32, shutdown: CancellationToken) -> Self {
         Self {
-            semaphore: Semaphore::new(max_concurrent as usize),
+            semaphore: Arc::new(Semaphore::new(max_concurrent as usize)),
             shutdown,
         }
     }
 
-    /// Acquire a permit. Returns error if server is shutting down.
+    /// Acquire a borrowed permit. Returns error if server is shutting down.
     pub async fn acquire(&self) -> Result<tokio::sync::SemaphorePermit<'_>, Status> {
         // Check shutdown first (biased) to avoid acquiring permits during drain
         tokio::select! {
@@ -28,6 +30,20 @@ impl QueryGate {
                 Err(Status::from(FlightSqlError::ShuttingDown))
             }
             permit = self.semaphore.acquire() => {
+                permit.map_err(|_| Status::from(FlightSqlError::ShuttingDown))
+            }
+        }
+    }
+
+    /// Acquire an owned permit that can be moved into spawn_blocking closures.
+    /// Returns error if server is shutting down.
+    pub async fn acquire_owned(&self) -> Result<OwnedSemaphorePermit, Status> {
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => {
+                Err(Status::from(FlightSqlError::ShuttingDown))
+            }
+            permit = Arc::clone(&self.semaphore).acquire_owned() => {
                 permit.map_err(|_| Status::from(FlightSqlError::ShuttingDown))
             }
         }

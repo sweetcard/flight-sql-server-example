@@ -78,6 +78,21 @@ pub struct ServerConfig {
     /// Log format: "text" (human-readable) or "json" (structured)
     #[arg(long, env = "LOG_FORMAT", default_value = "text")]
     pub log_format: String,
+
+    /// Separate admin password for elevated DDL privileges (optional).
+    /// When set, authenticating with this password grants the "admin" role.
+    #[arg(long, env = "ADMIN_PASSWORD", default_value = "")]
+    pub admin_password: String,
+
+    /// Previous secret key for zero-downtime key rotation.
+    /// When set, JWT and ticket verification will try both current and previous keys.
+    #[arg(long, env = "SECRET_KEY_PREVIOUS", default_value = "")]
+    pub secret_key_previous: String,
+
+    /// Run mode: "standalone" (default), "primary", or "replica".
+    /// Controls DDL policy and catalog sync behavior.
+    #[arg(long, env = "RUN_MODE", default_value = "standalone")]
+    pub run_mode: String,
 }
 
 /// Allowed env vars for `${VAR}` substitution in INIT_SQL.
@@ -315,6 +330,9 @@ mod tests {
             duckdb_threads: "".to_string(),
             duckdb_autoinstall: false,
             log_format: "text".to_string(),
+            admin_password: "".to_string(),
+            secret_key_previous: "".to_string(),
+            run_mode: "standalone".to_string(),
         }
     }
 

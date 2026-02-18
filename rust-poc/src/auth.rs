@@ -18,6 +18,13 @@ use tower::{Layer, Service};
 pub struct Claims {
     pub sub: String,
     pub exp: usize,
+    /// User role: "admin" or "user" (default)
+    #[serde(default = "default_role")]
+    pub role: String,
+}
+
+fn default_role() -> String {
+    "user".to_string()
 }
 
 /// Derived cryptographic keys from the master secret via HKDF-SHA256.
@@ -31,9 +38,15 @@ pub struct DerivedKeys {
 pub struct AuthConfig {
     pub username: String,
     pub password: String,
+    /// Optional separate admin password. If set, authenticating with this
+    /// password grants the "admin" role (DDL-capable in multi-instance mode).
+    pub admin_password: Option<String>,
     pub secret: String,
     /// Derived keys computed once from the master secret.
     pub keys: DerivedKeys,
+    /// Previous keys for zero-downtime key rotation.
+    /// When set, token/ticket verification tries current keys first, then previous.
+    pub keys_previous: Option<DerivedKeys>,
 }
 
 impl std::fmt::Debug for AuthConfig {
@@ -41,9 +54,18 @@ impl std::fmt::Debug for AuthConfig {
         f.debug_struct("AuthConfig")
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
+            .field("admin_password", &self.admin_password.as_ref().map(|_| "[REDACTED]"))
             .field("secret", &"[REDACTED]")
+            .field("has_previous_keys", &self.keys_previous.is_some())
             .finish()
     }
+}
+
+/// Result of successful credential validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthResult {
+    pub username: String,
+    pub role: String,
 }
 
 impl AuthConfig {
@@ -53,16 +75,46 @@ impl AuthConfig {
         Self {
             username,
             password,
+            admin_password: None,
             secret,
             keys,
+            keys_previous: None,
         }
     }
 
-    pub fn issue_token(&self, username: &str) -> Result<String, String> {
+    /// Create an AuthConfig with an admin password for dual-role auth.
+    pub fn with_admin_password(
+        username: String,
+        password: String,
+        admin_password: String,
+        secret: String,
+    ) -> Self {
+        let keys = derive_keys(&secret);
+        Self {
+            username,
+            password,
+            admin_password: Some(admin_password),
+            secret,
+            keys,
+            keys_previous: None,
+        }
+    }
+
+    /// Set previous secret key for zero-downtime key rotation.
+    pub fn with_previous_secret(mut self, previous_secret: &str) -> Self {
+        if !previous_secret.is_empty() {
+            self.keys_previous = Some(derive_keys(previous_secret));
+        }
+        self
+    }
+
+    /// Issue a JWT token encoding username and role (always uses current key).
+    pub fn issue_token(&self, username: &str, role: &str) -> Result<String, String> {
         let exp = now_secs() + 3600;
         let claims = Claims {
             sub: username.to_string(),
             exp: exp as usize,
+            role: role.to_string(),
         };
         encode(
             &Header::default(),
@@ -72,20 +124,61 @@ impl AuthConfig {
         .map_err(|e| format!("JWT encode error: {e}"))
     }
 
-    pub fn validate_token(&self, token: &str) -> Result<String, String> {
-        let data = decode::<Claims>(
+    /// Validate a JWT token, returning the username and role.
+    /// Tries current key first, then falls back to previous key if configured.
+    pub fn validate_token(&self, token: &str) -> Result<AuthResult, String> {
+        // Try current key
+        let current_result = decode::<Claims>(
             token,
             &DecodingKey::from_secret(&self.keys.jwt_signing_key),
             &Validation::default(),
-        )
-        .map_err(|e| format!("Invalid token: {e}"))?;
-        Ok(data.claims.sub)
+        );
+
+        if let Ok(data) = current_result {
+            return Ok(AuthResult {
+                username: data.claims.sub,
+                role: data.claims.role,
+            });
+        }
+
+        // Try previous key if configured
+        if let Some(ref prev_keys) = self.keys_previous {
+            if let Ok(data) = decode::<Claims>(
+                token,
+                &DecodingKey::from_secret(&prev_keys.jwt_signing_key),
+                &Validation::default(),
+            ) {
+                return Ok(AuthResult {
+                    username: data.claims.sub,
+                    role: data.claims.role,
+                });
+            }
+        }
+
+        // Both failed — return the original error
+        Err(current_result.unwrap_err().to_string())
     }
 
     /// Validate username and password using constant-time comparison.
-    pub fn validate_credentials(&self, user: &str, pass: &str) -> bool {
-        constant_time_eq(user.as_bytes(), self.username.as_bytes())
-            & constant_time_eq(pass.as_bytes(), self.password.as_bytes())
+    /// Returns the role ("admin" or "user") on success, None on failure.
+    pub fn validate_credentials(&self, user: &str, pass: &str) -> Option<String> {
+        let user_ok = constant_time_eq(user.as_bytes(), self.username.as_bytes());
+
+        // Check admin password first (if configured)
+        if let Some(ref admin_pass) = self.admin_password {
+            let admin_ok = constant_time_eq(pass.as_bytes(), admin_pass.as_bytes());
+            if user_ok & admin_ok {
+                return Some("admin".to_string());
+            }
+        }
+
+        // Check regular password
+        let pass_ok = constant_time_eq(pass.as_bytes(), self.password.as_bytes());
+        if user_ok & pass_ok {
+            return Some("user".to_string());
+        }
+
+        None
     }
 }
 
@@ -234,7 +327,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: http::Request<ReqBody>) -> Self::Future {
+    fn call(&mut self, mut req: http::Request<ReqBody>) -> Self::Future {
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let config = self.config.clone();
@@ -251,6 +344,7 @@ where
             let is_handshake = path.contains("Handshake");
 
             let mut bearer_token_for_response = None;
+            let mut auth_result: Option<AuthResult> = None;
 
             match auth_header.as_deref() {
                 Some(h) if h.starts_with("Basic ") => {
@@ -275,10 +369,14 @@ where
                     let creds = String::from_utf8(decoded).unwrap_or_default();
 
                     if let Some((user, pass)) = creds.split_once(':') {
-                        if config.validate_credentials(user, pass) {
-                            if let Ok(token) = config.issue_token(user) {
+                        if let Some(role) = config.validate_credentials(user, pass) {
+                            if let Ok(token) = config.issue_token(user, &role) {
                                 bearer_token_for_response = Some(token);
                             }
+                            auth_result = Some(AuthResult {
+                                username: user.to_string(),
+                                role,
+                            });
                         } else {
                             // Record failure for rate limiting
                             rate_limiter.lock().await.record_failure();
@@ -290,8 +388,13 @@ where
                 }
                 Some(h) if h.starts_with("Bearer ") => {
                     let token = &h[7..];
-                    if let Err(e) = config.validate_token(token) {
-                        return Ok(grpc_unauthenticated(&e));
+                    match config.validate_token(token) {
+                        Ok(result) => {
+                            auth_result = Some(result);
+                        }
+                        Err(e) => {
+                            return Ok(grpc_unauthenticated(&e));
+                        }
                     }
                 }
                 _ => {
@@ -301,6 +404,11 @@ where
                         return Ok(grpc_unauthenticated("Missing authorization header"));
                     }
                 }
+            }
+
+            // Inject auth result into request extensions so downstream services can read it
+            if let Some(result) = auth_result {
+                req.extensions_mut().insert(result);
             }
 
             let mut response = inner.call(req).await?;
@@ -343,25 +451,36 @@ mod tests {
     #[test]
     fn test_issue_and_validate_token() {
         let config = test_config();
-        let token = config.issue_token("test_user").unwrap();
+        let token = config.issue_token("test_user", "user").unwrap();
         assert!(!token.is_empty());
 
-        let subject = config.validate_token(&token).unwrap();
-        assert_eq!(subject, "test_user");
+        let result = config.validate_token(&token).unwrap();
+        assert_eq!(result.username, "test_user");
+        assert_eq!(result.role, "user");
+    }
+
+    #[test]
+    fn test_issue_token_admin_role() {
+        let config = test_config();
+        let token = config.issue_token("test_user", "admin").unwrap();
+        let result = config.validate_token(&token).unwrap();
+        assert_eq!(result.username, "test_user");
+        assert_eq!(result.role, "admin");
     }
 
     #[test]
     fn test_issue_token_custom_subject() {
         let config = test_config();
-        let token = config.issue_token("admin").unwrap();
-        let subject = config.validate_token(&token).unwrap();
-        assert_eq!(subject, "admin");
+        let token = config.issue_token("admin", "user").unwrap();
+        let result = config.validate_token(&token).unwrap();
+        assert_eq!(result.username, "admin");
+        assert_eq!(result.role, "user");
     }
 
     #[test]
     fn test_validate_token_wrong_secret() {
         let config = test_config();
-        let token = config.issue_token("test_user").unwrap();
+        let token = config.issue_token("test_user", "user").unwrap();
 
         let other_config = AuthConfig::new(
             "test_user".to_string(),
@@ -385,6 +504,23 @@ mod tests {
         let config = test_config();
         let result = config.validate_token("");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_token_legacy_no_role_defaults_to_user() {
+        // Tokens from before the role field was added should default to "user"
+        let config = test_config();
+        // Manually encode a token without role field
+        let exp = now_secs() + 3600;
+        #[derive(Serialize)]
+        struct LegacyClaims { sub: String, exp: u64 }
+        let token = encode(
+            &Header::default(),
+            &LegacyClaims { sub: "test_user".to_string(), exp },
+            &EncodingKey::from_secret(&config.keys.jwt_signing_key),
+        ).unwrap();
+        let result = config.validate_token(&token).unwrap();
+        assert_eq!(result.role, "user");
     }
 
     #[test]
@@ -422,25 +558,57 @@ mod tests {
     #[test]
     fn test_validate_credentials_correct() {
         let config = test_config();
-        assert!(config.validate_credentials("test_user", "test_pass"));
+        let result = config.validate_credentials("test_user", "test_pass");
+        assert_eq!(result, Some("user".to_string()));
     }
 
     #[test]
     fn test_validate_credentials_wrong_password() {
         let config = test_config();
-        assert!(!config.validate_credentials("test_user", "wrong_pass"));
+        assert!(config.validate_credentials("test_user", "wrong_pass").is_none());
     }
 
     #[test]
     fn test_validate_credentials_wrong_username() {
         let config = test_config();
-        assert!(!config.validate_credentials("wrong_user", "test_pass"));
+        assert!(config.validate_credentials("wrong_user", "test_pass").is_none());
     }
 
     #[test]
     fn test_validate_credentials_both_wrong() {
         let config = test_config();
-        assert!(!config.validate_credentials("wrong_user", "wrong_pass"));
+        assert!(config.validate_credentials("wrong_user", "wrong_pass").is_none());
+    }
+
+    // ---- Admin credential tests ----
+
+    fn admin_config() -> AuthConfig {
+        AuthConfig::with_admin_password(
+            "test_user".to_string(),
+            "test_pass".to_string(),
+            "admin_pass".to_string(),
+            "test_secret_key_12345".to_string(),
+        )
+    }
+
+    #[test]
+    fn test_validate_credentials_admin_password() {
+        let config = admin_config();
+        let result = config.validate_credentials("test_user", "admin_pass");
+        assert_eq!(result, Some("admin".to_string()));
+    }
+
+    #[test]
+    fn test_validate_credentials_regular_with_admin_configured() {
+        let config = admin_config();
+        let result = config.validate_credentials("test_user", "test_pass");
+        assert_eq!(result, Some("user".to_string()));
+    }
+
+    #[test]
+    fn test_validate_credentials_admin_wrong_user() {
+        let config = admin_config();
+        assert!(config.validate_credentials("wrong_user", "admin_pass").is_none());
     }
 
     // ---- HKDF key derivation tests ----
@@ -508,5 +676,72 @@ mod tests {
         }
         let err = rl.check().unwrap_err();
         assert!(err.contains("Rate limited"));
+    }
+
+    // ---- Key rotation tests ----
+
+    #[test]
+    fn test_key_rotation_current_key_works() {
+        let config = AuthConfig::new(
+            "user".to_string(),
+            "pass".to_string(),
+            "new-secret".to_string(),
+        ).with_previous_secret("old-secret");
+
+        let token = config.issue_token("user", "user").unwrap();
+        let result = config.validate_token(&token).unwrap();
+        assert_eq!(result.username, "user");
+    }
+
+    #[test]
+    fn test_key_rotation_previous_key_accepted() {
+        let old_config = AuthConfig::new(
+            "user".to_string(),
+            "pass".to_string(),
+            "old-secret".to_string(),
+        );
+        // Issue token with old key
+        let token = old_config.issue_token("user", "admin").unwrap();
+
+        // New config with rotated key
+        let new_config = AuthConfig::new(
+            "user".to_string(),
+            "pass".to_string(),
+            "new-secret".to_string(),
+        ).with_previous_secret("old-secret");
+
+        // Token signed by old key should still validate
+        let result = new_config.validate_token(&token).unwrap();
+        assert_eq!(result.username, "user");
+        assert_eq!(result.role, "admin");
+    }
+
+    #[test]
+    fn test_key_rotation_unknown_key_rejected() {
+        let unknown_config = AuthConfig::new(
+            "user".to_string(),
+            "pass".to_string(),
+            "unknown-secret".to_string(),
+        );
+        let token = unknown_config.issue_token("user", "user").unwrap();
+
+        let new_config = AuthConfig::new(
+            "user".to_string(),
+            "pass".to_string(),
+            "new-secret".to_string(),
+        ).with_previous_secret("old-secret");
+
+        assert!(new_config.validate_token(&token).is_err());
+    }
+
+    #[test]
+    fn test_key_rotation_no_previous_key() {
+        let config = AuthConfig::new(
+            "user".to_string(),
+            "pass".to_string(),
+            "my-secret".to_string(),
+        ).with_previous_secret(""); // Empty = no rotation
+
+        assert!(config.keys_previous.is_none());
     }
 }

@@ -245,6 +245,9 @@ pub struct DuckDBFlightSqlServer {
     ticket_hmac_key: Vec<u8>,
     /// Server run mode (standalone/primary/replica) — controls DDL policy
     run_mode: RunMode,
+    /// DDL serialization mutex — prevents concurrent catalog modifications
+    /// that can cause silent data loss in DuckDB under high concurrency
+    ddl_mutex: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DuckDBFlightSqlServer {
@@ -476,6 +479,7 @@ impl DuckDBFlightSqlServer {
             shutdown_token,
             ticket_hmac_key: opts.ticket_hmac_key,
             run_mode: opts.run_mode,
+            ddl_mutex: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -568,16 +572,24 @@ impl DuckDBFlightSqlServer {
             e
         })?;
 
+        let is_ddl = Self::is_ddl(sql);
         let sql = sql.to_string();
         let params = params.to_vec();
 
         if let Some(tid) = txn_id {
+            // For DDL: acquire DDL mutex and hold in spawn_blocking
+            let ddl_guard = if is_ddl {
+                Some(self.ddl_mutex.clone().lock_owned().await)
+            } else {
+                None
+            };
             let entry = self
                 .transactions
                 .get(&tid)
                 .ok_or_else(|| Status::from(FlightSqlError::TransactionNotFound(hex_encode(&tid))))?;
             let guard = entry.connection.clone().lock_owned().await;
             tokio::task::spawn_blocking(move || {
+                let _ddl_guard = ddl_guard; // hold DDL mutex during execution
                 let result = execute_query_impl(&*guard, &sql, &params);
                 drop(guard);
                 result
@@ -732,6 +744,15 @@ impl DuckDBFlightSqlServer {
             e
         })?;
 
+        // For DDL: acquire DDL mutex and hold it in spawn_blocking to serialize
+        // actual DuckDB execution. ADBC sends DoGet and COMMIT concurrently, so
+        // storing the guard in TransactionEntry doesn't work (COMMIT drops the entry).
+        let ddl_guard = if Self::is_ddl(sql) {
+            Some(self.ddl_mutex.clone().lock_owned().await)
+        } else {
+            None
+        };
+
         let entry = self
             .transactions
             .get(txn_id)
@@ -746,6 +767,7 @@ impl DuckDBFlightSqlServer {
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit; // hold gate permit during DuckDB iteration
+            let _ddl_guard = ddl_guard; // hold DDL mutex during DuckDB execution
             let mut stmt = match guard.prepare(&sql) {
                 Ok(s) => s,
                 Err(e) => {
@@ -854,16 +876,26 @@ impl DuckDBFlightSqlServer {
             e
         })?;
 
+        let is_ddl = Self::is_ddl(sql);
+
         let sql = sql.to_string();
         let params = params.to_vec();
 
         if let Some(tid) = txn_id {
+            // For DDL: acquire DDL mutex and hold it in spawn_blocking
+            let ddl_guard = if is_ddl {
+                Some(self.ddl_mutex.clone().lock_owned().await)
+            } else {
+                None
+            };
+
             let entry = self
                 .transactions
                 .get(&tid)
                 .ok_or_else(|| Status::from(FlightSqlError::TransactionNotFound(hex_encode(&tid))))?;
             let guard = entry.connection.clone().lock_owned().await;
             tokio::task::spawn_blocking(move || {
+                let _ddl_guard = ddl_guard; // hold DDL mutex during execution
                 let result = execute_update_impl(&*guard, &sql, &params);
                 drop(guard);
                 result
@@ -872,6 +904,12 @@ impl DuckDBFlightSqlServer {
             .map_err(|e| Status::internal(format!("Task join error: {e}")))?
             .map_err(Status::internal)
         } else {
+            // Non-transactional DDL: hold mutex for just this execution
+            let _ddl_guard = if is_ddl {
+                Some(self.ddl_mutex.lock().await)
+            } else {
+                None
+            };
             self.metrics.pool_borrows_total.inc();
             let conn = self.pool.get().await
                 .map_err(|e| Status::internal(format!("Pool acquire error: {e}")))?;
@@ -1469,7 +1507,12 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         // Generate a unique ticket handle
         let ticket_handle = uuid::Uuid::new_v4().to_string();
 
-        let schema = if let Some(ref tid) = txn_id {
+        let schema = if Self::is_ddl(&sql) {
+            // DDL: Skip get_prepared_schemas (which executes DDL on shared_db auto-commit connection).
+            // DDL is executed in do_action_create_prepared_statement with DDL mutex serialization.
+            // Return empty schema — ADBC doesn't need result schema for DDL.
+            Arc::new(Schema::empty())
+        } else if let Some(ref tid) = txn_id {
             // Transactional: try prepare-only first (fast, no execution, no caching).
             // This allows DoGet to stream results via channel instead of serving from cache.
             // Falls back to execute+cache for temp tables not visible from C API connection.
@@ -1656,6 +1699,64 @@ impl FlightSqlService for DuckDBFlightSqlServer {
 
         if self.print_queries {
             tracing::info!("[Prepare] {}", sql);
+        }
+
+        // DDL: execute immediately with DDL mutex (skip get_prepared_schemas which
+        // executes DDL on the shared_db auto-commit connection without serialization).
+        if Self::is_ddl(&sql) {
+            let _ddl_guard = self.ddl_mutex.lock().await;
+            tracing::info!("[DDL] {}", sql);
+
+            if let Some(ref tid) = txn_id {
+                let entry = self
+                    .transactions
+                    .get(tid.as_slice())
+                    .ok_or_else(|| Status::not_found("Transaction not found for DDL"))?;
+                let guard = entry.connection.clone().lock_owned().await;
+                drop(entry); // release DashMap ref
+                let sql_clone = sql.clone();
+                tokio::task::spawn_blocking(move || {
+                    guard.execute_batch(&sql_clone)
+                })
+                .await
+                .map_err(|e| Status::internal(format!("DDL task join error: {e}")))?
+                .map_err(|e| Status::internal(format!("DDL failed: {e}")))?;
+            } else {
+                let conn = self.pool.get().await
+                    .map_err(|e| Status::internal(format!("Pool acquire for DDL: {e}")))?;
+                let sql_clone = sql.clone();
+                tokio::task::spawn_blocking(move || {
+                    conn.execute_batch(&sql_clone)
+                })
+                .await
+                .map_err(|e| Status::internal(format!("DDL task join error: {e}")))?
+                .map_err(|e| Status::internal(format!("DDL failed: {e}")))?;
+            }
+
+            // DDL executed — store as prepared statement with empty schemas
+            let handle = uuid::Uuid::new_v4().as_bytes().to_vec();
+            let empty_schema = Arc::new(Schema::empty());
+            let dataset_schema_bytes = schema_to_ipc_bytes(&empty_schema)?;
+            let parameter_schema_bytes = schema_to_ipc_bytes(&empty_schema)?;
+
+            self.prepared_statements.insert(
+                handle.clone(),
+                PreparedEntry {
+                    sql,
+                    dataset_schema: empty_schema.clone(),
+                    parameter_schema: empty_schema,
+                    bound_params: None,
+                    transaction_id: txn_id,
+                    last_used: Instant::now(),
+                },
+            );
+            self.metrics.prepared_statements_active.inc();
+
+            return Ok(ActionCreatePreparedStatementResult {
+                prepared_statement_handle: handle.into(),
+                dataset_schema: dataset_schema_bytes,
+                parameter_schema: parameter_schema_bytes,
+            });
         }
 
         let (dataset_schema, parameter_schema) = if let Some(ref tid) = txn_id {
@@ -1955,7 +2056,9 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         .map_err(|e| Status::internal(format!("Task join error: {e}")))?
         .map_err(|e| Status::internal(format!("{sql} failed: {e}")))?;
 
-        // Remove from map after successful commit/rollback
+        // Remove from map after successful commit/rollback.
+        // This also drops the DDL guard (if held), releasing the DDL mutex
+        // AFTER the COMMIT has completed — ensuring full DDL→COMMIT serialization.
         self.transactions.remove(&txn_id);
         self.metrics.transactions_active.dec();
 

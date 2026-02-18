@@ -93,6 +93,18 @@ pub struct ServerConfig {
     /// Controls DDL policy and catalog sync behavior.
     #[arg(long, env = "RUN_MODE", default_value = "standalone")]
     pub run_mode: String,
+
+    /// S3 bucket for catalog sync (required for primary/replica modes).
+    #[arg(long, env = "CATALOG_S3_BUCKET", default_value = "")]
+    pub catalog_s3_bucket: String,
+
+    /// S3 object key for catalog JSON.
+    #[arg(long, env = "CATALOG_S3_KEY", default_value = "catalog.json")]
+    pub catalog_s3_key: String,
+
+    /// Catalog sync poll interval in seconds.
+    #[arg(long, env = "CATALOG_SYNC_INTERVAL", default_value = "5")]
+    pub catalog_sync_interval: u64,
 }
 
 /// Allowed env vars for `${VAR}` substitution in INIT_SQL.
@@ -292,6 +304,18 @@ impl ServerConfig {
             ));
         }
 
+        // Validate catalog S3 config for primary/replica modes
+        if self.run_mode == "primary" || self.run_mode == "replica" {
+            if self.catalog_s3_bucket.is_empty() {
+                errors.push(
+                    "CATALOG_S3_BUCKET is required when RUN_MODE is primary or replica".to_string(),
+                );
+            }
+            if self.catalog_sync_interval == 0 {
+                errors.push("CATALOG_SYNC_INTERVAL must be > 0".to_string());
+            }
+        }
+
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -333,6 +357,9 @@ mod tests {
             admin_password: "".to_string(),
             secret_key_previous: "".to_string(),
             run_mode: "standalone".to_string(),
+            catalog_s3_bucket: "".to_string(),
+            catalog_s3_key: "catalog.json".to_string(),
+            catalog_sync_interval: 5,
         }
     }
 

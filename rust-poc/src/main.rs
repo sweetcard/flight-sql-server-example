@@ -25,6 +25,7 @@ use tonic::transport::Server;
 use audit::AuditPolicy;
 use auth::{AuthConfig, AuthLayer, RateLimiter};
 use backend::{DuckDBFlightSqlServer, ServerBuildOpts};
+use catalog::sync::{CatalogState, SyncConfig};
 use config::ServerConfig;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -141,6 +142,33 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         run_mode,
     })?;
 
+    // Start catalog sync loop if in primary/replica mode
+    let catalog_state = if run_mode.should_start_catalog_sync() {
+        let sync_conn = service
+            .shared_db()
+            .connect()
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        let sync_conn = Arc::new(std::sync::Mutex::new(sync_conn));
+
+        let state = Arc::new(CatalogState::new());
+        let sync_config = SyncConfig {
+            poll_interval: std::time::Duration::from_secs(cfg.catalog_sync_interval),
+            bucket: cfg.catalog_s3_bucket.clone(),
+            key: cfg.catalog_s3_key.clone(),
+            instance_id: uuid::Uuid::new_v4().to_string(),
+            run_mode,
+        };
+
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            catalog::sync::catalog_sync_loop(state_clone, sync_config, sync_conn).await;
+        });
+
+        Some(state)
+    } else {
+        None
+    };
+
     let addr = cfg.listen_addr();
 
     tracing::info!("Flight SQL Server (Rust) starting");
@@ -154,6 +182,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("  Query concurrency limit: {}", cfg.query_concurrency_limit);
     tracing::info!("  Health port: {}", cfg.health_port);
     tracing::info!("  Run mode: {}", run_mode);
+    if run_mode.should_start_catalog_sync() {
+        tracing::info!("  Catalog S3: s3://{}/{}", cfg.catalog_s3_bucket, cfg.catalog_s3_key);
+        tracing::info!("  Catalog sync interval: {}s", cfg.catalog_sync_interval);
+    }
 
     // Spawn health check server
     {
@@ -191,8 +223,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("  TLS configured successfully");
     }
 
-    // Mark as ready after server is configured
+    // Mark as ready after server is configured.
+    // For replica mode, readiness also depends on initial catalog sync completing.
     health_state.set_ready(true);
+
+    // Spawn a task to update readiness based on catalog sync state (replica mode)
+    if let Some(cat_state) = catalog_state {
+        let hs = health_state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                hs.set_ready(cat_state.is_ready() || cat_state.initial_sync_done.load(std::sync::atomic::Ordering::SeqCst));
+            }
+        });
+    }
 
     // Serve with graceful shutdown
     builder

@@ -247,6 +247,14 @@ pub struct DuckDBFlightSqlServer {
     run_mode: RunMode,
 }
 
+impl DuckDBFlightSqlServer {
+    /// Get a reference to the shared database handle.
+    /// Useful for creating additional connections (e.g., for catalog sync).
+    pub fn shared_db(&self) -> &Arc<SharedDb> {
+        &self.shared_db
+    }
+}
+
 /// Complete configuration for building a DuckDBFlightSqlServer with all features.
 pub struct ServerBuildOpts {
     pub database_filename: String,

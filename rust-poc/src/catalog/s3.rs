@@ -16,9 +16,15 @@ pub struct HeadResult {
 
 impl S3Client {
     /// Create a new S3 client from environment config.
+    /// Reads AWS_ENDPOINT_URL, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION.
+    /// Enables path-style access for MinIO/S3-compatible storage.
     pub async fn from_env(bucket: &str, key: &str) -> Result<Self, FlightSqlError> {
         let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-        let client = aws_sdk_s3::Client::new(&config);
+        // Use path-style access for compatibility with MinIO and S3-compatible storage
+        let s3_config = aws_sdk_s3::config::Builder::from(&config)
+            .force_path_style(true)
+            .build();
+        let client = aws_sdk_s3::Client::from_conf(s3_config);
         Ok(Self {
             client,
             bucket: bucket.to_string(),
@@ -107,13 +113,14 @@ impl S3Client {
             .await
             .map_err(|e| {
                 let svc_err = e.into_service_error();
+                let msg = format!("{svc_err}");
+                let debug_msg = format!("{svc_err:?}");
                 // Check for precondition failed (CAS conflict)
-                if format!("{svc_err}").contains("PreconditionFailed")
-                    || format!("{svc_err}").contains("412")
-                {
+                if msg.contains("PreconditionFailed") || msg.contains("412") {
                     FlightSqlError::CatalogConflict { retries: 0 }
                 } else {
-                    FlightSqlError::S3(format!("PUT failed: {svc_err}"))
+                    FlightSqlError::S3(format!("PUT {}/{} failed: {} (debug: {})",
+                        self.bucket, self.key, msg, debug_msg))
                 }
             })?;
 

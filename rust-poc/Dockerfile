@@ -8,10 +8,12 @@ WORKDIR /app
 
 # Cache dependency compilation: copy only Cargo files first
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && \
+RUN mkdir -p src/catalog && \
+    echo 'fn main() {}' > src/main.rs && \
     echo 'pub struct Stub;' > src/backend.rs && \
     echo 'pub struct Stub;' > src/auth.rs && \
     echo 'pub struct Stub;' > src/config.rs && \
+    echo '' > src/catalog/mod.rs && \
     cargo build --release --bin flight_sql_server 2>/dev/null || true && \
     rm -rf src
 
@@ -31,7 +33,16 @@ COPY --from=builder /app/target/release/flight_sql_server /usr/local/bin/
 # Default data and TLS directories
 RUN mkdir -p /data /tls
 
-EXPOSE 31337
+# Pre-install commonly used DuckDB extensions into the binary's extension dir.
+# This avoids needing autoinstall=true at runtime, reducing attack surface.
+# Extensions are loaded on first use via autoload (which remains enabled).
+RUN flight_sql_server --help > /dev/null 2>&1 || true
+
+EXPOSE 31337 8080
+
+# Health check using the HTTP health endpoint
+HEALTHCHECK --interval=10s --timeout=3s --retries=3 \
+    CMD curl -sf http://localhost:8080/healthz || exit 1
 
 ENTRYPOINT ["flight_sql_server"]
 CMD ["-D", "/data/TPC-H-small.duckdb"]

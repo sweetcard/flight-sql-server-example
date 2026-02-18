@@ -1,6 +1,15 @@
+mod audit;
 mod auth;
 mod backend;
+mod catalog;
 mod config;
+mod error;
+mod health;
+mod keepalive;
+mod pool;
+mod query_gate;
+mod shutdown;
+mod ticket;
 
 use std::sync::Arc;
 
@@ -8,7 +17,7 @@ use arrow_flight::flight_service_server::FlightServiceServer;
 use clap::Parser;
 use tonic::transport::Server;
 
-use auth::{AuthConfig, AuthLayer};
+use auth::{AuthConfig, AuthLayer, RateLimiter};
 use backend::DuckDBFlightSqlServer;
 use config::ServerConfig;
 
@@ -35,32 +44,44 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
-    // Validate required password
-    if cfg.password.is_empty() {
-        eprintln!("Error: FLIGHT_PASSWORD environment variable or --password flag is required");
-        std::process::exit(1);
+    // Validate configuration
+    match cfg.validate() {
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("Config error: {e}");
+            }
+            std::process::exit(1);
+        }
+        Ok(warnings) => {
+            for w in &warnings {
+                tracing::warn!("Config warning: {w}");
+            }
+        }
     }
 
-    // Load init SQL from file if specified
-    let mut init_sql = cfg.init_sql_commands.clone();
-    if init_sql.is_empty() && !cfg.init_sql_commands_file.is_empty() {
-        init_sql = std::fs::read_to_string(&cfg.init_sql_commands_file)?;
+    // Build init SQL with env var expansion and resource limits
+    let init_sql = config::build_init_sql(&cfg);
+    if !init_sql.is_empty() {
+        tracing::info!("  Init SQL: {}", config::redact_sql(&init_sql));
     }
 
     // Create DuckDB backend
-    let service = DuckDBFlightSqlServer::new(
+    let service = DuckDBFlightSqlServer::with_options(
         &cfg.database_filename,
         cfg.readonly,
         &init_sql,
         cfg.print_queries,
+        cfg.connection_pool_size as usize,
+        cfg.query_timeout,
+        cfg.duckdb_autoinstall,
     )?;
 
     // Auth configuration
-    let auth_config = Arc::new(AuthConfig {
-        username: cfg.username.clone(),
-        password: cfg.password.clone(),
-        secret: cfg.effective_secret(),
-    });
+    let auth_config = Arc::new(AuthConfig::new(
+        cfg.username.clone(),
+        cfg.password.clone(),
+        cfg.effective_secret(),
+    ));
 
     let addr = cfg.listen_addr();
 
@@ -70,11 +91,28 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("  Database: {}", if cfg.database_filename.is_empty() { ":memory:" } else { &cfg.database_filename });
     tracing::info!("  TLS: {}", if cfg.tls.is_some() { "enabled" } else { "disabled" });
     tracing::info!("  Read-only: {}", cfg.readonly);
+    tracing::info!("  Pool size: {}", cfg.connection_pool_size);
+    tracing::info!("  Query timeout: {}s", cfg.query_timeout);
+    tracing::info!("  Health port: {}", cfg.health_port);
+
+    // Start health check server
+    let health_state = health::HealthState::new();
+    {
+        let health_port = cfg.health_port;
+        let state = health_state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = health::serve_health(health_port, state).await {
+                tracing::error!("Health server error: {e}");
+            }
+        });
+    }
 
     // Build gRPC server
     let flight_svc = FlightServiceServer::new(service);
+    let rate_limiter = Arc::new(tokio::sync::Mutex::new(RateLimiter::new()));
     let auth_layer = AuthLayer {
         config: auth_config,
+        rate_limiter,
     };
 
     let mut builder = Server::builder()
@@ -86,11 +124,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("  TLS configured successfully");
     }
 
-    // Serve
+    // Set up graceful shutdown
+    let shutdown = shutdown::shutdown_token(
+        cfg.graceful_shutdown_timeout,
+        cfg.max_instance_lifetime,
+    );
+
+    // Serve with graceful shutdown
     builder
         .add_service(flight_svc)
-        .serve(addr)
+        .serve_with_shutdown(addr, shutdown.cancelled_owned())
         .await?;
 
+    tracing::info!("Server shut down gracefully");
     Ok(())
 }

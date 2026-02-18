@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: flight-sql-server
+  labels:
+    app: flight-sql-server
+spec:
+  type: ClusterIP
+  ports:
+    - name: grpc
+      port: 31337
+      targetPort: grpc
+      protocol: TCP
+    - name: health
+      port: 8080
+      targetPort: health
+      protocol: TCP
+  selector:
+    app: flight-sql-server

@@ -1,0 +1,101 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flight-sql-server
+  labels:
+    app: flight-sql-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: flight-sql-server
+  template:
+    metadata:
+      labels:
+        app: flight-sql-server
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: flight-sql-server
+          image: flight-sql-server:latest
+          ports:
+            - containerPort: 31337
+              name: grpc
+              protocol: TCP
+            - containerPort: 8080
+              name: health
+              protocol: TCP
+          env:
+            - name: FLIGHT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: flight-sql-secrets
+                  key: password
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: flight-sql-secrets
+                  key: secret-key
+            - name: FLIGHT_USERNAME
+              value: "flight_username"
+            - name: FLIGHT_HOSTNAME
+              value: "0.0.0.0"
+            - name: CONNECTION_POOL_SIZE
+              value: "8"
+            - name: QUERY_TIMEOUT
+              value: "30"
+            - name: QUERY_CONCURRENCY_LIMIT
+              value: "8"
+            - name: HEALTH_PORT
+              value: "8080"
+            - name: GRACEFUL_SHUTDOWN_TIMEOUT
+              value: "25"
+            - name: MAX_INSTANCE_LIFETIME_SECS
+              value: "14400"
+            - name: DUCKDB_MEMORY_LIMIT
+              value: "4GB"
+            - name: DUCKDB_THREADS
+              value: "4"
+            - name: LOG_LEVEL
+              value: "info"
+          args:
+            - "-D"
+            - "/data/TPC-H-small.duckdb"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: health
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "8Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: flight-sql-data
+        - name: tls
+          secret:
+            secretName: flight-sql-tls
+            optional: true

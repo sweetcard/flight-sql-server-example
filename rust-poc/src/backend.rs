@@ -1,5 +1,7 @@
+use crate::error::FlightSqlError;
+
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -163,12 +165,12 @@ const CLEANUP_INTERVAL_SECS: u64 = 5;
 // ---- Shared raw database handle (Send+Sync wrapper) ----
 // All connections share the same duckdb_database so they see the same catalog.
 
-struct SharedDb(libduckdb_sys::duckdb_database);
+pub struct SharedDb(libduckdb_sys::duckdb_database);
 unsafe impl Send for SharedDb {}
 unsafe impl Sync for SharedDb {}
 
 impl SharedDb {
-    fn open(path: &str) -> Result<Self, String> {
+    pub fn open(path: &str) -> Result<Self, String> {
         use std::ffi::CString;
         let c_path = CString::new(path).map_err(|e| e.to_string())?;
         let mut db: libduckdb_sys::duckdb_database = std::ptr::null_mut();
@@ -179,17 +181,17 @@ impl SharedDb {
         Ok(Self(db))
     }
 
-    fn open_in_memory() -> Result<Self, String> {
+    pub fn open_in_memory() -> Result<Self, String> {
         Self::open(":memory:")
     }
 
     /// Create a new duckdb-rs Connection on this shared database instance.
-    fn connect(&self) -> Result<Connection, String> {
+    pub fn connect(&self) -> Result<Connection, String> {
         unsafe { Connection::open_from_raw(self.0).map_err(|e| e.to_string()) }
     }
 
     /// Get the raw database handle for C API calls.
-    fn raw(&self) -> libduckdb_sys::duckdb_database {
+    pub fn raw(&self) -> libduckdb_sys::duckdb_database {
         self.0
     }
 }
@@ -203,11 +205,13 @@ impl Drop for SharedDb {
 }
 
 pub struct DuckDBFlightSqlServer {
-    /// Default connection for autocommit queries
-    db: Arc<Mutex<Connection>>,
+    /// Connection pool for autocommit queries (replaces single Arc<Mutex<Connection>>)
+    pool: crate::pool::DuckDbPool,
     /// Shared database handle — all connections use this to share the same catalog
     shared_db: Arc<SharedDb>,
     print_queries: bool,
+    /// Query timeout in seconds (0 = disabled)
+    query_timeout: u64,
     /// Prepared statements keyed by handle (UUID bytes)
     prepared_statements: DashMap<Vec<u8>, PreparedEntry>,
     /// Active transactions keyed by transaction ID (Arc for sharing with spawn_blocking)
@@ -224,6 +228,28 @@ impl DuckDBFlightSqlServer {
         init_sql: &str,
         print_queries: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_options(database_filename, _readonly, init_sql, print_queries, 8, 0, true)
+    }
+
+    pub fn with_pool_size(
+        database_filename: &str,
+        _readonly: bool,
+        init_sql: &str,
+        print_queries: bool,
+        pool_size: usize,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_options(database_filename, _readonly, init_sql, print_queries, pool_size, 0, true)
+    }
+
+    pub fn with_options(
+        database_filename: &str,
+        _readonly: bool,
+        init_sql: &str,
+        print_queries: bool,
+        pool_size: usize,
+        query_timeout: u64,
+        autoinstall: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // Open shared database instance via C API
         let shared_db = if database_filename.is_empty() || database_filename == ":memory:" {
             SharedDb::open_in_memory()?
@@ -231,11 +257,16 @@ impl DuckDBFlightSqlServer {
             SharedDb::open(database_filename)?
         };
 
-        // Create main connection from the shared database
+        // Create an init connection from the shared database for setup
         let conn = shared_db.connect()?;
 
-        // Enable DuckDB extension autoinstall and autoload
-        conn.execute_batch("SET autoinstall_known_extensions = true")?;
+        // Extension autoinstall: disabled by default for security (prevents runtime INSTALL)
+        // Enable via DUCKDB_AUTOINSTALL=1 env var
+        if autoinstall {
+            conn.execute_batch("SET autoinstall_known_extensions = true")?;
+        } else {
+            conn.execute_batch("SET autoinstall_known_extensions = false")?;
+        }
         conn.execute_batch("SET autoload_known_extensions = true")?;
         // Set timezone to UTC for consistent TIMESTAMPTZ Arrow schema
         // (duckdb_type_to_arrow maps TIMESTAMP_TZ to Timestamp(us, "UTC"))
@@ -255,6 +286,14 @@ impl DuckDBFlightSqlServer {
                 }
             }
         }
+
+        // Drop init connection — pool connections will be created on demand
+        drop(conn);
+
+        let shared_db = Arc::new(shared_db);
+
+        // Create connection pool
+        let pool = crate::pool::create_pool(shared_db.clone(), pool_size)?;
 
         let transactions: Arc<DashMap<Vec<u8>, TransactionEntry>> = Arc::new(DashMap::new());
 
@@ -290,9 +329,10 @@ impl DuckDBFlightSqlServer {
         }
 
         Ok(Self {
-            db: Arc::new(Mutex::new(conn)),
-            shared_db: Arc::new(shared_db),
+            pool,
+            shared_db,
             print_queries,
+            query_timeout,
             prepared_statements: DashMap::new(),
             transactions,
             results_cache: DashMap::new(),
@@ -304,19 +344,46 @@ impl DuckDBFlightSqlServer {
         let conn = self
             .shared_db
             .connect()
-            .map_err(|e| Status::internal(format!("Failed to open connection: {e}")))?;
+            .map_err(|e| Status::from(FlightSqlError::Internal(format!("Failed to open connection: {e}"))))?;
         // Apply session settings consistent with the main connection
         let _ = conn.execute_batch("SET TimeZone = 'UTC'");
         Ok(conn)
     }
 
+    /// Wrap a future with an optional timeout. Returns DeadlineExceeded if timeout fires.
+    async fn with_timeout<T>(
+        &self,
+        fut: impl std::future::Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        if self.query_timeout > 0 {
+            match tokio::time::timeout(Duration::from_secs(self.query_timeout), fut).await {
+                Ok(result) => result,
+                Err(_) => Err(Status::from(FlightSqlError::DeadlineExceeded(
+                    format!("Query exceeded {}s timeout", self.query_timeout),
+                ))),
+            }
+        } else {
+            fut.await
+        }
+    }
+
     /// Execute a query on the default connection.
     async fn execute_query(&self, sql: &str) -> Result<(Arc<Schema>, Vec<RecordBatch>), Status> {
-        self.execute_query_on(sql, None, &[]).await
+        self.with_timeout(self.execute_query_on_inner(sql, None, &[])).await
     }
 
     /// Execute a query on a specific connection (default or transaction) with optional parameters.
     async fn execute_query_on(
+        &self,
+        sql: &str,
+        txn_id: Option<Vec<u8>>,
+        params: &[RecordBatch],
+    ) -> Result<(Arc<Schema>, Vec<RecordBatch>), Status> {
+        self.with_timeout(self.execute_query_on_inner(sql, txn_id, params)).await
+    }
+
+    /// Inner implementation of execute_query_on (without timeout wrapping).
+    async fn execute_query_on_inner(
         &self,
         sql: &str,
         txn_id: Option<Vec<u8>>,
@@ -333,7 +400,7 @@ impl DuckDBFlightSqlServer {
             let entry = self
                 .transactions
                 .get(&tid)
-                .ok_or_else(|| Status::not_found("Transaction not found"))?;
+                .ok_or_else(|| Status::from(FlightSqlError::TransactionNotFound(hex_encode(&tid))))?;
             let guard = entry.connection.clone().lock_owned().await;
             tokio::task::spawn_blocking(move || {
                 let result = execute_query_impl(&*guard, &sql, &params);
@@ -344,9 +411,9 @@ impl DuckDBFlightSqlServer {
             .map_err(|e| Status::internal(format!("Task join error: {e}")))?
             .map_err(Status::internal)
         } else {
-            let db = self.db.clone();
+            let conn = self.pool.get().await
+                .map_err(|e| Status::internal(format!("Pool acquire error: {e}")))?;
             tokio::task::spawn_blocking(move || {
-                let conn = db.lock().map_err(|e| e.to_string())?;
                 execute_query_impl(&conn, &sql, &params)
             })
             .await
@@ -368,7 +435,8 @@ impl DuckDBFlightSqlServer {
             tracing::info!("[Query/Stream] {}", sql);
         }
 
-        let db = self.db.clone();
+        let conn = self.pool.get().await
+            .map_err(|e| Status::internal(format!("Pool acquire error: {e}")))?;
         let sql = sql.to_string();
         let params = params.to_vec();
 
@@ -377,13 +445,9 @@ impl DuckDBFlightSqlServer {
         let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<RecordBatch>(8);
 
         tokio::task::spawn_blocking(move || {
-            let conn = match db.lock() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = schema_tx.send(Err(e.to_string()));
-                    return;
-                }
-            };
+            // conn (deadpool Object) is moved into this closure and dropped when done,
+            // returning the connection to the pool.
+            let conn = &*conn;
 
             let mut stmt = match conn.prepare(&sql) {
                 Ok(s) => s,
@@ -458,7 +522,7 @@ impl DuckDBFlightSqlServer {
         let entry = self
             .transactions
             .get(txn_id)
-            .ok_or_else(|| Status::not_found("Transaction not found"))?;
+            .ok_or_else(|| Status::from(FlightSqlError::TransactionNotFound(hex_encode(txn_id))))?;
         let guard = entry.connection.clone().lock_owned().await;
         let sql = sql.to_string();
         let params = params.to_vec();
@@ -531,11 +595,11 @@ impl DuckDBFlightSqlServer {
         sql: &str,
         params: Vec<duckdb::types::Value>,
     ) -> Result<(Arc<Schema>, Vec<RecordBatch>), Status> {
-        let db = self.db.clone();
+        let conn = self.pool.get().await
+            .map_err(|e| Status::internal(format!("Pool acquire error: {e}")))?;
         let sql = sql.to_string();
 
         tokio::task::spawn_blocking(move || -> Result<(Arc<Schema>, Vec<RecordBatch>), String> {
-            let conn = db.lock().map_err(|e| e.to_string())?;
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let refs: Vec<&dyn duckdb::ToSql> =
                 params.iter().map(|v| v as &dyn duckdb::ToSql).collect();
@@ -556,6 +620,16 @@ impl DuckDBFlightSqlServer {
         txn_id: Option<Vec<u8>>,
         params: &[RecordBatch],
     ) -> Result<i64, Status> {
+        self.with_timeout(self.execute_update_on_inner(sql, txn_id, params)).await
+    }
+
+    /// Inner implementation of execute_update_on (without timeout wrapping).
+    async fn execute_update_on_inner(
+        &self,
+        sql: &str,
+        txn_id: Option<Vec<u8>>,
+        params: &[RecordBatch],
+    ) -> Result<i64, Status> {
         if self.print_queries {
             tracing::info!("[Update] {}", sql);
         }
@@ -567,7 +641,7 @@ impl DuckDBFlightSqlServer {
             let entry = self
                 .transactions
                 .get(&tid)
-                .ok_or_else(|| Status::not_found("Transaction not found"))?;
+                .ok_or_else(|| Status::from(FlightSqlError::TransactionNotFound(hex_encode(&tid))))?;
             let guard = entry.connection.clone().lock_owned().await;
             tokio::task::spawn_blocking(move || {
                 let result = execute_update_impl(&*guard, &sql, &params);
@@ -578,9 +652,9 @@ impl DuckDBFlightSqlServer {
             .map_err(|e| Status::internal(format!("Task join error: {e}")))?
             .map_err(Status::internal)
         } else {
-            let db = self.db.clone();
+            let conn = self.pool.get().await
+                .map_err(|e| Status::internal(format!("Pool acquire error: {e}")))?;
             tokio::task::spawn_blocking(move || {
-                let conn = db.lock().map_err(|e| e.to_string())?;
                 execute_update_impl(&conn, &sql, &params)
             })
             .await

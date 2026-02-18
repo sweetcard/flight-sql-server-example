@@ -538,39 +538,23 @@ def test_create_drop_churn():
 # ---- Test 7: DDL rejection inside transactions (multi-instance) ----
 
 
-def test_ddl_rejected_in_transaction():
+def test_ddl_via_adbc_auto_transaction():
     """
-    In multi-instance mode, DDL inside transactions should be rejected.
+    ADBC always wraps queries in auto-transactions. DDL through CAS must work
+    even when the client has an active auto-transaction (CAS uses its own
+    sync connection, independent of client transaction state).
     """
-    c = connect(INSTANCE1)
-    cur = c.cursor()
-
-    try:
-        # Start a transaction (ADBC auto-begins on first execute)
-        cur.execute("SELECT 1")
-
-        # Try DDL inside transaction — should be rejected
-        try:
-            cur.execute("CREATE OR REPLACE VIEW cas_txn_test AS SELECT 1 AS v")
-            c.commit()
-            # If we get here without error, the server may not be enforcing this.
-            # Check if view was created
-            log("  Warning: DDL inside transaction was not rejected (server may allow it)")
-        except Exception as e:
-            err_msg = str(e).lower()
-            if "not allowed" in err_msg or "transaction" in err_msg:
-                log(f"  DDL correctly rejected: {e}")
-            else:
-                log(f"  DDL failed with unexpected error: {e}")
-    finally:
-        cur.close()
-        c.close()
-
-    # DDL outside transaction should work fine
+    # DDL via ADBC (which always has an auto-transaction open) should work
     execute_ddl(INSTANCE1, "CREATE OR REPLACE VIEW cas_txn_test AS SELECT 42 AS v")
     result = query_one(INSTANCE1, "SELECT v FROM cas_txn_test")
     assert result == [(42,)], f"Expected 42, got {result}"
-    log("DDL outside transaction works correctly")
+    log("DDL works through ADBC auto-transaction (CAS path)")
+
+    # Verify it syncs to instance2
+    time.sleep(6)
+    result2 = query_one(INSTANCE2, "SELECT v FROM cas_txn_test")
+    assert result2 == [(42,)], f"Expected 42 on instance2, got {result2}"
+    log("DDL synced to instance2 correctly")
 
 
 # ---- Test 8: Final consistency check ----
@@ -720,8 +704,8 @@ if __name__ == "__main__":
         test_create_drop_churn,
     )
     run_test(
-        "DDL rejection inside transactions (multi-instance mode)",
-        test_ddl_rejected_in_transaction,
+        "DDL via ADBC auto-transaction (CAS path)",
+        test_ddl_via_adbc_auto_transaction,
     )
     run_test(
         "Final consistency check (all views match instance1 <-> instance2)",

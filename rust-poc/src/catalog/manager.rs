@@ -124,28 +124,42 @@ impl CatalogManager {
     }
 
     /// Apply a DDL statement to the catalog in memory.
-    /// Executes the DDL on a temporary DuckDB connection to validate it,
-    /// then updates the catalog data structure.
+    /// First reconciles the S3 catalog into the local sync connection (so views
+    /// from other instances are present), then executes the new DDL and scans.
     async fn apply_ddl_to_catalog(
         &self,
         sql: &str,
         current_catalog: &Catalog,
     ) -> Result<Catalog, FlightSqlError> {
+        // Get local catalog state to compute reconciliation diff
+        let local_catalog = {
+            let inner = self.catalog_mutex.lock().await;
+            inner.local_catalog.clone()
+        };
+
         let sql_owned = sql.to_string();
         let instance_id = self.instance_id.clone();
         let current_version = current_catalog.version;
-        // Execute DDL on the sync connection to validate it and capture the resulting state
+        let remote_catalog = current_catalog.clone();
         let conn = self.sync_conn.clone();
         let new_views = tokio::task::spawn_blocking(move || {
             let conn = conn
                 .lock()
                 .map_err(|e| FlightSqlError::Internal(format!("Lock poisoned: {e}")))?;
 
-            // Execute the DDL
+            // Reconcile: bring sync_conn up to date with S3 catalog so that
+            // views from other instances are present before we scan.
+            let reconcile_cmds = reconcile_local(&local_catalog, &remote_catalog);
+            for cmd in &reconcile_cmds {
+                conn.execute_batch(cmd)
+                    .map_err(|e| FlightSqlError::Internal(format!("Reconcile DDL failed: {e}: {cmd}")))?;
+            }
+
+            // Execute the new DDL
             conn.execute_batch(&sql_owned)
                 .map_err(|e| FlightSqlError::Internal(format!("DDL failed: {e}")))?;
 
-            // Scan the resulting views
+            // Scan the resulting views (now includes remote + new)
             scan_local_views(&conn, &instance_id)
                 .map_err(|e| FlightSqlError::Internal(format!("View scan failed: {e}")))
         })

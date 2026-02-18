@@ -48,20 +48,6 @@ impl RunMode {
         matches!(self, Self::MultiInstance)
     }
 
-    /// Check if VIEW DDL is allowed inside a transaction.
-    /// In MultiInstance mode, VIEW DDL conflicts with cluster-level catalog semantics
-    /// and is rejected inside transactions.
-    pub fn check_ddl_in_transaction(&self, has_txn: bool) -> Result<(), String> {
-        if matches!(self, Self::MultiInstance) && has_txn {
-            Err(
-                "VIEW DDL not allowed inside transactions in multi-instance mode. \
-                 DDL must be issued outside of a transaction for cluster-wide CAS consistency."
-                    .to_string(),
-            )
-        } else {
-            Ok(())
-        }
-    }
 }
 
 impl std::fmt::Display for RunMode {
@@ -152,30 +138,6 @@ mod tests {
         assert!(RunMode::MultiInstance.ddl_requires_cas());
     }
 
-    #[test]
-    fn test_check_ddl_in_transaction_single_node_allows() {
-        // SingleNode allows DDL in transactions
-        assert!(RunMode::SingleNode.check_ddl_in_transaction(true).is_ok());
-        assert!(RunMode::SingleNode.check_ddl_in_transaction(false).is_ok());
-    }
-
-    #[test]
-    fn test_check_ddl_in_transaction_multi_instance_rejects() {
-        // MultiInstance rejects DDL inside transactions
-        assert!(RunMode::MultiInstance.check_ddl_in_transaction(true).is_err());
-        // But allows DDL outside transactions
-        assert!(RunMode::MultiInstance.check_ddl_in_transaction(false).is_ok());
-    }
-
-    #[test]
-    fn test_check_ddl_in_transaction_error_message() {
-        let err = RunMode::MultiInstance
-            .check_ddl_in_transaction(true)
-            .unwrap_err();
-        assert!(err.contains("not allowed"));
-        assert!(err.contains("transaction"));
-        assert!(err.contains("multi-instance"));
-    }
 
     #[test]
     fn test_display() {

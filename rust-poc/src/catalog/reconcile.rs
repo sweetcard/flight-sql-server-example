@@ -24,10 +24,9 @@ pub fn reconcile_core(local: &Catalog, remote: &Catalog) -> Vec<String> {
                 Some(local_def) => local_def.sql != remote_def.sql,
             };
             if needs_update {
-                // If the view already exists locally (update case), drop it first
-                if local.views.contains_key(name) {
-                    commands.push(format!("DROP VIEW IF EXISTS {}", quote_identifier(name)));
-                }
+                // Always drop first — the view may exist in DuckDB even if
+                // not tracked in the local catalog (e.g., concurrent CAS on same instance).
+                commands.push(format!("DROP VIEW IF EXISTS {}", quote_identifier(name)));
                 commands.push(remote_def.sql.clone());
             }
         }
@@ -131,8 +130,10 @@ mod tests {
         );
 
         let cmds = reconcile_core(&local, &remote);
-        assert_eq!(cmds.len(), 1);
-        assert!(cmds[0].contains("CREATE VIEW v1"));
+        // Always DROP IF EXISTS + CREATE (defensive against stale DuckDB state)
+        assert_eq!(cmds.len(), 2);
+        assert!(cmds[0].contains("DROP VIEW"));
+        assert!(cmds[1].contains("CREATE VIEW v1"));
     }
 
     #[test]

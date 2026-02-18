@@ -506,16 +506,6 @@ impl DuckDBFlightSqlServer {
             || upper.starts_with("DETACH")
     }
 
-    /// Check if DDL is allowed given the current run mode and transaction state.
-    /// In MultiInstance mode, DDL inside transactions is rejected (must use CAS).
-    fn check_ddl_context(&self, sql: &str, has_txn: bool) -> Result<(), Status> {
-        if !Self::is_ddl(sql) {
-            return Ok(());
-        }
-        self.run_mode
-            .check_ddl_in_transaction(has_txn)
-            .map_err(|msg| Status::invalid_argument(msg))
-    }
 
     /// Open a new DuckDB connection on the shared database (for transactions).
     fn open_new_connection(&self) -> Result<Connection, Status> {
@@ -1509,9 +1499,6 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         // SQL audit check
         audit_sql(&sql, &self.audit_policy).map_err(Status::from)?;
 
-        // DDL context check (multi-instance: reject DDL in transactions)
-        self.check_ddl_context(&sql, txn_id.is_some())?;
-
         // Generate a unique ticket handle
         let ticket_handle = uuid::Uuid::new_v4().to_string();
 
@@ -1677,9 +1664,6 @@ impl FlightSqlService for DuckDBFlightSqlServer {
 
         let txn_id = ticket.transaction_id.as_ref().map(|b| b.to_vec());
 
-        // DDL context check (multi-instance: reject DDL in transactions)
-        self.check_ddl_context(&ticket.query, txn_id.is_some())?;
-
         self.execute_update_on(&ticket.query, txn_id, &[]).await
     }
 
@@ -1703,9 +1687,6 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         // SQL audit check
         audit_sql(&sql, &self.audit_policy).map_err(Status::from)?;
 
-        // DDL context check (multi-instance: reject DDL in transactions)
-        self.check_ddl_context(&sql, txn_id.is_some())?;
-
         if self.print_queries {
             tracing::info!("[Prepare] {}", sql);
         }
@@ -1717,7 +1698,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
 
             if self.run_mode == RunMode::MultiInstance {
                 // MultiInstance: CAS three-phase DDL via CatalogManager.
-                // DDL is always outside transactions (checked above by check_ddl_context).
+                // CAS uses its own sync connection, independent of client transaction state.
                 let mgr = self.catalog_manager.as_ref()
                     .ok_or_else(|| Status::internal("CatalogManager not initialized for multi-instance mode"))?;
                 mgr.execute_ddl_cas(&sql, 5).await

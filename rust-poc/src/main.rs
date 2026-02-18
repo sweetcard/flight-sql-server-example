@@ -28,6 +28,11 @@ use backend::{DuckDBFlightSqlServer, ServerBuildOpts};
 use config::ServerConfig;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Install ring as the default TLS crypto provider (required by rustls 0.23+)
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("Failed to install rustls crypto provider");
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("flight-sql")

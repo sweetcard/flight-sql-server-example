@@ -34,6 +34,7 @@ libduckdb-sys = "1.4.4"
 tonic = { version = "0.13", features = ["tls-ring"] }
 tonic-health = "0.13"
 prost = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 # Tower middleware
 tower = { version = "0.5", features = ["util"] }

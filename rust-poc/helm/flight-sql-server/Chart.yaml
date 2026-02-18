@@ -1,0 +1,6 @@
+apiVersion: v2
+name: flight-sql-server
+description: Apache Arrow Flight SQL Server with DuckDB backend
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

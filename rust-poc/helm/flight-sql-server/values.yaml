@@ -1,0 +1,77 @@
+replicaCount: 2
+
+image:
+  repository: flight-sql-server
+  tag: latest
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  grpcPort: 31337
+  healthPort: 8080
+
+ingress:
+  enabled: false
+  className: nginx
+  host: flight-sql.example.com
+  tlsSecretName: flight-sql-ingress-tls
+  annotations:
+    nginx.ingress.kubernetes.io/backend-protocol: "GRPC"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+
+resources:
+  requests:
+    cpu: "500m"
+    memory: "1Gi"
+  limits:
+    cpu: "2"
+    memory: "8Gi"
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilization: 70
+  targetMemoryUtilization: 80
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+# Flight SQL server configuration
+config:
+  username: flight_username
+  databasePath: /data/TPC-H-small.duckdb
+  connectionPoolSize: 8
+  queryTimeout: 30
+  queryConcurrencyLimit: 8
+  healthPort: 8080
+  gracefulShutdownTimeout: 25
+  maxInstanceLifetime: 14400
+  duckdbMemoryLimit: "4GB"
+  duckdbThreads: "4"
+  duckdbAutoinstall: false
+  logLevel: info
+  logFormat: text
+  printQueries: false
+  readonly: false
+
+# Secrets (override in production)
+secrets:
+  password: ""  # Required: set via --set secrets.password=...
+  secretKey: "" # Optional: auto-generated if empty
+
+# Volume for database files
+persistence:
+  enabled: true
+  claimName: flight-sql-data
+  readOnly: true
+
+# TLS configuration
+tls:
+  enabled: false
+  secretName: flight-sql-tls
+
+terminationGracePeriodSeconds: 30

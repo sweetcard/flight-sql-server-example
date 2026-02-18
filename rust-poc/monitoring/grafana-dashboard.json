@@ -1,0 +1,217 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {
+      "title": "Request Rate",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(rate(flight_sql_requests_total[5m])) by (method)",
+          "legendFormat": "{{method}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "Error Rate",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "sum(rate(flight_sql_errors_total[5m])) by (error_type)",
+          "legendFormat": "{{error_type}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "Request Latency (p50/p95/p99)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum(rate(flight_sql_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p50"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(flight_sql_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p95"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(flight_sql_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      }
+    },
+    {
+      "title": "Active Requests",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "flight_sql_active_requests",
+          "legendFormat": "active"
+        }
+      ]
+    },
+    {
+      "title": "Connection Pool",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        {
+          "expr": "flight_sql_pool_active_connections",
+          "legendFormat": "active"
+        },
+        {
+          "expr": "flight_sql_pool_size",
+          "legendFormat": "max"
+        }
+      ]
+    },
+    {
+      "title": "Pool Borrow Rate",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "expr": "rate(flight_sql_pool_borrows_total[5m])",
+          "legendFormat": "borrows/s"
+        },
+        {
+          "expr": "rate(flight_sql_pool_borrow_errors_total[5m])",
+          "legendFormat": "errors/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "Prepared Statements",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 12 },
+      "targets": [
+        {
+          "expr": "flight_sql_prepared_statements_active",
+          "legendFormat": "active"
+        }
+      ]
+    },
+    {
+      "title": "Transactions",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "targets": [
+        {
+          "expr": "flight_sql_transactions_active",
+          "legendFormat": "active"
+        },
+        {
+          "expr": "rate(flight_sql_transactions_total[5m])",
+          "legendFormat": "created/s"
+        },
+        {
+          "expr": "rate(flight_sql_transactions_expired_total[5m])",
+          "legendFormat": "expired/s"
+        }
+      ]
+    },
+    {
+      "title": "Auth",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "targets": [
+        {
+          "expr": "rate(flight_sql_auth_attempts_total[5m])",
+          "legendFormat": "attempts/s"
+        },
+        {
+          "expr": "rate(flight_sql_auth_failures_total[5m])",
+          "legendFormat": "failures/s"
+        },
+        {
+          "expr": "rate(flight_sql_auth_lockouts_total[5m])",
+          "legendFormat": "lockouts/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "title": "Catalog Sync",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "targets": [
+        {
+          "expr": "flight_sql_catalog_version",
+          "legendFormat": "version"
+        },
+        {
+          "expr": "rate(flight_sql_catalog_syncs_total[5m])",
+          "legendFormat": "syncs/s"
+        },
+        {
+          "expr": "rate(flight_sql_catalog_sync_errors_total[5m])",
+          "legendFormat": "errors/s"
+        }
+      ]
+    },
+    {
+      "title": "Query Gate",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "targets": [
+        {
+          "expr": "rate(flight_sql_query_timeouts_total[5m])",
+          "legendFormat": "timeouts/s"
+        },
+        {
+          "expr": "rate(flight_sql_query_gate_rejections_total[5m])",
+          "legendFormat": "rejections/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": ["flight-sql", "duckdb"],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "title": "Flight SQL Server",
+  "uid": "flight-sql-server"
+}

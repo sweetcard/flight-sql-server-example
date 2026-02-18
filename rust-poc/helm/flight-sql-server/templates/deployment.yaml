@@ -1,0 +1,119 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app: {{ .Release.Name }}
+    chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      containers:
+        - name: flight-sql-server
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: {{ .Values.service.grpcPort }}
+              name: grpc
+              protocol: TCP
+            - containerPort: {{ .Values.config.healthPort }}
+              name: health
+              protocol: TCP
+          env:
+            - name: FLIGHT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: password
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: secret-key
+            - name: FLIGHT_USERNAME
+              value: {{ .Values.config.username | quote }}
+            - name: FLIGHT_HOSTNAME
+              value: "0.0.0.0"
+            - name: CONNECTION_POOL_SIZE
+              value: {{ .Values.config.connectionPoolSize | quote }}
+            - name: QUERY_TIMEOUT
+              value: {{ .Values.config.queryTimeout | quote }}
+            - name: QUERY_CONCURRENCY_LIMIT
+              value: {{ .Values.config.queryConcurrencyLimit | quote }}
+            - name: HEALTH_PORT
+              value: {{ .Values.config.healthPort | quote }}
+            - name: GRACEFUL_SHUTDOWN_TIMEOUT
+              value: {{ .Values.config.gracefulShutdownTimeout | quote }}
+            - name: MAX_INSTANCE_LIFETIME_SECS
+              value: {{ .Values.config.maxInstanceLifetime | quote }}
+            - name: DUCKDB_MEMORY_LIMIT
+              value: {{ .Values.config.duckdbMemoryLimit | quote }}
+            - name: DUCKDB_THREADS
+              value: {{ .Values.config.duckdbThreads | quote }}
+            {{- if .Values.config.duckdbAutoinstall }}
+            - name: DUCKDB_AUTOINSTALL
+              value: "true"
+            {{- end }}
+            - name: LOG_LEVEL
+              value: {{ .Values.config.logLevel | quote }}
+            - name: LOG_FORMAT
+              value: {{ .Values.config.logFormat | quote }}
+            {{- if .Values.config.printQueries }}
+            - name: PRINT_QUERIES
+              value: "true"
+            {{- end }}
+            {{- if .Values.config.readonly }}
+            - name: READONLY
+              value: "true"
+            {{- end }}
+          args:
+            - "-D"
+            - {{ .Values.config.databasePath | quote }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: health
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            {{- if .Values.persistence.enabled }}
+            - name: data
+              mountPath: /data
+              readOnly: {{ .Values.persistence.readOnly }}
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- if .Values.persistence.enabled }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.claimName }}
+        {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
+        {{- end }}

@@ -1,0 +1,136 @@
+groups:
+  - name: flight-sql-server
+    rules:
+      # High error rate (>5% of requests failing over 5 min)
+      - alert: FlightSQLHighErrorRate
+        expr: |
+          sum(rate(flight_sql_errors_total[5m]))
+          /
+          sum(rate(flight_sql_requests_total[5m]))
+          > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Flight SQL error rate above 5%"
+          description: "Error rate is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      # High request latency (p99 > 5s)
+      - alert: FlightSQLHighLatency
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(flight_sql_request_duration_seconds_bucket[5m])) by (le)
+          ) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Flight SQL p99 latency above 5s"
+          description: "p99 latency is {{ $value | humanizeDuration }}."
+
+      # Connection pool exhaustion (>80% utilization)
+      - alert: FlightSQLPoolExhaustion
+        expr: |
+          flight_sql_pool_active_connections
+          /
+          flight_sql_pool_size
+          > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Connection pool utilization above 80%"
+          description: "Pool utilization is {{ $value | humanizePercentage }}."
+
+      # Pool borrow failures
+      - alert: FlightSQLPoolBorrowErrors
+        expr: rate(flight_sql_pool_borrow_errors_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Connection pool borrow failures detected"
+          description: "{{ $value }} borrow failures per second."
+
+      # Auth lockout events
+      - alert: FlightSQLAuthLockout
+        expr: increase(flight_sql_auth_lockouts_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Auth rate limiter lockout triggered"
+          description: "{{ $value }} lockout events in the last 10 minutes."
+
+      # High auth failure rate
+      - alert: FlightSQLAuthFailureRate
+        expr: |
+          rate(flight_sql_auth_failures_total[5m])
+          /
+          rate(flight_sql_auth_attempts_total[5m])
+          > 0.3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Auth failure rate above 30%"
+          description: "Auth failure rate is {{ $value | humanizePercentage }}."
+
+      # Catalog sync failures
+      - alert: FlightSQLCatalogSyncFailure
+        expr: rate(flight_sql_catalog_sync_errors_total[5m]) > 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Catalog sync errors detected"
+          description: "{{ $value }} sync errors per second."
+
+      # Query timeouts
+      - alert: FlightSQLQueryTimeouts
+        expr: rate(flight_sql_query_timeouts_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated query timeout rate"
+          description: "{{ $value }} timeouts per second."
+
+      # Query gate rejections (concurrency limit reached)
+      - alert: FlightSQLQueryGateRejections
+        expr: rate(flight_sql_query_gate_rejections_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queries rejected at concurrency gate"
+          description: "{{ $value }} rejections per second."
+
+      # Too many prepared statements
+      - alert: FlightSQLPreparedStatementsHigh
+        expr: flight_sql_prepared_statements_active > 5000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High number of prepared statements"
+          description: "{{ $value }} active prepared statements (limit 10000)."
+
+      # Too many transactions
+      - alert: FlightSQLTransactionsHigh
+        expr: flight_sql_transactions_active > 5000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High number of open transactions"
+          description: "{{ $value }} active transactions."
+
+      # Transaction TTL expirations (leak indicator)
+      - alert: FlightSQLTransactionExpiry
+        expr: rate(flight_sql_transactions_expired_total[5m]) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated transaction TTL expirations"
+          description: "{{ $value }} expirations/sec. May indicate connection leaks."

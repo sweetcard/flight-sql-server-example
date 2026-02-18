@@ -1,11 +1,14 @@
 mod audit;
 mod auth;
 mod backend;
+mod cache;
 mod catalog;
 mod config;
+mod correlation;
 mod error;
 mod health;
 mod keepalive;
+mod metrics;
 mod pool;
 mod query_gate;
 mod shutdown;
@@ -39,10 +42,19 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         "error" => "error",
         _ => "info",
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    if cfg.log_format == "json" {
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .with_target(true)
+            .with_current_span(true)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .init();
+    }
 
     // Validate configuration
     match cfg.validate() {
@@ -95,8 +107,10 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("  Query timeout: {}s", cfg.query_timeout);
     tracing::info!("  Health port: {}", cfg.health_port);
 
-    // Start health check server
-    let health_state = health::HealthState::new();
+    // Start health check + metrics server
+    let metrics_state = metrics::MetricsState::new();
+    let health_state = health::HealthState::with_metrics(metrics_state.clone());
+    metrics_state.metrics.pool_size.set(cfg.connection_pool_size as i64);
     {
         let health_port = cfg.health_port;
         let state = health_state.clone();
@@ -116,7 +130,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut builder = Server::builder()
-        .layer(tower::ServiceBuilder::new().layer(auth_layer).into_inner());
+        .layer(
+            tower::ServiceBuilder::new()
+                .layer(correlation::CorrelationLayer)
+                .layer(auth_layer)
+                .into_inner(),
+        );
 
     // Configure TLS
     if let Some(tls) = cfg.tls_config()? {

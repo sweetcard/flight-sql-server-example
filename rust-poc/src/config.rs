@@ -74,6 +74,10 @@ pub struct ServerConfig {
     /// Enable DuckDB extension auto-install (disabled by default for security)
     #[arg(long, env = "DUCKDB_AUTOINSTALL", default_value = "false")]
     pub duckdb_autoinstall: bool,
+
+    /// Log format: "text" (human-readable) or "json" (structured)
+    #[arg(long, env = "LOG_FORMAT", default_value = "text")]
+    pub log_format: String,
 }
 
 /// Allowed env vars for `${VAR}` substitution in INIT_SQL.
@@ -310,6 +314,7 @@ mod tests {
             duckdb_memory_limit: "".to_string(),
             duckdb_threads: "".to_string(),
             duckdb_autoinstall: false,
+            log_format: "text".to_string(),
         }
     }
 

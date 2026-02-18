@@ -3,19 +3,31 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
 
-/// Shared state for health check endpoints.
+use crate::metrics::MetricsState;
+
+/// Combined state for health + metrics endpoints.
 #[derive(Clone)]
 pub struct HealthState {
     pub ready: Arc<AtomicBool>,
+    pub metrics: Option<MetricsState>,
 }
 
 impl HealthState {
     pub fn new() -> Self {
         Self {
             ready: Arc::new(AtomicBool::new(true)),
+            metrics: None,
+        }
+    }
+
+    pub fn with_metrics(metrics: MetricsState) -> Self {
+        Self {
+            ready: Arc::new(AtomicBool::new(true)),
+            metrics: Some(metrics),
         }
     }
 
@@ -42,11 +54,31 @@ async fn ready(State(state): State<HealthState>) -> StatusCode {
     }
 }
 
-/// Build the health check router.
+/// GET /metrics — Prometheus OpenMetrics text format.
+async fn metrics_handler(State(state): State<HealthState>) -> impl IntoResponse {
+    match &state.metrics {
+        Some(m) => {
+            let body = m.encode();
+            (
+                StatusCode::OK,
+                [("content-type", "application/openmetrics-text; version=1.0.0; charset=utf-8")],
+                body,
+            )
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            [("content-type", "text/plain; charset=utf-8")],
+            "metrics not configured".to_string(),
+        ),
+    }
+}
+
+/// Build the health check + metrics router.
 pub fn health_router(state: HealthState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/ready", get(ready))
+        .route("/metrics", get(metrics_handler))
         .with_state(state)
 }
 
@@ -121,5 +153,40 @@ mod tests {
         assert!(!state.is_ready());
         state.set_ready(true);
         assert!(state.is_ready());
+    }
+
+    #[tokio::test]
+    async fn test_metrics_endpoint_with_metrics() {
+        let metrics_state = MetricsState::new();
+        metrics_state.metrics.auth_attempts_total.inc();
+
+        let state = HealthState::with_metrics(metrics_state);
+        let app = health_router(state);
+
+        let req = Request::builder()
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("flight_sql_auth_attempts_total"));
+    }
+
+    #[tokio::test]
+    async fn test_metrics_endpoint_without_metrics() {
+        let state = HealthState::new();
+        let app = health_router(state);
+
+        let req = Request::builder()
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

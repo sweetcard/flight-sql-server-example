@@ -79,6 +79,12 @@ aws-config = "1"
 # Serialization
 serde_json = "1"
 
+# Metrics
+prometheus-client = "0.22"
+
+# Query cache
+lru = "0.12"
+
 # Error handling
 thiserror = "2"
 
@@ -88,4 +94,4 @@ bytes = "1"
 dashmap = "6"
 once_cell = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

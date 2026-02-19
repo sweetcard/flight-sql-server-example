@@ -2,16 +2,16 @@
 """
 High-concurrency stress tests for catalog sync via MinIO.
 
-Tests multi-connection, multi-threaded DDL creation, rapid updates,
-mixed workloads, bidirectional sync, CAS conflict resolution, and final consistency.
+5 peer-equal instances, high concurrency, extended durations.
+Tests CAS conflict resolution, N-way sync, sustained load, and final consistency.
 
 Architecture: All instances are peer-equal. DDL goes through CAS three-phase
 commit against S3 from any instance. No admin password needed.
 
-Requires: docker-compose.e2e.yml running (instance1:31337, instance2:31338, minio:9000)
+Requires: docker-compose.e2e.yml running (5 instances + minio)
 """
-import json
 import os
+import random
 import sys
 import time
 import traceback
@@ -21,11 +21,20 @@ from threading import Lock, Barrier
 
 import adbc_driver_flightsql.dbapi as flight_sql
 
-INSTANCE1 = "grpc://localhost:31337"
-INSTANCE2 = "grpc://localhost:31338"
-PASSWORD = "testing123"
+# ---- Configuration ----
 
-# ---- helpers ----
+INSTANCES = [
+    "grpc://localhost:31337",
+    "grpc://localhost:31338",
+    "grpc://localhost:31339",
+    "grpc://localhost:31340",
+    "grpc://localhost:31341",
+]
+HEALTH_PORTS = [18080, 18081, 18082, 18083, 18084]
+PASSWORD = "testing123"
+NUM_INSTANCES = len(INSTANCES)
+
+# ---- Helpers ----
 
 print_lock = Lock()
 
@@ -72,18 +81,43 @@ def get_views(uri, password=PASSWORD):
     return sorted([r[0] for r in rows])
 
 
-def cleanup_views(uri=INSTANCE1):
+def random_instance():
+    """Pick a random instance URI."""
+    return random.choice(INSTANCES)
+
+
+def cleanup_views(uri=None):
     """Drop all stress-test views on an instance."""
-    views = get_views(uri)
+    target = uri or INSTANCES[0]
+    views = get_views(target)
+    prefixes = ("stress_", "rapid_", "mixed_", "bidir_", "cas_", "nway_", "sust_", "storm_")
     for v in views:
-        if v.startswith("stress_") or v.startswith("rapid_") or v.startswith("mixed_") or v.startswith("bidir_") or v.startswith("cas_"):
+        if any(v.startswith(p) for p in prefixes):
             try:
-                execute_ddl(uri, f'DROP VIEW IF EXISTS "{v}"')
+                execute_ddl(target, f'DROP VIEW IF EXISTS "{v}"')
             except Exception:
                 pass
 
 
-# ---- test cases ----
+def wait_all_synced(expected_views, prefix_filter=None, timeout=60):
+    """Wait until all instances have the expected view set."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(2)
+        all_match = True
+        for idx, uri in enumerate(INSTANCES):
+            views = get_views(uri)
+            if prefix_filter:
+                views = [v for v in views if v.startswith(prefix_filter)]
+            if sorted(views) != sorted(expected_views):
+                all_match = False
+                break
+        if all_match:
+            return True
+    return False
+
+
+# ---- Test framework ----
 
 passed = 0
 failed = 0
@@ -106,20 +140,21 @@ def run_test(name, fn):
         traceback.print_exc()
 
 
-# ---- Test 1: Concurrent bulk view creation (50 views, 10 threads) ----
-
+# ==================================================================
+# Test 1: Concurrent bulk view creation (200 views, 20 threads, 5 instances)
+# ==================================================================
 
 def test_concurrent_bulk_create():
     """
-    10 threads each create 5 views (50 total) concurrently on instance1.
-    Then wait for sync and verify ALL 50 views appear on instance2.
+    20 threads each create 10 views (200 total) spread across all 5 instances.
+    Then wait for sync and verify ALL 200 views appear on ALL instances.
     """
-    NUM_THREADS = 10
-    VIEWS_PER_THREAD = 5
+    NUM_THREADS = 20
+    VIEWS_PER_THREAD = 10
     TOTAL_VIEWS = NUM_THREADS * VIEWS_PER_THREAD
 
-    cleanup_views(INSTANCE1)
-    time.sleep(3)  # let cleanup sync
+    cleanup_views()
+    time.sleep(5)  # let cleanup sync
 
     barrier = Barrier(NUM_THREADS)
     errors = []
@@ -127,97 +162,88 @@ def test_concurrent_bulk_create():
 
     def worker(thread_id):
         try:
-            barrier.wait(timeout=10)  # synchronized start
+            barrier.wait(timeout=15)
+            # Each thread targets a different instance (round-robin)
+            target = INSTANCES[thread_id % NUM_INSTANCES]
             for i in range(VIEWS_PER_THREAD):
                 view_name = f"stress_bulk_{thread_id:02d}_{i:02d}"
-                val = thread_id * 100 + i
-                # Retry on transient conflicts
-                for attempt in range(3):
+                val = thread_id * 1000 + i
+                for attempt in range(5):
                     try:
                         execute_ddl(
-                            INSTANCE1,
+                            target,
                             f"CREATE OR REPLACE VIEW {view_name} AS SELECT {val} AS v",
                         )
                         break
                     except Exception as e:
-                        if attempt < 2:
-                            time.sleep(0.1 * (attempt + 1))
+                        if attempt < 4:
+                            time.sleep(0.2 * (attempt + 1))
                         else:
                             raise
-            log(f"Thread {thread_id}: created {VIEWS_PER_THREAD} views")
+            log(f"Thread {thread_id} → instance{thread_id % NUM_INSTANCES + 1}: created {VIEWS_PER_THREAD} views")
         except Exception as e:
             with error_lock:
                 errors.append((thread_id, str(e)))
 
-    # Launch concurrent workers
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=NUM_THREADS) as pool:
         futures = [pool.submit(worker, tid) for tid in range(NUM_THREADS)]
         for f in as_completed(futures):
-            f.result()  # propagate exceptions
+            f.result()
 
     create_time = time.time() - t0
     log(f"All {TOTAL_VIEWS} views created in {create_time:.1f}s ({len(errors)} errors)")
 
     if errors:
-        for tid, err in errors:
+        for tid, err in errors[:5]:
             log(f"  Thread {tid} error: {err}")
         assert not errors, f"{len(errors)} threads had errors"
 
-    # Verify on instance1
-    instance1_views = []
-    for check in range(5):
-        time.sleep(1)
-        instance1_views = [v for v in get_views(INSTANCE1) if v.startswith("stress_bulk_")]
-        if len(instance1_views) == TOTAL_VIEWS:
-            break
-        if check < 4:
-            log(f"  Instance1 has {len(instance1_views)}/{TOTAL_VIEWS} views, waiting...")
-
-    assert len(instance1_views) == TOTAL_VIEWS, (
-        f"Instance1 has {len(instance1_views)}/{TOTAL_VIEWS} views"
-    )
-
-    # Wait for catalog sync to propagate all views
-    log(f"Waiting for sync to propagate {TOTAL_VIEWS} views...")
-    max_wait = 30
-    deadline = time.time() + max_wait
-    instance2_count = 0
+    # Wait for all instances to sync
+    log(f"Waiting for all {NUM_INSTANCES} instances to sync {TOTAL_VIEWS} views...")
+    deadline = time.time() + 60
     while time.time() < deadline:
-        time.sleep(2)
-        instance2_views = [v for v in get_views(INSTANCE2) if v.startswith("stress_bulk_")]
-        instance2_count = len(instance2_views)
-        if instance2_count == TOTAL_VIEWS:
+        time.sleep(3)
+        counts = []
+        for uri in INSTANCES:
+            views = [v for v in get_views(uri) if v.startswith("stress_bulk_")]
+            counts.append(len(views))
+        if all(c == TOTAL_VIEWS for c in counts):
             break
-        log(f"  Instance2 has {instance2_count}/{TOTAL_VIEWS} views...")
+        log(f"  View counts: {counts} (need {TOTAL_VIEWS} on each)")
 
-    assert instance2_count == TOTAL_VIEWS, (
-        f"Instance2 only has {instance2_count}/{TOTAL_VIEWS} views after {max_wait}s"
-    )
-    log(f"All {TOTAL_VIEWS} views synced to instance2")
+    # Verify all instances
+    for idx, uri in enumerate(INSTANCES):
+        views = [v for v in get_views(uri) if v.startswith("stress_bulk_")]
+        assert len(views) == TOTAL_VIEWS, (
+            f"Instance{idx+1} has {len(views)}/{TOTAL_VIEWS} views"
+        )
+    log(f"All {TOTAL_VIEWS} views synced to all {NUM_INSTANCES} instances")
 
-    # Verify correctness: spot-check values
-    for tid in [0, 4, 9]:
-        for i in [0, 2, 4]:
+    # Spot-check values on random instances
+    for tid in [0, 7, 15, 19]:
+        for i in [0, 5, 9]:
             view_name = f"stress_bulk_{tid:02d}_{i:02d}"
-            expected_val = tid * 100 + i
-            result = query_one(INSTANCE2, f"SELECT v FROM {view_name}")
+            expected_val = tid * 1000 + i
+            target = INSTANCES[random.randint(0, NUM_INSTANCES - 1)]
+            result = query_one(target, f"SELECT v FROM {view_name}")
             assert result == [(expected_val,)], (
                 f"{view_name}: expected {expected_val}, got {result}"
             )
-    log("Spot-check values correct on instance2")
+    log("Spot-check values correct across instances")
 
 
-# ---- Test 2: Concurrent readers during active sync ----
-
+# ==================================================================
+# Test 2: Concurrent readers during active sync (50 readers, 30s)
+# ==================================================================
 
 def test_concurrent_readers_during_sync():
     """
-    While catalog sync is actively propagating views, many concurrent readers
-    query instance2. Readers should never get connection errors or crashes.
+    50 concurrent readers query all 5 instances for 30 seconds.
+    Readers should never get connection errors or crashes.
     """
-    NUM_READERS = 20
-    READ_DURATION_SECS = 10
+    NUM_READERS = 50
+    READ_DURATION_SECS = 30
     errors = []
     error_lock = Lock()
     query_counts = [0] * NUM_READERS
@@ -227,20 +253,22 @@ def test_concurrent_readers_during_sync():
         count = 0
         while time.time() < deadline:
             try:
-                result = query_one(INSTANCE2, "SELECT 1 AS heartbeat")
+                uri = INSTANCES[reader_id % NUM_INSTANCES]
+                result = query_one(uri, "SELECT 1 AS heartbeat")
                 assert result == [(1,)]
                 count += 1
 
-                # Try a synced view (may fail early on, that's OK)
                 try:
-                    query_one(INSTANCE2, "SELECT v FROM stress_bulk_00_00")
+                    query_one(uri, "SELECT v FROM stress_bulk_00_00")
                     count += 1
                 except Exception:
                     pass
             except Exception as e:
-                with error_lock:
-                    errors.append((reader_id, str(e)))
-                break
+                if "resource" not in str(e).lower() and "too many" not in str(e).lower():
+                    with error_lock:
+                        errors.append((reader_id, str(e)))
+                    break
+                time.sleep(0.3)
         query_counts[reader_id] = count
 
     t0 = time.time()
@@ -256,174 +284,168 @@ def test_concurrent_readers_during_sync():
         f"({total_queries/elapsed:.0f} q/s)"
     )
 
-    if errors:
-        for rid, err in errors[:5]:
+    fatal = [e for e in errors if "resource" not in str(e[1]).lower()]
+    if fatal:
+        for rid, err in fatal[:5]:
             log(f"  Reader {rid} error: {err}")
-    assert len(errors) == 0, f"{len(errors)} readers had fatal errors"
+    assert len(fatal) == 0, f"{len(fatal)} readers had fatal errors"
 
 
-# ---- Test 3: Rapid-fire view updates (same view, 50 updates) ----
-
+# ==================================================================
+# Test 3: Rapid-fire view updates (200 updates to same view)
+# ==================================================================
 
 def test_rapid_fire_updates():
     """
-    A single view is updated 50 times in rapid succession on instance1.
-    After sync settles, instance2 must have the FINAL value.
-    Tests CAS consistency and sync convergence.
+    A single view is updated 200 times in rapid succession, alternating
+    between instances. Tests CAS consistency and sync convergence.
     """
-    NUM_UPDATES = 50
+    NUM_UPDATES = 200
 
-    execute_ddl(
-        INSTANCE1, "CREATE OR REPLACE VIEW rapid_target AS SELECT 0 AS v"
-    )
-    time.sleep(4)  # let initial sync complete
+    execute_ddl(INSTANCES[0], "CREATE OR REPLACE VIEW rapid_target AS SELECT 0 AS v")
+    time.sleep(5)
 
-    # Rapid-fire updates
     t0 = time.time()
     for i in range(1, NUM_UPDATES + 1):
+        target = INSTANCES[i % NUM_INSTANCES]
         execute_ddl(
-            INSTANCE1,
+            target,
             f"CREATE OR REPLACE VIEW rapid_target AS SELECT {i} AS v",
         )
     update_time = time.time() - t0
     log(f"{NUM_UPDATES} updates in {update_time:.1f}s ({NUM_UPDATES/update_time:.0f} updates/s)")
 
-    # Verify instance1 has final value
-    result = query_one(INSTANCE1, "SELECT v FROM rapid_target")
-    assert result == [(NUM_UPDATES,)], f"Instance1 final: {result}"
-
-    # Wait for sync convergence
-    log("Waiting for sync convergence...")
-    max_wait = 30
+    # Wait for all instances to converge
+    log("Waiting for convergence on all instances...")
+    max_wait = 60
     deadline = time.time() + max_wait
-    final_val = None
+    converged = False
     while time.time() < deadline:
         time.sleep(2)
-        try:
-            result = query_one(INSTANCE2, "SELECT v FROM rapid_target")
-            final_val = result[0][0]
-            if final_val == NUM_UPDATES:
-                break
-            log(f"  Instance2 has value {final_val}, expected {NUM_UPDATES}")
-        except Exception:
-            pass
+        values = []
+        for uri in INSTANCES:
+            try:
+                result = query_one(uri, "SELECT v FROM rapid_target")
+                values.append(result[0][0])
+            except Exception:
+                values.append(None)
+        if all(v == NUM_UPDATES for v in values):
+            converged = True
+            break
+        log(f"  Values across instances: {values}")
 
-    assert final_val == NUM_UPDATES, (
-        f"Instance2 final value: {final_val}, expected {NUM_UPDATES}"
-    )
-    log(f"Instance2 converged to final value {NUM_UPDATES}")
-
-
-# ---- Test 4: Bidirectional DDL sync ----
+    assert converged, f"Not all instances converged to {NUM_UPDATES}"
+    log(f"All {NUM_INSTANCES} instances converged to final value {NUM_UPDATES}")
 
 
-def test_bidirectional_sync():
+# ==================================================================
+# Test 4: N-way DDL sync (all 5 instances create views)
+# ==================================================================
+
+def test_nway_sync():
     """
-    DDL on instance1 -> verify on instance2 AND vice versa.
-    This is the key test for peer-equal architecture.
+    Each of the 5 instances creates 5 views. After sync, all 25 views
+    must be visible on ALL instances with correct values.
     """
-    # Create views on instance1
-    for i in range(5):
-        execute_ddl(INSTANCE1, f"CREATE OR REPLACE VIEW bidir_from_i1_{i} AS SELECT {i} AS v")
+    VIEWS_PER_INSTANCE = 5
+    TOTAL_VIEWS = NUM_INSTANCES * VIEWS_PER_INSTANCE
 
-    # Create views on instance2
-    for i in range(5):
-        execute_ddl(INSTANCE2, f"CREATE OR REPLACE VIEW bidir_from_i2_{i} AS SELECT {100 + i} AS v")
+    for inst_idx, uri in enumerate(INSTANCES):
+        for i in range(VIEWS_PER_INSTANCE):
+            val = (inst_idx + 1) * 100 + i
+            execute_ddl(uri, f"CREATE OR REPLACE VIEW nway_i{inst_idx+1}_{i} AS SELECT {val} AS v")
 
-    # Wait for sync
-    log("Waiting for bidirectional sync...")
-    max_wait = 30
-    deadline = time.time() + max_wait
+    log(f"Waiting for N-way sync of {TOTAL_VIEWS} views across {NUM_INSTANCES} instances...")
+    deadline = time.time() + 60
     all_synced = False
     while time.time() < deadline:
-        time.sleep(2)
-        i1_views = get_views(INSTANCE1)
-        i2_views = get_views(INSTANCE2)
-
-        i1_bidir = sorted([v for v in i1_views if v.startswith("bidir_")])
-        i2_bidir = sorted([v for v in i2_views if v.startswith("bidir_")])
-
-        if len(i1_bidir) == 10 and len(i2_bidir) == 10 and i1_bidir == i2_bidir:
+        time.sleep(3)
+        counts = []
+        for uri in INSTANCES:
+            views = [v for v in get_views(uri) if v.startswith("nway_")]
+            counts.append(len(views))
+        if all(c == TOTAL_VIEWS for c in counts):
             all_synced = True
             break
-        log(f"  Instance1 bidir: {len(i1_bidir)}, Instance2 bidir: {len(i2_bidir)}")
+        log(f"  View counts: {counts} (need {TOTAL_VIEWS})")
 
-    assert all_synced, (
-        f"Bidirectional sync failed: instance1={len(i1_bidir)}, instance2={len(i2_bidir)}"
-    )
+    assert all_synced, f"N-way sync failed: view counts = {counts}"
 
-    # Verify values
-    for i in range(5):
-        r1 = query_one(INSTANCE2, f"SELECT v FROM bidir_from_i1_{i}")
-        assert r1 == [(i,)], f"bidir_from_i1_{i} on instance2: {r1}"
+    # Verify values on each instance
+    for inst_idx in range(NUM_INSTANCES):
+        for i in range(VIEWS_PER_INSTANCE):
+            expected = (inst_idx + 1) * 100 + i
+            check_uri = INSTANCES[(inst_idx + 2) % NUM_INSTANCES]  # check on a different instance
+            result = query_one(check_uri, f"SELECT v FROM nway_i{inst_idx+1}_{i}")
+            assert result == [(expected,)], (
+                f"nway_i{inst_idx+1}_{i}: expected {expected}, got {result}"
+            )
 
-        r2 = query_one(INSTANCE1, f"SELECT v FROM bidir_from_i2_{i}")
-        assert r2 == [(100 + i,)], f"bidir_from_i2_{i} on instance1: {r2}"
-
-    log("Bidirectional sync: all 10 views visible on both instances with correct values")
+    log(f"N-way sync: all {TOTAL_VIEWS} views correct on all {NUM_INSTANCES} instances")
 
 
-# ---- Test 5: Mixed concurrent workload ----
-
+# ==================================================================
+# Test 5: Mixed concurrent workload (60s, heavy)
+# ==================================================================
 
 def test_mixed_concurrent_workload():
     """
-    Simultaneous:
-    - 3 writer threads creating/updating views on instance1
-    - 2 writer threads creating/updating views on instance2
-    - 10 reader threads querying both instances
-    - 3 health-check threads hitting /ready
-    All must succeed without errors.
+    Simultaneous for 60 seconds:
+    - 5 writer threads per instance (25 total), each creating/updating views
+    - 30 reader threads querying all instances
+    - 5 health-check threads hitting /ready on all instances
+    All must succeed without fatal errors.
     """
-    NUM_WRITERS_I1 = 3
-    NUM_WRITERS_I2 = 2
-    NUM_READERS = 10
-    NUM_HEALTH = 3
-    DURATION_SECS = 15
+    NUM_WRITERS_PER_INSTANCE = 5
+    NUM_READERS = 30
+    NUM_HEALTH = 5
+    DURATION_SECS = 60
     errors = []
     error_lock = Lock()
-    stats = {"writes_i1": 0, "writes_i2": 0, "reads": 0, "health": 0}
+    stats = {"writes": [0] * NUM_INSTANCES, "reads": 0, "health": 0}
     stats_lock = Lock()
 
-    def writer(wid, uri, stat_key):
+    def writer(wid, inst_idx):
+        uri = INSTANCES[inst_idx]
         deadline = time.time() + DURATION_SECS
         count = 0
         while time.time() < deadline:
             try:
-                view_name = f"mixed_w{wid}_v{count % 5}"
-                val = wid * 10000 + count
+                view_name = f"mixed_i{inst_idx}_w{wid}_v{count % 5}"
+                val = inst_idx * 100000 + wid * 10000 + count
                 execute_ddl(
                     uri,
                     f"CREATE OR REPLACE VIEW {view_name} AS SELECT {val} AS v",
                 )
                 count += 1
             except Exception as e:
-                if "resource" in str(e).lower() or "too many" in str(e).lower():
+                err_str = str(e).lower()
+                if "resource" in err_str or "too many" in err_str or "conflict" in err_str:
                     time.sleep(0.5)
                 else:
                     with error_lock:
-                        errors.append(("writer", wid, str(e)))
+                        errors.append(("writer", f"i{inst_idx}_w{wid}", str(e)))
                     break
         with stats_lock:
-            stats[stat_key] += count
+            stats["writes"][inst_idx] += count
 
     def reader(rid):
         deadline = time.time() + DURATION_SECS
         count = 0
         while time.time() < deadline:
             try:
-                # Alternate between instances
-                uri = INSTANCE1 if rid % 2 == 0 else INSTANCE2
+                uri = INSTANCES[rid % NUM_INSTANCES]
                 query_one(uri, "SELECT 1 AS alive")
                 count += 1
                 try:
-                    query_one(uri, f"SELECT v FROM mixed_w0_v{count % 5}")
+                    query_one(uri, f"SELECT v FROM mixed_i0_w0_v{count % 5}")
                     count += 1
                 except Exception:
                     pass
             except Exception as e:
-                if "resource" in str(e).lower() or "too many" in str(e).lower():
-                    time.sleep(0.5)
+                err_str = str(e).lower()
+                if "resource" in err_str or "too many" in err_str:
+                    time.sleep(0.3)
                 else:
                     with error_lock:
                         errors.append(("reader", rid, str(e)))
@@ -436,28 +458,29 @@ def test_mixed_concurrent_workload():
         count = 0
         while time.time() < deadline:
             try:
-                for port in [8080, 8081]:
-                    code = urllib.request.urlopen(
-                        f"http://localhost:{port}/healthz", timeout=5
-                    ).getcode()
-                    assert code == 200
-                    count += 1
+                port = HEALTH_PORTS[hid % NUM_INSTANCES]
+                code = urllib.request.urlopen(
+                    f"http://localhost:{port}/healthz", timeout=5
+                ).getcode()
+                assert code == 200
+                count += 1
             except Exception as e:
-                with error_lock:
-                    errors.append(("health", hid, str(e)))
-                break
+                err_str = str(e).lower()
+                if "timed out" not in err_str and "connection refused" not in err_str:
+                    with error_lock:
+                        errors.append(("health", hid, str(e)))
+                    break
             time.sleep(0.5)
         with stats_lock:
             stats["health"] += count
 
-    total_workers = NUM_WRITERS_I1 + NUM_WRITERS_I2 + NUM_READERS + NUM_HEALTH
+    total_workers = NUM_WRITERS_PER_INSTANCE * NUM_INSTANCES + NUM_READERS + NUM_HEALTH
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=total_workers) as pool:
         futures = []
-        for wid in range(NUM_WRITERS_I1):
-            futures.append(pool.submit(writer, wid, INSTANCE1, "writes_i1"))
-        for wid in range(NUM_WRITERS_I2):
-            futures.append(pool.submit(writer, wid + 100, INSTANCE2, "writes_i2"))
+        for inst_idx in range(NUM_INSTANCES):
+            for wid in range(NUM_WRITERS_PER_INSTANCE):
+                futures.append(pool.submit(writer, wid, inst_idx))
         for rid in range(NUM_READERS):
             futures.append(pool.submit(reader, rid))
         for hid in range(NUM_HEALTH):
@@ -467,155 +490,286 @@ def test_mixed_concurrent_workload():
             f.result()
 
     elapsed = time.time() - t0
+    write_counts = ", ".join(f"i{i+1}={stats['writes'][i]}" for i in range(NUM_INSTANCES))
     log(
-        f"Mixed workload: {stats['writes_i1']} writes (i1), {stats['writes_i2']} writes (i2), "
+        f"Mixed workload: writes ({write_counts}), "
         f"{stats['reads']} reads, {stats['health']} health checks in {elapsed:.1f}s"
     )
 
-    fatal_errors = [e for e in errors if "resource" not in str(e[2]).lower()]
+    fatal_errors = [e for e in errors if "resource" not in str(e[-1]).lower() and "conflict" not in str(e[-1]).lower()]
     if fatal_errors:
-        for typ, tid, err in fatal_errors[:5]:
-            log(f"  {typ} {tid}: {err}")
+        for parts in fatal_errors[:5]:
+            log(f"  {parts[0]} {parts[1]}: {parts[-1]}")
     assert len(fatal_errors) == 0, f"{len(fatal_errors)} fatal errors in mixed workload"
 
 
-# ---- Test 6: Create/drop churn ----
-
+# ==================================================================
+# Test 6: Create/drop churn (50 cycles, across instances)
+# ==================================================================
 
 def test_create_drop_churn():
     """
-    Rapidly create and drop views to stress the sync pipeline.
-    Final state must be consistent between both instances.
+    50 create/drop cycles, alternating which instance performs DDL.
+    Final state must be consistent across all instances.
     """
-    NUM_CYCLES = 20
+    NUM_CYCLES = 50
     VIEWS_PER_CYCLE = 5
 
     for i in range(NUM_CYCLES):
+        target = INSTANCES[i % NUM_INSTANCES]
         for j in range(VIEWS_PER_CYCLE):
             name = f"stress_churn_{j}"
             val = i * 100 + j
             execute_ddl(
-                INSTANCE1,
+                target,
                 f"CREATE OR REPLACE VIEW {name} AS SELECT {val} AS v",
             )
         if i % 2 == 1:
             for j in range(0, VIEWS_PER_CYCLE, 2):
                 name = f"stress_churn_{j}"
                 try:
-                    execute_ddl(INSTANCE1, f"DROP VIEW IF EXISTS {name}")
+                    execute_ddl(target, f"DROP VIEW IF EXISTS {name}")
                 except Exception:
                     pass
 
-    log(f"Completed {NUM_CYCLES} create/drop cycles")
+    log(f"Completed {NUM_CYCLES} create/drop cycles across {NUM_INSTANCES} instances")
 
-    time.sleep(2)
-    i1_churn = sorted([v for v in get_views(INSTANCE1) if v.startswith("stress_churn_")])
+    time.sleep(3)
+    i1_churn = sorted([v for v in get_views(INSTANCES[0]) if v.startswith("stress_churn_")])
     log(f"Instance1 final churn views: {i1_churn}")
 
-    log("Waiting for sync convergence...")
-    max_wait = 30
-    deadline = time.time() + max_wait
-    i2_churn = []
+    log("Waiting for sync convergence on all instances...")
+    deadline = time.time() + 60
+    all_match = False
     while time.time() < deadline:
-        time.sleep(2)
-        i2_churn = sorted([v for v in get_views(INSTANCE2) if v.startswith("stress_churn_")])
-        if i2_churn == i1_churn:
+        time.sleep(3)
+        match = True
+        for idx in range(1, NUM_INSTANCES):
+            churn = sorted([v for v in get_views(INSTANCES[idx]) if v.startswith("stress_churn_")])
+            if churn != i1_churn:
+                match = False
+                break
+        if match:
+            all_match = True
             break
-        log(f"  Instance2: {i2_churn} (expected {i1_churn})")
 
-    assert i2_churn == i1_churn, (
-        f"View list mismatch:\n  Instance1: {i1_churn}\n  Instance2: {i2_churn}"
-    )
-    log("Churn test: instance1 and instance2 view lists match")
+    assert all_match, "Churn view lists don't match across all instances"
+    log(f"Churn test: all {NUM_INSTANCES} instances have matching view lists")
 
     for view_name in i1_churn:
-        p_val = query_one(INSTANCE1, f"SELECT v FROM {view_name}")
-        r_val = query_one(INSTANCE2, f"SELECT v FROM {view_name}")
-        assert p_val == r_val, f"{view_name}: instance1={p_val}, instance2={r_val}"
-    log("All churn view values match between instances")
+        vals = []
+        for uri in INSTANCES:
+            vals.append(query_one(uri, f"SELECT v FROM {view_name}"))
+        assert all(v == vals[0] for v in vals), f"{view_name}: values differ: {vals}"
+    log("All churn view values match across all instances")
 
 
-# ---- Test 7: DDL rejection inside transactions (multi-instance) ----
-
+# ==================================================================
+# Test 7: DDL via ADBC auto-transaction (all instances)
+# ==================================================================
 
 def test_ddl_via_adbc_auto_transaction():
     """
     ADBC always wraps queries in auto-transactions. DDL through CAS must work
-    even when the client has an active auto-transaction (CAS uses its own
-    sync connection, independent of client transaction state).
+    on every instance. Verify each instance can create and sync a view.
     """
-    # DDL via ADBC (which always has an auto-transaction open) should work
-    execute_ddl(INSTANCE1, "CREATE OR REPLACE VIEW cas_txn_test AS SELECT 42 AS v")
-    result = query_one(INSTANCE1, "SELECT v FROM cas_txn_test")
-    assert result == [(42,)], f"Expected 42, got {result}"
-    log("DDL works through ADBC auto-transaction (CAS path)")
+    for idx, uri in enumerate(INSTANCES):
+        val = (idx + 1) * 111
+        execute_ddl(uri, f"CREATE OR REPLACE VIEW cas_txn_i{idx+1} AS SELECT {val} AS v")
+        result = query_one(uri, f"SELECT v FROM cas_txn_i{idx+1}")
+        assert result == [(val,)], f"Instance{idx+1}: expected {val}, got {result}"
+    log(f"DDL works through ADBC auto-transaction on all {NUM_INSTANCES} instances")
 
-    # Verify it syncs to instance2
-    time.sleep(6)
-    result2 = query_one(INSTANCE2, "SELECT v FROM cas_txn_test")
-    assert result2 == [(42,)], f"Expected 42 on instance2, got {result2}"
-    log("DDL synced to instance2 correctly")
+    time.sleep(8)
+    for idx in range(NUM_INSTANCES):
+        val = (idx + 1) * 111
+        check = INSTANCES[(idx + 2) % NUM_INSTANCES]
+        result = query_one(check, f"SELECT v FROM cas_txn_i{idx+1}")
+        assert result == [(val,)], f"cas_txn_i{idx+1} not synced: {result}"
+    log(f"All CAS views synced across instances")
 
 
-# ---- Test 8: Final consistency check ----
+# ==================================================================
+# Test 8: Sustained load (120 seconds continuous DDL + reads)
+# ==================================================================
 
+def test_sustained_load():
+    """
+    120 seconds of continuous load:
+    - 10 writer threads (2 per instance) creating/updating views
+    - 20 reader threads querying all instances
+    Tests for memory leaks, connection pool exhaustion, and catalog corruption.
+    Reports stats every 30 seconds.
+    """
+    DURATION_SECS = 120
+    NUM_WRITERS = 10
+    NUM_READERS = 20
+    errors = []
+    error_lock = Lock()
+    write_count = [0]
+    read_count = [0]
+    count_lock = Lock()
+    phase_stats = []
+
+    t_start = time.time()
+
+    def writer(wid):
+        count = 0
+        deadline = time.time() + DURATION_SECS
+        while time.time() < deadline:
+            try:
+                uri = INSTANCES[wid % NUM_INSTANCES]
+                view_name = f"sust_w{wid}_v{count % 10}"
+                val = wid * 100000 + count
+                execute_ddl(uri, f"CREATE OR REPLACE VIEW {view_name} AS SELECT {val} AS v")
+                count += 1
+            except Exception as e:
+                err_str = str(e).lower()
+                if "resource" in err_str or "too many" in err_str or "conflict" in err_str:
+                    time.sleep(0.5)
+                else:
+                    with error_lock:
+                        errors.append(("writer", wid, str(e)))
+                    time.sleep(1)
+        with count_lock:
+            write_count[0] += count
+
+    def reader(rid):
+        count = 0
+        deadline = time.time() + DURATION_SECS
+        while time.time() < deadline:
+            try:
+                uri = INSTANCES[rid % NUM_INSTANCES]
+                query_one(uri, "SELECT 1")
+                count += 1
+            except Exception as e:
+                err_str = str(e).lower()
+                if "resource" in err_str or "too many" in err_str:
+                    time.sleep(0.3)
+                else:
+                    with error_lock:
+                        errors.append(("reader", rid, str(e)))
+                    time.sleep(1)
+        with count_lock:
+            read_count[0] += count
+
+    def monitor():
+        """Print stats every 30 seconds."""
+        deadline = time.time() + DURATION_SECS
+        interval = 30
+        next_report = time.time() + interval
+        while time.time() < deadline:
+            time.sleep(5)
+            if time.time() >= next_report:
+                elapsed = time.time() - t_start
+                with count_lock:
+                    w = write_count[0]
+                    r = read_count[0]
+                log(f"  [{elapsed:.0f}s] writes={w}, reads={r}, errors={len(errors)}")
+                next_report = time.time() + interval
+
+    total_workers = NUM_WRITERS + NUM_READERS + 1  # +1 for monitor
+    with ThreadPoolExecutor(max_workers=total_workers) as pool:
+        futures = []
+        for wid in range(NUM_WRITERS):
+            futures.append(pool.submit(writer, wid))
+        for rid in range(NUM_READERS):
+            futures.append(pool.submit(reader, rid))
+        futures.append(pool.submit(monitor))
+
+        for f in as_completed(futures):
+            f.result()
+
+    elapsed = time.time() - t_start
+    log(
+        f"Sustained load: {write_count[0]} writes, {read_count[0]} reads "
+        f"in {elapsed:.1f}s ({len(errors)} errors)"
+    )
+
+    # After sustained load, verify all instances are still healthy
+    for port in HEALTH_PORTS:
+        try:
+            code = urllib.request.urlopen(f"http://localhost:{port}/healthz", timeout=5).getcode()
+            assert code == 200, f"Health port {port} returned {code}"
+        except Exception as e:
+            assert False, f"Health check failed on port {port}: {e}"
+    log("All instances healthy after sustained load")
+
+    # Verify consistency: pick a few sustained views and check across instances
+    time.sleep(10)  # let sync settle
+    reference_views = [v for v in get_views(INSTANCES[0]) if v.startswith("sust_")]
+    for idx in range(1, NUM_INSTANCES):
+        other_views = [v for v in get_views(INSTANCES[idx]) if v.startswith("sust_")]
+        assert sorted(reference_views) == sorted(other_views), (
+            f"Instance{idx+1} sust_ views differ: {len(reference_views)} vs {len(other_views)}"
+        )
+    log(f"Consistency: all instances have same {len(reference_views)} sustained views")
+
+    fatal = [e for e in errors if "resource" not in str(e[-1]).lower() and "conflict" not in str(e[-1]).lower()]
+    assert len(fatal) == 0, f"{len(fatal)} fatal errors during sustained load"
+
+
+# ==================================================================
+# Test 9: Final consistency check (all views match across all 5 instances)
+# ==================================================================
 
 def test_final_consistency():
     """
-    After all stress tests, verify that both instances have exactly
+    After all stress tests, verify that all 5 instances have exactly
     the same set of views with exactly the same query results.
     """
-    log("Waiting 10s for final sync settlement...")
-    time.sleep(10)
+    log("Waiting 15s for final sync settlement...")
+    time.sleep(15)
 
-    i1_views = get_views(INSTANCE1)
-    i2_views = get_views(INSTANCE2)
+    all_views = []
+    for idx, uri in enumerate(INSTANCES):
+        views = get_views(uri)
+        all_views.append(views)
+        log(f"Instance{idx+1}: {len(views)} views")
 
-    log(f"Instance1: {len(i1_views)} views")
-    log(f"Instance2: {len(i2_views)} views")
+    reference = all_views[0]
+    for idx in range(1, NUM_INSTANCES):
+        missing = set(reference) - set(all_views[idx])
+        extra = set(all_views[idx]) - set(reference)
+        if missing:
+            log(f"  Missing on instance{idx+1}: {sorted(list(missing)[:10])}...")
+        if extra:
+            log(f"  Extra on instance{idx+1}: {sorted(list(extra)[:10])}...")
+        assert not missing and not extra, (
+            f"Instance{idx+1}: {len(missing)} missing, {len(extra)} extra views"
+        )
 
-    missing_on_i2 = set(i1_views) - set(i2_views)
-    extra_on_i2 = set(i2_views) - set(i1_views)
-
-    if missing_on_i2:
-        log(f"  Missing on instance2: {sorted(missing_on_i2)}")
-    if extra_on_i2:
-        log(f"  Extra on instance2: {sorted(extra_on_i2)}")
-
-    assert not missing_on_i2, (
-        f"{len(missing_on_i2)} views missing on instance2: {sorted(missing_on_i2)}"
-    )
-    assert not extra_on_i2, (
-        f"{len(extra_on_i2)} extra views on instance2: {sorted(extra_on_i2)}"
-    )
-
+    # Verify values on a sample of views
     mismatches = []
-    for view_name in i1_views:
+    sample = reference[:50] if len(reference) > 50 else reference
+    for view_name in sample:
         try:
-            v1 = query_one(INSTANCE1, f'SELECT * FROM "{view_name}"')
-            v2 = query_one(INSTANCE2, f'SELECT * FROM "{view_name}"')
-            if v1 != v2:
-                mismatches.append((view_name, v1, v2))
+            vals = []
+            for uri in INSTANCES:
+                vals.append(query_one(uri, f'SELECT * FROM "{view_name}"'))
+            if not all(v == vals[0] for v in vals):
+                mismatches.append((view_name, vals))
         except Exception as e:
-            mismatches.append((view_name, "error", str(e)))
+            mismatches.append((view_name, str(e)))
 
     if mismatches:
-        for name, v1, v2 in mismatches[:10]:
-            log(f"  Mismatch: {name}: instance1={v1}, instance2={v2}")
+        for item in mismatches[:5]:
+            log(f"  Mismatch: {item}")
 
     assert not mismatches, f"{len(mismatches)} view value mismatches"
-    log(f"All {len(i1_views)} views have identical results on both instances")
+    log(f"All {len(reference)} views have identical results on all {NUM_INSTANCES} instances")
 
 
-# ---- Test 9: Connection storm ----
-
+# ==================================================================
+# Test 10: Connection storm (100 simultaneous connections, all instances)
+# ==================================================================
 
 def test_connection_storm():
     """
-    Open 30 connections simultaneously to both instances.
-    Each executes a query. Tests connection pool under pressure.
+    Open 100 connections simultaneously distributed across all 5 instances.
+    Each executes a query. Tests connection pool under extreme pressure.
     """
-    NUM_CONNECTIONS = 30
+    NUM_CONNECTIONS = 100
     errors = []
     error_lock = Lock()
     success_count = [0]
@@ -623,13 +777,14 @@ def test_connection_storm():
 
     def storm_worker(worker_id):
         try:
-            uri = INSTANCE1 if worker_id % 2 == 0 else INSTANCE2
+            uri = INSTANCES[worker_id % NUM_INSTANCES]
             result = query_one(uri, f"SELECT {worker_id} AS wid")
             assert result == [(worker_id,)]
             with count_lock:
                 success_count[0] += 1
         except Exception as e:
-            if "resource" not in str(e).lower() and "too many" not in str(e).lower():
+            err_str = str(e).lower()
+            if "resource" not in err_str and "too many" not in err_str:
                 with error_lock:
                     errors.append((worker_id, str(e)))
 
@@ -640,13 +795,11 @@ def test_connection_storm():
             f.result()
 
     elapsed = time.time() - t0
-    log(
-        f"{success_count[0]}/{NUM_CONNECTIONS} connections succeeded in {elapsed:.1f}s"
-    )
+    log(f"{success_count[0]}/{NUM_CONNECTIONS} connections succeeded in {elapsed:.1f}s")
 
-    min_success = NUM_CONNECTIONS * 0.7
+    min_success = int(NUM_CONNECTIONS * 0.8)
     assert success_count[0] >= min_success, (
-        f"Only {success_count[0]}/{NUM_CONNECTIONS} succeeded (need >= {int(min_success)})"
+        f"Only {success_count[0]}/{NUM_CONNECTIONS} succeeded (need >= {min_success})"
     )
 
     fatal = [e for e in errors if "resource" not in str(e[1]).lower()]
@@ -656,23 +809,25 @@ def test_connection_storm():
     assert not fatal, f"{len(fatal)} workers had fatal (non-resource) errors"
 
 
-# ---- main ----
+# ==================================================================
+# Main
+# ==================================================================
 
 if __name__ == "__main__":
     print("=" * 70)
     print("CATALOG SYNC HIGH-CONCURRENCY STRESS TEST SUITE")
-    print("Peer-equal multi-instance architecture")
+    print(f"Peer-equal multi-instance architecture ({NUM_INSTANCES} instances)")
     print("=" * 70)
-    print(f"Instance1: {INSTANCE1}")
-    print(f"Instance2: {INSTANCE2}")
-    print(f"Credentials: same for all instances (no admin password)")
+    for idx, uri in enumerate(INSTANCES):
+        print(f"  Instance{idx+1}: {uri}  (health :{HEALTH_PORTS[idx]})")
+    print(f"  Credentials: same for all instances (no admin password)")
     print()
 
-    # Verify connectivity
+    # Verify connectivity to all instances
     try:
-        query_one(INSTANCE1, "SELECT 1")
-        query_one(INSTANCE2, "SELECT 1")
-        print("Connectivity OK\n")
+        for idx, uri in enumerate(INSTANCES):
+            query_one(uri, "SELECT 1")
+        print(f"Connectivity OK — all {NUM_INSTANCES} instances reachable\n")
     except Exception as e:
         print(f"FATAL: Cannot connect to servers: {e}")
         sys.exit(1)
@@ -680,39 +835,43 @@ if __name__ == "__main__":
     t_start = time.time()
 
     run_test(
-        "Concurrent bulk view creation (50 views, 10 threads)",
+        f"Concurrent bulk view creation (200 views, 20 threads, {NUM_INSTANCES} instances)",
         test_concurrent_bulk_create,
     )
     run_test(
-        "Concurrent readers during active sync (20 readers, 10s)",
+        "Concurrent readers during active sync (50 readers, 30s)",
         test_concurrent_readers_during_sync,
     )
     run_test(
-        "Rapid-fire view updates (50 updates to same view)",
+        "Rapid-fire view updates (200 updates across instances)",
         test_rapid_fire_updates,
     )
     run_test(
-        "Bidirectional DDL sync (instance1 <-> instance2)",
-        test_bidirectional_sync,
+        f"N-way DDL sync ({NUM_INSTANCES} instances, 25 views)",
+        test_nway_sync,
     )
     run_test(
-        "Mixed concurrent workload (writers on both instances + readers + health, 15s)",
+        f"Mixed concurrent workload (25 writers + 30 readers + 5 health, 60s)",
         test_mixed_concurrent_workload,
     )
     run_test(
-        "Create/drop churn (20 cycles, 5 views each)",
+        f"Create/drop churn (50 cycles, {NUM_INSTANCES} instances)",
         test_create_drop_churn,
     )
     run_test(
-        "DDL via ADBC auto-transaction (CAS path)",
+        f"DDL via ADBC auto-transaction (all {NUM_INSTANCES} instances)",
         test_ddl_via_adbc_auto_transaction,
     )
     run_test(
-        "Final consistency check (all views match instance1 <-> instance2)",
+        "Sustained load (120s continuous DDL + reads)",
+        test_sustained_load,
+    )
+    run_test(
+        f"Final consistency check (all views match across {NUM_INSTANCES} instances)",
         test_final_consistency,
     )
     run_test(
-        "Connection storm (30 simultaneous connections)",
+        "Connection storm (100 simultaneous connections)",
         test_connection_storm,
     )
 

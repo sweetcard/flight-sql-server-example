@@ -11,7 +11,9 @@ use crate::error::FlightSqlError;
 /// execute DDL through the three-phase CAS protocol.
 pub struct CatalogManager {
     s3: S3Client,
-    /// Protects local_catalog + last_etag during concurrent access
+    /// Protects local_catalog + last_etag + sync_conn during concurrent access.
+    /// Both CAS DDL and the sync loop hold this for their entire operation
+    /// to prevent sync_conn modifications from interleaving.
     catalog_mutex: tokio::sync::Mutex<CatalogInner>,
     /// Dedicated DuckDB connection for catalog sync operations
     sync_conn: Arc<std::sync::Mutex<duckdb::Connection>>,
@@ -49,22 +51,32 @@ impl CatalogManager {
 
     /// Execute DDL via three-phase CAS commit against S3.
     ///
+    /// Holds `catalog_mutex` throughout each attempt to prevent the sync loop
+    /// from modifying sync_conn concurrently. Released only during backoff sleep
+    /// on CAS conflict, then re-acquired for the retry.
+    ///
     /// 1. **Read**: GET catalog.json + ETag from S3
-    /// 2. **Modify**: Apply DDL to catalog in memory (add/remove view)
+    /// 2. **Modify**: Reconcile S3 catalog into sync_conn, apply DDL, scan views
     /// 3. **CAS write**: PUT with If-Match ETag
-    /// 4. **Reconcile locally**: Apply new catalog to local DuckDB
-    /// 5. On 412 conflict → re-read + retry with exponential backoff
+    /// 4. **Update**: Update local_catalog + last_etag
+    /// 5. On 412 conflict → release lock, sleep, re-acquire, retry
     pub async fn execute_ddl_cas(&self, sql: &str, max_retries: u32) -> Result<(), FlightSqlError> {
         let mut attempt = 0u32;
 
         loop {
+            // Hold catalog_mutex for the entire CAS cycle. This prevents
+            // the sync loop from modifying sync_conn between our reconcile
+            // and scan, which would cause view loss.
+            let mut inner = self.catalog_mutex.lock().await;
+
             // Phase 1: Read current catalog from S3
             let (current_catalog, current_etag) = self.read_catalog_from_s3().await?;
 
-            // Phase 2: Apply DDL to catalog in memory
-            let new_catalog =
-                self.apply_ddl_to_catalog(sql, &current_catalog)
-                    .await?;
+            // Phase 2: Reconcile + apply DDL + scan (under catalog_mutex)
+            let local_catalog = inner.local_catalog.clone();
+            let new_catalog = self
+                .apply_ddl_inner(sql, &current_catalog, &local_catalog)
+                .await?;
 
             // Phase 3: CAS write to S3
             let json = serde_json::to_string_pretty(&new_catalog)
@@ -76,8 +88,10 @@ impl CatalogManager {
                 .await
             {
                 Ok(new_etag) => {
-                    // Phase 4: Reconcile locally
-                    self.reconcile_locally(&new_catalog, new_etag).await?;
+                    // Phase 4: Update local state (already holding catalog_mutex)
+                    inner.local_catalog = new_catalog.clone();
+                    inner.last_etag = Some(new_etag);
+                    self.state.record_success();
 
                     tracing::info!(
                         "[CAS DDL] Applied v{} ({} views): {}",
@@ -88,6 +102,8 @@ impl CatalogManager {
                     return Ok(());
                 }
                 Err(FlightSqlError::CatalogConflict { .. }) if attempt < max_retries => {
+                    // Release lock before sleeping so the sync loop can proceed
+                    drop(inner);
                     attempt += 1;
                     let delay = std::time::Duration::from_millis(100 * 2u64.pow(attempt));
                     tracing::warn!(
@@ -123,24 +139,19 @@ impl CatalogManager {
         Ok((catalog, etag))
     }
 
-    /// Apply a DDL statement to the catalog in memory.
-    /// First reconciles the S3 catalog into the local sync connection (so views
-    /// from other instances are present), then executes the new DDL and scans.
-    async fn apply_ddl_to_catalog(
+    /// Inner implementation of apply DDL. Called while catalog_mutex is held.
+    /// Reconciles the S3 catalog into sync_conn, executes the new DDL, and scans.
+    async fn apply_ddl_inner(
         &self,
         sql: &str,
         current_catalog: &Catalog,
+        local_catalog: &Catalog,
     ) -> Result<Catalog, FlightSqlError> {
-        // Get local catalog state to compute reconciliation diff
-        let local_catalog = {
-            let inner = self.catalog_mutex.lock().await;
-            inner.local_catalog.clone()
-        };
-
         let sql_owned = sql.to_string();
         let instance_id = self.instance_id.clone();
         let current_version = current_catalog.version;
         let remote_catalog = current_catalog.clone();
+        let local_catalog = local_catalog.clone();
         let conn = self.sync_conn.clone();
         let new_views = tokio::task::spawn_blocking(move || {
             let conn = conn
@@ -174,22 +185,6 @@ impl CatalogManager {
         new_catalog.bump_version(&self.instance_id);
 
         Ok(new_catalog)
-    }
-
-    /// Reconcile the new catalog state locally after a successful CAS write.
-    async fn reconcile_locally(
-        &self,
-        new_catalog: &Catalog,
-        new_etag: String,
-    ) -> Result<(), FlightSqlError> {
-        let mut inner = self.catalog_mutex.lock().await;
-        inner.local_catalog = new_catalog.clone();
-        inner.last_etag = Some(new_etag);
-
-        // Record success on CatalogState so health checks stay green
-        self.state.record_success();
-
-        Ok(())
     }
 
     /// Called by the sync loop to check for and apply remote catalog changes.

@@ -1,10 +1,21 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::catalog::reconcile::reconcile_local;
 use crate::catalog::s3::S3Client;
 use crate::catalog::sync::{scan_local_views, CatalogState};
 use crate::catalog::Catalog;
 use crate::error::FlightSqlError;
+
+/// Maximum concurrent CAS DDL attempts per instance. CAS is a global
+/// serialization point (only one write can succeed per S3 round-trip),
+/// so allowing too many concurrent attempts just wastes retries.
+/// 2 permits allow pipelining: one CAS in-flight while the next prepares.
+const DDL_CONCURRENCY: usize = 2;
+
+/// Default timeout for the entire DDL operation (semaphore wait + CAS retries).
+/// Prevents clients from hanging indefinitely under high DDL contention.
+const DDL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// CatalogManager owns the shared catalog state and provides CAS DDL operations
 /// for multi-instance mode. All instances are peer-equal — any instance can
@@ -21,6 +32,10 @@ pub struct CatalogManager {
     state: Arc<CatalogState>,
     /// Unique identifier for this instance
     instance_id: String,
+    /// Bounds the number of concurrent CAS DDL attempts per instance.
+    /// Excess requests queue behind the semaphore (with timeout) instead of
+    /// flooding S3 with conflicting CAS writes.
+    ddl_semaphore: tokio::sync::Semaphore,
 }
 
 struct CatalogInner {
@@ -46,6 +61,7 @@ impl CatalogManager {
             sync_conn,
             state,
             instance_id,
+            ddl_semaphore: tokio::sync::Semaphore::new(DDL_CONCURRENCY),
         }
     }
 
@@ -105,7 +121,11 @@ impl CatalogManager {
                     // Release lock before sleeping so the sync loop can proceed
                     drop(inner);
                     attempt += 1;
-                    let delay = std::time::Duration::from_millis(100 * 2u64.pow(attempt));
+                    // Exponential backoff capped at 2s, plus random jitter to
+                    // de-correlate retries across competing instances.
+                    let base_ms = std::cmp::min(100 * 2u64.pow(attempt), 2000);
+                    let jitter_ms = rand::random::<u64>() % (base_ms / 2 + 1);
+                    let delay = std::time::Duration::from_millis(base_ms + jitter_ms);
                     tracing::warn!(
                         "[CAS DDL] Conflict (attempt {}/{}), retrying in {:?}: {}",
                         attempt,
@@ -123,6 +143,45 @@ impl CatalogManager {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Execute DDL with bounded concurrency and an overall timeout.
+    ///
+    /// This is the public entry point for DDL from client requests.
+    /// It prevents client hangs by:
+    /// 1. Limiting concurrent CAS attempts via semaphore (excess requests queue)
+    /// 2. Wrapping everything in a timeout — if the deadline expires, the client
+    ///    gets `DeadlineExceeded` instead of blocking forever
+    ///
+    /// The inner `execute_ddl_cas` does the actual CAS retry loop.
+    pub async fn execute_ddl_cas_bounded(
+        &self,
+        sql: &str,
+        max_retries: u32,
+    ) -> Result<(), FlightSqlError> {
+        tokio::time::timeout(DDL_TIMEOUT, async {
+            // Acquire semaphore — queues behind other DDL if at capacity.
+            // The timeout above covers this wait too, so it can't block forever.
+            let _permit = self
+                .ddl_semaphore
+                .acquire()
+                .await
+                .map_err(|_| FlightSqlError::Internal("DDL semaphore closed".into()))?;
+
+            self.execute_ddl_cas(sql, max_retries).await
+        })
+        .await
+        .map_err(|_| {
+            tracing::warn!(
+                "[CAS DDL] Timeout after {}s (high contention): {}",
+                DDL_TIMEOUT.as_secs(),
+                truncate_sql(sql, 60)
+            );
+            FlightSqlError::DeadlineExceeded(format!(
+                "DDL timed out after {}s due to high catalog contention",
+                DDL_TIMEOUT.as_secs()
+            ))
+        })?
     }
 
     /// Read the current catalog from S3. Returns (Catalog, Option<ETag>).

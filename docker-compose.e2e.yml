@@ -3,11 +3,11 @@
 # DDL goes through CAS three-phase commit against S3 from any instance.
 #
 # Usage:
-#   docker compose -f docker-compose.e2e.yml up -d                  # default 5 replicas
-#   docker compose -f docker-compose.e2e.yml up -d --scale flight=8 # override to 8
+#   docker compose -f docker-compose.e2e.yml up -d                   # default 10 replicas
+#   docker compose -f docker-compose.e2e.yml up -d --scale flight=5  # override to 5
 #
 # Mirrors K8s Deployment: identical pods behind a Service.
-# Port ranges allow up to 10 replicas without config changes.
+# Port ranges support up to 10 replicas without config changes.
 
 x-flight-env: &flight-env
   FLIGHT_PASSWORD: testing123
@@ -79,4 +79,4 @@ services:
       minio-init:
         condition: service_completed_successfully
     deploy:
-      replicas: 5
+      replicas: 10

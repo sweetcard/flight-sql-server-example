@@ -1701,8 +1701,8 @@ impl FlightSqlService for DuckDBFlightSqlServer {
                 // CAS uses its own sync connection, independent of client transaction state.
                 let mgr = self.catalog_manager.as_ref()
                     .ok_or_else(|| Status::internal("CatalogManager not initialized for multi-instance mode"))?;
-                mgr.execute_ddl_cas(&sql, 5).await
-                    .map_err(|e| Status::internal(format!("CAS DDL failed: {e}")))?;
+                mgr.execute_ddl_cas_bounded(&sql, 15).await
+                    .map_err(|e| Status::from(e))?;
             } else {
                 // SingleNode: existing ddl_mutex + direct execution
                 let _ddl_guard = self.ddl_mutex.lock().await;

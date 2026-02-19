@@ -1558,6 +1558,7 @@ dependencies = [
  "pin-project-lite",
  "prometheus-client",
  "prost",
+ "rand 0.8.5",
  "rustls 0.23.36",
  "serde",
  "serde_json",

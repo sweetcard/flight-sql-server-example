@@ -89,6 +89,9 @@ lru = "0.12"
 # Error handling
 thiserror = "2"
 
+# Random (CAS backoff jitter)
+rand = "0.8"
+
 # Utilities
 uuid = { version = "1", features = ["v4"] }
 bytes = "1"

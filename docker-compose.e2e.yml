@@ -80,3 +80,7 @@ services:
         condition: service_completed_successfully
     deploy:
       replicas: 10
+      resources:
+        limits:
+          memory: 512M
+          cpus: '1.0'

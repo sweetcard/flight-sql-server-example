@@ -2,16 +2,18 @@
 """
 High-concurrency stress tests for catalog sync via MinIO.
 
-5 peer-equal instances, high concurrency, extended durations.
-Tests CAS conflict resolution, N-way sync, sustained load, and final consistency.
+Uses docker compose --scale for K8s-like peer-equal deployment.
+Instances are discovered dynamically via `docker compose ps`.
 
 Architecture: All instances are peer-equal. DDL goes through CAS three-phase
 commit against S3 from any instance. No admin password needed.
 
-Requires: docker-compose.e2e.yml running (5 instances + minio)
+Requires: docker compose -f docker-compose.e2e.yml up -d [--scale flight=N]
 """
+import json
 import os
 import random
+import subprocess
 import sys
 import time
 import traceback
@@ -21,17 +23,62 @@ from threading import Lock, Barrier
 
 import adbc_driver_flightsql.dbapi as flight_sql
 
-# ---- Configuration ----
+# ---- Dynamic instance discovery ----
 
-INSTANCES = [
-    "grpc://localhost:31337",
-    "grpc://localhost:31338",
-    "grpc://localhost:31339",
-    "grpc://localhost:31340",
-    "grpc://localhost:31341",
-]
-HEALTH_PORTS = [18080, 18081, 18082, 18083, 18084]
+COMPOSE_FILE = os.environ.get("COMPOSE_FILE", "docker-compose.e2e.yml")
 PASSWORD = "testing123"
+
+
+def discover_instances(compose_file=COMPOSE_FILE):
+    """
+    Discover flight instances via `docker compose ps --format json`.
+    Returns (grpc_uris, health_ports) sorted by container name for deterministic ordering.
+    """
+    result = subprocess.run(
+        ["docker", "compose", "-f", compose_file, "ps", "--format", "json", "flight"],
+        capture_output=True, text=True, check=True,
+    )
+
+    # Handle both JSON array and newline-delimited JSON formats
+    raw = result.stdout.strip()
+    try:
+        containers = json.loads(raw)
+        if not isinstance(containers, list):
+            containers = [containers]
+    except json.JSONDecodeError:
+        containers = [json.loads(line) for line in raw.split("\n") if line.strip()]
+
+    entries = []
+    for c in containers:
+        if c.get("State") != "running":
+            continue
+        grpc_port = None
+        health_port = None
+        for pub in c.get("Publishers", []):
+            if pub["TargetPort"] == 31337 and pub.get("PublishedPort"):
+                grpc_port = pub["PublishedPort"]
+            elif pub["TargetPort"] == 8080 and pub.get("PublishedPort"):
+                health_port = pub["PublishedPort"]
+        if grpc_port:
+            entries.append((c.get("Name", ""), grpc_port, health_port))
+
+    # Sort by container name for deterministic ordering
+    entries.sort(key=lambda e: e[0])
+
+    instances = [f"grpc://localhost:{e[1]}" for e in entries]
+    health_ports = [e[2] for e in entries if e[2] is not None]
+
+    if not instances:
+        raise RuntimeError(
+            f"No running flight containers found. "
+            f"Run: docker compose -f {compose_file} up -d"
+        )
+
+    return instances, health_ports
+
+
+# Discover instances at import time
+INSTANCES, HEALTH_PORTS = discover_instances()
 NUM_INSTANCES = len(INSTANCES)
 
 # ---- Helpers ----
@@ -141,16 +188,17 @@ def run_test(name, fn):
 
 
 # ==================================================================
-# Test 1: Concurrent bulk view creation (200 views, 20 threads, 5 instances)
+# Test 1: Concurrent bulk view creation (scaled by instance count)
 # ==================================================================
 
 def test_concurrent_bulk_create():
     """
-    20 threads each create 10 views (200 total) spread across all 5 instances.
-    Then wait for sync and verify ALL 200 views appear on ALL instances.
+    4 threads per instance, each creating 10 views.
+    Then wait for sync and verify all views appear on ALL instances.
     """
-    NUM_THREADS = 20
+    THREADS_PER_INSTANCE = 4
     VIEWS_PER_THREAD = 10
+    NUM_THREADS = THREADS_PER_INSTANCE * NUM_INSTANCES
     TOTAL_VIEWS = NUM_THREADS * VIEWS_PER_THREAD
 
     cleanup_views()
@@ -163,7 +211,6 @@ def test_concurrent_bulk_create():
     def worker(thread_id):
         try:
             barrier.wait(timeout=15)
-            # Each thread targets a different instance (round-robin)
             target = INSTANCES[thread_id % NUM_INSTANCES]
             for i in range(VIEWS_PER_THREAD):
                 view_name = f"stress_bulk_{thread_id:02d}_{i:02d}"
@@ -180,7 +227,7 @@ def test_concurrent_bulk_create():
                             time.sleep(0.2 * (attempt + 1))
                         else:
                             raise
-            log(f"Thread {thread_id} → instance{thread_id % NUM_INSTANCES + 1}: created {VIEWS_PER_THREAD} views")
+            log(f"Thread {thread_id} → replica {thread_id % NUM_INSTANCES}: created {VIEWS_PER_THREAD} views")
         except Exception as e:
             with error_lock:
                 errors.append((thread_id, str(e)))
@@ -200,8 +247,8 @@ def test_concurrent_bulk_create():
         assert not errors, f"{len(errors)} threads had errors"
 
     # Wait for all instances to sync
-    log(f"Waiting for all {NUM_INSTANCES} instances to sync {TOTAL_VIEWS} views...")
-    deadline = time.time() + 60
+    log(f"Waiting for all {NUM_INSTANCES} replicas to sync {TOTAL_VIEWS} views...")
+    deadline = time.time() + 90
     while time.time() < deadline:
         time.sleep(3)
         counts = []
@@ -216,33 +263,34 @@ def test_concurrent_bulk_create():
     for idx, uri in enumerate(INSTANCES):
         views = [v for v in get_views(uri) if v.startswith("stress_bulk_")]
         assert len(views) == TOTAL_VIEWS, (
-            f"Instance{idx+1} has {len(views)}/{TOTAL_VIEWS} views"
+            f"Replica {idx} has {len(views)}/{TOTAL_VIEWS} views"
         )
-    log(f"All {TOTAL_VIEWS} views synced to all {NUM_INSTANCES} instances")
+    log(f"All {TOTAL_VIEWS} views synced to all {NUM_INSTANCES} replicas")
 
     # Spot-check values on random instances
-    for tid in [0, 7, 15, 19]:
+    spot_threads = [0, NUM_THREADS // 4, NUM_THREADS // 2, NUM_THREADS - 1]
+    for tid in spot_threads:
         for i in [0, 5, 9]:
             view_name = f"stress_bulk_{tid:02d}_{i:02d}"
             expected_val = tid * 1000 + i
-            target = INSTANCES[random.randint(0, NUM_INSTANCES - 1)]
+            target = random_instance()
             result = query_one(target, f"SELECT v FROM {view_name}")
             assert result == [(expected_val,)], (
                 f"{view_name}: expected {expected_val}, got {result}"
             )
-    log("Spot-check values correct across instances")
+    log("Spot-check values correct across replicas")
 
 
 # ==================================================================
-# Test 2: Concurrent readers during active sync (50 readers, 30s)
+# Test 2: Concurrent readers during active sync (scaled)
 # ==================================================================
 
 def test_concurrent_readers_during_sync():
     """
-    50 concurrent readers query all 5 instances for 30 seconds.
+    10 readers per instance query for 30 seconds.
     Readers should never get connection errors or crashes.
     """
-    NUM_READERS = 50
+    NUM_READERS = 10 * NUM_INSTANCES
     READ_DURATION_SECS = 30
     errors = []
     error_lock = Lock()
@@ -292,15 +340,15 @@ def test_concurrent_readers_during_sync():
 
 
 # ==================================================================
-# Test 3: Rapid-fire view updates (200 updates to same view)
+# Test 3: Rapid-fire view updates (scaled by instance count)
 # ==================================================================
 
 def test_rapid_fire_updates():
     """
-    A single view is updated 200 times in rapid succession, alternating
-    between instances. Tests CAS consistency and sync convergence.
+    A single view is updated N times in rapid succession, round-robin
+    across all instances. Tests CAS consistency and sync convergence.
     """
-    NUM_UPDATES = 200
+    NUM_UPDATES = 40 * NUM_INSTANCES  # scale with replicas
 
     execute_ddl(INSTANCES[0], "CREATE OR REPLACE VIEW rapid_target AS SELECT 0 AS v")
     time.sleep(5)
@@ -316,7 +364,7 @@ def test_rapid_fire_updates():
     log(f"{NUM_UPDATES} updates in {update_time:.1f}s ({NUM_UPDATES/update_time:.0f} updates/s)")
 
     # Wait for all instances to converge
-    log("Waiting for convergence on all instances...")
+    log("Waiting for convergence on all replicas...")
     max_wait = 60
     deadline = time.time() + max_wait
     converged = False
@@ -332,19 +380,19 @@ def test_rapid_fire_updates():
         if all(v == NUM_UPDATES for v in values):
             converged = True
             break
-        log(f"  Values across instances: {values}")
+        log(f"  Values across replicas: {values}")
 
-    assert converged, f"Not all instances converged to {NUM_UPDATES}"
-    log(f"All {NUM_INSTANCES} instances converged to final value {NUM_UPDATES}")
+    assert converged, f"Not all replicas converged to {NUM_UPDATES}"
+    log(f"All {NUM_INSTANCES} replicas converged to final value {NUM_UPDATES}")
 
 
 # ==================================================================
-# Test 4: N-way DDL sync (all 5 instances create views)
+# Test 4: N-way DDL sync (all instances create views)
 # ==================================================================
 
 def test_nway_sync():
     """
-    Each of the 5 instances creates 5 views. After sync, all 25 views
+    Each instance creates 5 views. After sync, all views
     must be visible on ALL instances with correct values.
     """
     VIEWS_PER_INSTANCE = 5
@@ -353,10 +401,10 @@ def test_nway_sync():
     for inst_idx, uri in enumerate(INSTANCES):
         for i in range(VIEWS_PER_INSTANCE):
             val = (inst_idx + 1) * 100 + i
-            execute_ddl(uri, f"CREATE OR REPLACE VIEW nway_i{inst_idx+1}_{i} AS SELECT {val} AS v")
+            execute_ddl(uri, f"CREATE OR REPLACE VIEW nway_i{inst_idx}_{i} AS SELECT {val} AS v")
 
-    log(f"Waiting for N-way sync of {TOTAL_VIEWS} views across {NUM_INSTANCES} instances...")
-    deadline = time.time() + 60
+    log(f"Waiting for N-way sync of {TOTAL_VIEWS} views across {NUM_INSTANCES} replicas...")
+    deadline = time.time() + 90
     all_synced = False
     while time.time() < deadline:
         time.sleep(3)
@@ -371,17 +419,17 @@ def test_nway_sync():
 
     assert all_synced, f"N-way sync failed: view counts = {counts}"
 
-    # Verify values on each instance
+    # Verify values — check each view on a different replica
     for inst_idx in range(NUM_INSTANCES):
         for i in range(VIEWS_PER_INSTANCE):
             expected = (inst_idx + 1) * 100 + i
-            check_uri = INSTANCES[(inst_idx + 2) % NUM_INSTANCES]  # check on a different instance
-            result = query_one(check_uri, f"SELECT v FROM nway_i{inst_idx+1}_{i}")
+            check_uri = INSTANCES[(inst_idx + 2) % NUM_INSTANCES]
+            result = query_one(check_uri, f"SELECT v FROM nway_i{inst_idx}_{i}")
             assert result == [(expected,)], (
-                f"nway_i{inst_idx+1}_{i}: expected {expected}, got {result}"
+                f"nway_i{inst_idx}_{i}: expected {expected}, got {result}"
             )
 
-    log(f"N-way sync: all {TOTAL_VIEWS} views correct on all {NUM_INSTANCES} instances")
+    log(f"N-way sync: all {TOTAL_VIEWS} views correct on all {NUM_INSTANCES} replicas")
 
 
 # ==================================================================
@@ -391,14 +439,16 @@ def test_nway_sync():
 def test_mixed_concurrent_workload():
     """
     Simultaneous for 60 seconds:
-    - 5 writer threads per instance (25 total), each creating/updating views
-    - 30 reader threads querying all instances
-    - 5 health-check threads hitting /ready on all instances
+    - 5 writer threads per instance, each creating/updating views
+    - 6 reader threads per instance
+    - 1 health-check thread per instance
     All must succeed without fatal errors.
     """
     NUM_WRITERS_PER_INSTANCE = 5
-    NUM_READERS = 30
-    NUM_HEALTH = 5
+    NUM_READERS_PER_INSTANCE = 6
+    NUM_WRITERS = NUM_WRITERS_PER_INSTANCE * NUM_INSTANCES
+    NUM_READERS = NUM_READERS_PER_INSTANCE * NUM_INSTANCES
+    NUM_HEALTH = NUM_INSTANCES
     DURATION_SECS = 60
     errors = []
     error_lock = Lock()
@@ -424,7 +474,7 @@ def test_mixed_concurrent_workload():
                     time.sleep(0.5)
                 else:
                     with error_lock:
-                        errors.append(("writer", f"i{inst_idx}_w{wid}", str(e)))
+                        errors.append(("writer", f"r{inst_idx}_w{wid}", str(e)))
                     break
         with stats_lock:
             stats["writes"][inst_idx] += count
@@ -458,7 +508,7 @@ def test_mixed_concurrent_workload():
         count = 0
         while time.time() < deadline:
             try:
-                port = HEALTH_PORTS[hid % NUM_INSTANCES]
+                port = HEALTH_PORTS[hid % len(HEALTH_PORTS)]
                 code = urllib.request.urlopen(
                     f"http://localhost:{port}/healthz", timeout=5
                 ).getcode()
@@ -474,7 +524,7 @@ def test_mixed_concurrent_workload():
         with stats_lock:
             stats["health"] += count
 
-    total_workers = NUM_WRITERS_PER_INSTANCE * NUM_INSTANCES + NUM_READERS + NUM_HEALTH
+    total_workers = NUM_WRITERS + NUM_READERS + NUM_HEALTH
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=total_workers) as pool:
         futures = []
@@ -490,7 +540,7 @@ def test_mixed_concurrent_workload():
             f.result()
 
     elapsed = time.time() - t0
-    write_counts = ", ".join(f"i{i+1}={stats['writes'][i]}" for i in range(NUM_INSTANCES))
+    write_counts = ", ".join(f"r{i}={stats['writes'][i]}" for i in range(NUM_INSTANCES))
     log(
         f"Mixed workload: writes ({write_counts}), "
         f"{stats['reads']} reads, {stats['health']} health checks in {elapsed:.1f}s"
@@ -504,15 +554,15 @@ def test_mixed_concurrent_workload():
 
 
 # ==================================================================
-# Test 6: Create/drop churn (50 cycles, across instances)
+# Test 6: Create/drop churn (scaled, across instances)
 # ==================================================================
 
 def test_create_drop_churn():
     """
-    50 create/drop cycles, alternating which instance performs DDL.
+    10 create/drop cycles per instance, alternating which replica performs DDL.
     Final state must be consistent across all instances.
     """
-    NUM_CYCLES = 50
+    NUM_CYCLES = 10 * NUM_INSTANCES
     VIEWS_PER_CYCLE = 5
 
     for i in range(NUM_CYCLES):
@@ -532,13 +582,13 @@ def test_create_drop_churn():
                 except Exception:
                     pass
 
-    log(f"Completed {NUM_CYCLES} create/drop cycles across {NUM_INSTANCES} instances")
+    log(f"Completed {NUM_CYCLES} create/drop cycles across {NUM_INSTANCES} replicas")
 
     time.sleep(3)
-    i1_churn = sorted([v for v in get_views(INSTANCES[0]) if v.startswith("stress_churn_")])
-    log(f"Instance1 final churn views: {i1_churn}")
+    ref_churn = sorted([v for v in get_views(INSTANCES[0]) if v.startswith("stress_churn_")])
+    log(f"Replica 0 final churn views: {ref_churn}")
 
-    log("Waiting for sync convergence on all instances...")
+    log("Waiting for sync convergence on all replicas...")
     deadline = time.time() + 60
     all_match = False
     while time.time() < deadline:
@@ -546,22 +596,22 @@ def test_create_drop_churn():
         match = True
         for idx in range(1, NUM_INSTANCES):
             churn = sorted([v for v in get_views(INSTANCES[idx]) if v.startswith("stress_churn_")])
-            if churn != i1_churn:
+            if churn != ref_churn:
                 match = False
                 break
         if match:
             all_match = True
             break
 
-    assert all_match, "Churn view lists don't match across all instances"
-    log(f"Churn test: all {NUM_INSTANCES} instances have matching view lists")
+    assert all_match, "Churn view lists don't match across all replicas"
+    log(f"Churn test: all {NUM_INSTANCES} replicas have matching view lists")
 
-    for view_name in i1_churn:
+    for view_name in ref_churn:
         vals = []
         for uri in INSTANCES:
             vals.append(query_one(uri, f"SELECT v FROM {view_name}"))
         assert all(v == vals[0] for v in vals), f"{view_name}: values differ: {vals}"
-    log("All churn view values match across all instances")
+    log("All churn view values match across all replicas")
 
 
 # ==================================================================
@@ -575,18 +625,18 @@ def test_ddl_via_adbc_auto_transaction():
     """
     for idx, uri in enumerate(INSTANCES):
         val = (idx + 1) * 111
-        execute_ddl(uri, f"CREATE OR REPLACE VIEW cas_txn_i{idx+1} AS SELECT {val} AS v")
-        result = query_one(uri, f"SELECT v FROM cas_txn_i{idx+1}")
-        assert result == [(val,)], f"Instance{idx+1}: expected {val}, got {result}"
-    log(f"DDL works through ADBC auto-transaction on all {NUM_INSTANCES} instances")
+        execute_ddl(uri, f"CREATE OR REPLACE VIEW cas_txn_i{idx} AS SELECT {val} AS v")
+        result = query_one(uri, f"SELECT v FROM cas_txn_i{idx}")
+        assert result == [(val,)], f"Replica {idx}: expected {val}, got {result}"
+    log(f"DDL works through ADBC auto-transaction on all {NUM_INSTANCES} replicas")
 
     time.sleep(8)
     for idx in range(NUM_INSTANCES):
         val = (idx + 1) * 111
         check = INSTANCES[(idx + 2) % NUM_INSTANCES]
-        result = query_one(check, f"SELECT v FROM cas_txn_i{idx+1}")
-        assert result == [(val,)], f"cas_txn_i{idx+1} not synced: {result}"
-    log(f"All CAS views synced across instances")
+        result = query_one(check, f"SELECT v FROM cas_txn_i{idx}")
+        assert result == [(val,)], f"cas_txn_i{idx} not synced: {result}"
+    log(f"All CAS views synced across replicas")
 
 
 # ==================================================================
@@ -596,20 +646,19 @@ def test_ddl_via_adbc_auto_transaction():
 def test_sustained_load():
     """
     120 seconds of continuous load:
-    - 10 writer threads (2 per instance) creating/updating views
-    - 20 reader threads querying all instances
+    - 2 writer threads per instance creating/updating views
+    - 4 reader threads per instance
     Tests for memory leaks, connection pool exhaustion, and catalog corruption.
     Reports stats every 30 seconds.
     """
     DURATION_SECS = 120
-    NUM_WRITERS = 10
-    NUM_READERS = 20
+    NUM_WRITERS = 2 * NUM_INSTANCES
+    NUM_READERS = 4 * NUM_INSTANCES
     errors = []
     error_lock = Lock()
     write_count = [0]
     read_count = [0]
     count_lock = Lock()
-    phase_stats = []
 
     t_start = time.time()
 
@@ -693,7 +742,7 @@ def test_sustained_load():
             assert code == 200, f"Health port {port} returned {code}"
         except Exception as e:
             assert False, f"Health check failed on port {port}: {e}"
-    log("All instances healthy after sustained load")
+    log("All replicas healthy after sustained load")
 
     # Verify consistency: pick a few sustained views and check across instances
     time.sleep(10)  # let sync settle
@@ -701,21 +750,21 @@ def test_sustained_load():
     for idx in range(1, NUM_INSTANCES):
         other_views = [v for v in get_views(INSTANCES[idx]) if v.startswith("sust_")]
         assert sorted(reference_views) == sorted(other_views), (
-            f"Instance{idx+1} sust_ views differ: {len(reference_views)} vs {len(other_views)}"
+            f"Replica {idx} sust_ views differ: {len(reference_views)} vs {len(other_views)}"
         )
-    log(f"Consistency: all instances have same {len(reference_views)} sustained views")
+    log(f"Consistency: all replicas have same {len(reference_views)} sustained views")
 
     fatal = [e for e in errors if "resource" not in str(e[-1]).lower() and "conflict" not in str(e[-1]).lower()]
     assert len(fatal) == 0, f"{len(fatal)} fatal errors during sustained load"
 
 
 # ==================================================================
-# Test 9: Final consistency check (all views match across all 5 instances)
+# Test 9: Final consistency check (all views match across all replicas)
 # ==================================================================
 
 def test_final_consistency():
     """
-    After all stress tests, verify that all 5 instances have exactly
+    After all stress tests, verify that all instances have exactly
     the same set of views with exactly the same query results.
     """
     log("Waiting 15s for final sync settlement...")
@@ -725,18 +774,18 @@ def test_final_consistency():
     for idx, uri in enumerate(INSTANCES):
         views = get_views(uri)
         all_views.append(views)
-        log(f"Instance{idx+1}: {len(views)} views")
+        log(f"Replica {idx}: {len(views)} views")
 
     reference = all_views[0]
     for idx in range(1, NUM_INSTANCES):
         missing = set(reference) - set(all_views[idx])
         extra = set(all_views[idx]) - set(reference)
         if missing:
-            log(f"  Missing on instance{idx+1}: {sorted(list(missing)[:10])}...")
+            log(f"  Missing on replica {idx}: {sorted(list(missing)[:10])}...")
         if extra:
-            log(f"  Extra on instance{idx+1}: {sorted(list(extra)[:10])}...")
+            log(f"  Extra on replica {idx}: {sorted(list(extra)[:10])}...")
         assert not missing and not extra, (
-            f"Instance{idx+1}: {len(missing)} missing, {len(extra)} extra views"
+            f"Replica {idx}: {len(missing)} missing, {len(extra)} extra views"
         )
 
     # Verify values on a sample of views
@@ -757,19 +806,20 @@ def test_final_consistency():
             log(f"  Mismatch: {item}")
 
     assert not mismatches, f"{len(mismatches)} view value mismatches"
-    log(f"All {len(reference)} views have identical results on all {NUM_INSTANCES} instances")
+    log(f"All {len(reference)} views have identical results on all {NUM_INSTANCES} replicas")
 
 
 # ==================================================================
-# Test 10: Connection storm (100 simultaneous connections, all instances)
+# Test 10: Connection storm (20 per replica, all instances)
 # ==================================================================
 
 def test_connection_storm():
     """
-    Open 100 connections simultaneously distributed across all 5 instances.
+    Open 20 connections per replica simultaneously.
     Each executes a query. Tests connection pool under extreme pressure.
     """
-    NUM_CONNECTIONS = 100
+    CONNS_PER_REPLICA = 20
+    NUM_CONNECTIONS = CONNS_PER_REPLICA * NUM_INSTANCES
     errors = []
     error_lock = Lock()
     success_count = [0]
@@ -816,18 +866,20 @@ def test_connection_storm():
 if __name__ == "__main__":
     print("=" * 70)
     print("CATALOG SYNC HIGH-CONCURRENCY STRESS TEST SUITE")
-    print(f"Peer-equal multi-instance architecture ({NUM_INSTANCES} instances)")
+    print(f"Peer-equal multi-instance architecture ({NUM_INSTANCES} replicas)")
+    print(f"Discovered via: docker compose -f {COMPOSE_FILE} ps")
     print("=" * 70)
     for idx, uri in enumerate(INSTANCES):
-        print(f"  Instance{idx+1}: {uri}  (health :{HEALTH_PORTS[idx]})")
-    print(f"  Credentials: same for all instances (no admin password)")
+        health = f"  (health :{HEALTH_PORTS[idx]})" if idx < len(HEALTH_PORTS) else ""
+        print(f"  Replica {idx}: {uri}{health}")
+    print(f"  Credentials: same for all replicas (no admin password)")
     print()
 
     # Verify connectivity to all instances
     try:
         for idx, uri in enumerate(INSTANCES):
             query_one(uri, "SELECT 1")
-        print(f"Connectivity OK — all {NUM_INSTANCES} instances reachable\n")
+        print(f"Connectivity OK — all {NUM_INSTANCES} replicas reachable\n")
     except Exception as e:
         print(f"FATAL: Cannot connect to servers: {e}")
         sys.exit(1)
@@ -835,43 +887,43 @@ if __name__ == "__main__":
     t_start = time.time()
 
     run_test(
-        f"Concurrent bulk view creation (200 views, 20 threads, {NUM_INSTANCES} instances)",
+        f"Concurrent bulk view creation ({NUM_INSTANCES} replicas, 4 threads each)",
         test_concurrent_bulk_create,
     )
     run_test(
-        "Concurrent readers during active sync (50 readers, 30s)",
+        f"Concurrent readers during active sync ({10*NUM_INSTANCES} readers, 30s)",
         test_concurrent_readers_during_sync,
     )
     run_test(
-        "Rapid-fire view updates (200 updates across instances)",
+        f"Rapid-fire view updates ({40*NUM_INSTANCES} updates across replicas)",
         test_rapid_fire_updates,
     )
     run_test(
-        f"N-way DDL sync ({NUM_INSTANCES} instances, 25 views)",
+        f"N-way DDL sync ({NUM_INSTANCES} replicas, {5*NUM_INSTANCES} views)",
         test_nway_sync,
     )
     run_test(
-        f"Mixed concurrent workload (25 writers + 30 readers + 5 health, 60s)",
+        f"Mixed concurrent workload ({5*NUM_INSTANCES} writers + {6*NUM_INSTANCES} readers, 60s)",
         test_mixed_concurrent_workload,
     )
     run_test(
-        f"Create/drop churn (50 cycles, {NUM_INSTANCES} instances)",
+        f"Create/drop churn ({10*NUM_INSTANCES} cycles, {NUM_INSTANCES} replicas)",
         test_create_drop_churn,
     )
     run_test(
-        f"DDL via ADBC auto-transaction (all {NUM_INSTANCES} instances)",
+        f"DDL via ADBC auto-transaction (all {NUM_INSTANCES} replicas)",
         test_ddl_via_adbc_auto_transaction,
     )
     run_test(
-        "Sustained load (120s continuous DDL + reads)",
+        f"Sustained load (120s, {2*NUM_INSTANCES} writers + {4*NUM_INSTANCES} readers)",
         test_sustained_load,
     )
     run_test(
-        f"Final consistency check (all views match across {NUM_INSTANCES} instances)",
+        f"Final consistency check (all views match across {NUM_INSTANCES} replicas)",
         test_final_consistency,
     )
     run_test(
-        "Connection storm (100 simultaneous connections)",
+        f"Connection storm ({20*NUM_INSTANCES} simultaneous connections)",
         test_connection_storm,
     )
 
@@ -881,6 +933,7 @@ if __name__ == "__main__":
     print("=" * 70)
     print(f"RESULTS: {passed}/{total} passed, {failed}/{total} failed")
     print(f"Total time: {t_total:.1f}s")
+    print(f"Replicas: {NUM_INSTANCES} (discovered dynamically)")
     print("=" * 70)
 
     sys.exit(0 if failed == 0 else 1)

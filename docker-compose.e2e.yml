@@ -1,7 +1,13 @@
 # Multi-instance E2E test configuration with MinIO catalog sync
-# 5 peer-equal instances — same credentials, same role, same capabilities.
+# Peer-equal instances — same credentials, same role, same capabilities.
 # DDL goes through CAS three-phase commit against S3 from any instance.
-# Usage: docker compose -f docker-compose.e2e.yml up -d
+#
+# Usage:
+#   docker compose -f docker-compose.e2e.yml up -d                  # default 5 replicas
+#   docker compose -f docker-compose.e2e.yml up -d --scale flight=8 # override to 8
+#
+# Mirrors K8s Deployment: identical pods behind a Service.
+# Port ranges allow up to 10 replicas without config changes.
 
 x-flight-env: &flight-env
   FLIGHT_PASSWORD: testing123
@@ -27,10 +33,6 @@ x-flight-healthcheck: &flight-healthcheck
   timeout: 3s
   retries: 10
   start_period: 10s
-
-x-flight-build: &flight-build
-  context: rust-poc
-  dockerfile: Dockerfile
 
 services:
   minio:
@@ -62,67 +64,19 @@ services:
       exit 0
       "
 
-  instance1:
-    build: *flight-build
+  flight:
+    build:
+      context: rust-poc
+      dockerfile: Dockerfile
     command: ["-D", ""]
     environment:
       <<: *flight-env
     ports:
-      - "31337:31337"
-      - "18080:8080"
+      - "31337-31346:31337"   # gRPC — up to 10 replicas
+      - "18080-18089:8080"    # health — up to 10 replicas
     healthcheck: *flight-healthcheck
     depends_on:
       minio-init:
         condition: service_completed_successfully
-
-  instance2:
-    build: *flight-build
-    command: ["-D", ""]
-    environment:
-      <<: *flight-env
-    ports:
-      - "31338:31337"
-      - "18081:8080"
-    healthcheck: *flight-healthcheck
-    depends_on:
-      minio-init:
-        condition: service_completed_successfully
-
-  instance3:
-    build: *flight-build
-    command: ["-D", ""]
-    environment:
-      <<: *flight-env
-    ports:
-      - "31339:31337"
-      - "18082:8080"
-    healthcheck: *flight-healthcheck
-    depends_on:
-      minio-init:
-        condition: service_completed_successfully
-
-  instance4:
-    build: *flight-build
-    command: ["-D", ""]
-    environment:
-      <<: *flight-env
-    ports:
-      - "31340:31337"
-      - "18083:8080"
-    healthcheck: *flight-healthcheck
-    depends_on:
-      minio-init:
-        condition: service_completed_successfully
-
-  instance5:
-    build: *flight-build
-    command: ["-D", ""]
-    environment:
-      <<: *flight-env
-    ports:
-      - "31341:31337"
-      - "18084:8080"
-    healthcheck: *flight-healthcheck
-    depends_on:
-      minio-init:
-        condition: service_completed_successfully
+    deploy:
+      replicas: 5

@@ -103,9 +103,13 @@ impl S3Client {
                 body.as_bytes().to_vec(),
             ));
 
-        // Conditional write: only succeed if current ETag matches
+        // Conditional write for CAS:
+        // - If we have an ETag: only succeed if current object matches (update)
+        // - If no ETag: only succeed if the object doesn't exist yet (create)
         if let Some(etag) = expected_etag {
             req = req.set_if_match(Some(etag.to_string()));
+        } else {
+            req = req.set_if_none_match(Some("*".to_string()));
         }
 
         let resp = req

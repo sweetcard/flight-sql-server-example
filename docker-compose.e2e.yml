@@ -66,8 +66,8 @@ services:
 
   flight:
     build:
-      context: rust-poc
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: rust-poc/Dockerfile
     command: ["-D", ""]
     environment:
       <<: *flight-env

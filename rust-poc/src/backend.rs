@@ -357,21 +357,27 @@ impl DuckDBFlightSqlServer {
         // Create an init connection from the shared database for setup
         let conn = shared_db.connect()?;
 
-        // Extension autoinstall: disabled by default for security (prevents runtime INSTALL)
-        // Enable via DUCKDB_AUTOINSTALL=1 env var
-        if opts.autoinstall {
-            conn.execute_batch("SET autoinstall_known_extensions = true")?;
-        } else {
-            conn.execute_batch("SET autoinstall_known_extensions = false")?;
-        }
+        // Two-phase extension loading: temp enable autoinstall → LOAD → disable
+        // This matches the C++ approach: extensions are pre-installed in Docker,
+        // LOAD activates them without network access at runtime.
+        conn.execute_batch("SET autoinstall_known_extensions = true")?;
         conn.execute_batch("SET autoload_known_extensions = true")?;
         // Set timezone to UTC for consistent TIMESTAMPTZ Arrow schema
         // (duckdb_type_to_arrow maps TIMESTAMP_TZ to Timestamp(us, "UTC"))
         conn.execute_batch("SET TimeZone = 'UTC'")?;
-        // Pre-load commonly expected extensions (json, icu, parquet)
-        for ext in &["json", "icu", "parquet"] {
-            let _ = conn.execute_batch(&format!("INSTALL {ext}"));
-            let _ = conn.execute_batch(&format!("LOAD {ext}"));
+
+        // Load extensions matching C++ parity
+        // (parquet is bundled in DuckDB, always available — no explicit LOAD needed)
+        // avro must be loaded before iceberg (transitive dependency)
+        for ext in &["httpfs", "aws", "avro", "iceberg", "icu", "json", "fts", "inet", "excel"] {
+            if let Err(e) = conn.execute_batch(&format!("LOAD {ext}")) {
+                tracing::warn!(extension = ext, error = %e, "Failed to load extension");
+            }
+        }
+
+        // Disable autoinstall after loading unless explicitly opted in
+        if !opts.autoinstall {
+            conn.execute_batch("SET autoinstall_known_extensions = false")?;
         }
 
         // Run init SQL if provided

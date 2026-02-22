@@ -2,7 +2,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "flight_sql_server", about = "Arrow Flight SQL Server (Rust)")]
+#[command(name = "flight_sql_server", version, about = "Arrow Flight SQL Server (Rust)")]
 pub struct ServerConfig {
     #[arg(short = 'B', long, default_value = "duckdb")]
     pub backend: String,

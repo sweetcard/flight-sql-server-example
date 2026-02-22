@@ -40,7 +40,7 @@ RUN case ${TARGETPLATFORM:-linux/amd64} in \
          "linux/arm64")  DUCKDB_FILE="https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_CLI_VERSION}/duckdb_cli-linux-arm64.zip"  ;; \
          *)  echo "Unsupported TARGETPLATFORM: '${TARGETPLATFORM}'"; exit 1 ;; \
     esac && \
-    curl --output /tmp/duckdb.zip --location ${DUCKDB_FILE} && \
+    curl --fail --output /tmp/duckdb.zip --location ${DUCKDB_FILE} && \
     unzip /tmp/duckdb.zip -d /usr/local/bin && \
     rm /tmp/duckdb.zip
 

@@ -1793,7 +1793,9 @@ impl FlightSqlService for DuckDBFlightSqlServer {
                         || trimmed.starts_with("DESCRIBE")
                         || trimmed.starts_with("SHOW")
                         || trimmed.starts_with("TABLE")
-                        || trimmed.starts_with("FROM");
+                        || trimmed.starts_with("FROM")
+                        || trimmed.starts_with("PIVOT")
+                        || trimmed.starts_with("UNPIVOT");
 
                     if is_read_only {
                         let (schema, _batches) =
@@ -1811,13 +1813,47 @@ impl FlightSqlService for DuckDBFlightSqlServer {
                 }
             }
         } else {
+            // Non-transactional: try C API prepare for parameter/dataset schema.
+            // Fall back to executing the query for schema if prepare fails (e.g. PIVOT/UNPIVOT).
             let sql_clone = sql.clone();
             let shared_db = self.shared_db.clone();
 
-            tokio::task::spawn_blocking(move || get_prepared_schemas(shared_db.raw(), &sql_clone))
-                .await
-                .map_err(|e| Status::internal(format!("Task join error: {e}")))?
-                .map_err(Status::internal)?
+            let c_api_result =
+                tokio::task::spawn_blocking(move || get_prepared_schemas(shared_db.raw(), &sql_clone))
+                    .await
+                    .map_err(|e| Status::internal(format!("Task join error: {e}")))?;
+
+            match c_api_result {
+                Ok(schemas) => schemas,
+                Err(_) => {
+                    // Prepare failed (e.g. PIVOT/UNPIVOT cannot be prepared).
+                    // Execute SELECT-like queries to derive the schema.
+                    let trimmed = sql.trim_start().to_uppercase();
+                    let is_read_only = trimmed.starts_with("SELECT")
+                        || trimmed.starts_with("WITH")
+                        || trimmed.starts_with("EXPLAIN")
+                        || trimmed.starts_with("DESCRIBE")
+                        || trimmed.starts_with("SHOW")
+                        || trimmed.starts_with("TABLE")
+                        || trimmed.starts_with("FROM")
+                        || trimmed.starts_with("PIVOT")
+                        || trimmed.starts_with("UNPIVOT");
+
+                    if is_read_only {
+                        let (schema, _batches) =
+                            self.execute_query_on(&sql, None, &[]).await?;
+                        (schema, Arc::new(Schema::empty()))
+                    } else {
+                        // Non-preparable DML: return a generic count schema.
+                        let schema = Arc::new(Schema::new(vec![Field::new(
+                            "Count",
+                            DataType::Int64,
+                            true,
+                        )]));
+                        (schema, Arc::new(Schema::empty()))
+                    }
+                }
+            }
         };
 
         let handle = uuid::Uuid::new_v4().as_bytes().to_vec();

@@ -44,6 +44,7 @@ impl RunMode {
     }
 
     /// Whether DDL requires compare-and-swap against the shared catalog.
+    #[allow(dead_code)]
     pub fn ddl_requires_cas(&self) -> bool {
         matches!(self, Self::MultiInstance)
     }

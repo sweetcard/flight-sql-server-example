@@ -1,39 +1,29 @@
 [package]
 name = "flight-sql-poc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.84.1"
+rust-version = "1.88"
 
-# Phase 1: Main binary — CLI-compatible with C++ flight_sql_server
+# Main binary — CLI-compatible with C++ flight_sql_server
 [[bin]]
 name = "flight_sql_server"
 path = "src/main.rs"
 
-# Phase 0 reference binaries
-[[bin]]
-name = "poc-server"
-path = "src/poc_server.rs"
-
-[[bin]]
-name = "poc-phase0-verify"
-path = "src/phase0_verify.rs"
-
 [dependencies]
-# Arrow ecosystem (56.x — aligned with duckdb 1.4.4)
-arrow = { version = "56", features = ["ipc"] }
-arrow-flight = { version = "56", features = ["flight-sql"] }
-arrow-schema = "56"
-arrow-array = "56"
-arrow-ipc = "56"
+# Arrow ecosystem (60.2 — aligned with duckdb 1.20001.0 / DuckDB 2.0.1 LTS)
+arrow = { version = "60.2", features = ["ipc"] }
+arrow-flight = { version = "60.2", features = ["flight-sql"] }
+arrow-schema = "60.2"
+arrow-array = "60.2"
+arrow-ipc = "60.2"
 
-# DuckDB 1.4.4 (arrow ^56)
-duckdb = { version = "1.4.4", features = ["bundled"] }
-libduckdb-sys = "1.4.4"
+# DuckDB 2.0.1 LTS (arrow ^60) — statically bundle json, parquet, icu via amalgamation
+duckdb = { version = "1.20001.0", features = ["bundled", "json", "parquet", "bundled-icu"] }
+libduckdb-sys = "1.20001.0"
 
-# gRPC (0.13 — matches arrow-flight 56.x)
-tonic = { version = "0.13", features = ["tls-ring"] }
-tonic-health = "0.13"
-prost = "0.13"
+# gRPC (0.14.9 — matches arrow-flight 60.2)
+tonic = { version = "0.14.9", features = ["tls-ring"] }
+prost = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 # Tower middleware
@@ -41,41 +31,34 @@ tower = { version = "0.5", features = ["util"] }
 http = "1"
 base64 = "0.22"
 
-# Async runtime
+# Async runtime & traits
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
+async-trait = "0.1"
 
-# Auth
+# Auth & stateless signed tickets
 jsonwebtoken = "9"
 serde = { version = "1", features = ["derive"] }
 subtle = "2"
 hmac = "0.12"
 sha2 = "0.10"
 hkdf = "0.12"
+bincode = "1.3"
+flate2 = "1"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
 
-# HTTP (health check)
+# HTTP (health check + Prometheus metrics)
 axum = "0.8"
 
-# SQL audit
-sqlparser = { version = "0.55", features = ["visitor"] }
-
-# Stateless tickets
-bincode = "1.3"
-
-# Connection pool
+# Connection pool (DuckDB)
 deadpool = { version = "0.12", features = ["managed", "rt_tokio_1"] }
 
-# Keepalive stream
-pin-project-lite = "0.2"
-
-# Catalog sync (S3)
-aws-sdk-s3 = "1"
-aws-config = "1"
+# Catalog store (OceanBase MySQL mode / MySQL 8.0)
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
 
 # Serialization
 serde_json = "1"
@@ -83,14 +66,8 @@ serde_json = "1"
 # Metrics
 prometheus-client = "0.22"
 
-# Query cache
-lru = "0.12"
-
 # Error handling
 thiserror = "2"
-
-# Random (CAS backoff jitter)
-rand = "0.8"
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }

@@ -1,102 +1,129 @@
-pub mod manager;
-pub mod reconcile;
-pub mod s3;
-pub mod sync;
+pub mod coordinator;
+pub mod memory_store;
+pub mod mysql_store;
+pub mod reconciler;
+pub mod syncer;
 
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A catalog definition: a versioned collection of SQL view definitions.
-/// Stored as JSON in S3 for multi-instance coordination.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Catalog {
-    /// Monotonically increasing version number.
-    pub version: u64,
-    /// Map of view names to their CREATE VIEW SQL.
-    pub views: BTreeMap<String, ViewDef>,
-    /// Timestamp when this catalog was generated (epoch millis).
-    pub generated: u64,
-    /// Instance ID that generated this version.
-    pub source_instance: String,
-}
+use async_trait::async_trait;
+use dashmap::DashMap;
 
-/// A single view definition within the catalog.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ViewDef {
-    pub sql: String,
-    /// Optional dependencies: other view names this view references.
+use crate::error::FlightSqlError;
+
+/// Canonical persisted metadata for a single DuckDB view in the shared CatalogStore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewRecord {
+    pub view_name: String,
+    pub view_sql: String,
+    pub view_comment: Option<String>,
+    pub column_comments: BTreeMap<String, String>,
     pub depends_on: Vec<String>,
+    pub deleted: bool,
+    pub revision: i64,
 }
 
-impl Catalog {
-    pub fn new(instance_id: &str) -> Self {
+/// Pluggable shared metadata store backing stateless `:memory:` DuckDB replicas.
+/// Default production implementation: `MysqlCatalogStore` (OceanBase MySQL mode / MySQL 8.0).
+#[async_trait]
+pub trait CatalogStore: Send + Sync {
+    /// Ensure required tables / seed rows exist (idempotent).
+    async fn ensure_schema(&self) -> Result<(), FlightSqlError>;
+
+    /// Full snapshot load for cold start. Returns `(max_revision, all_non_deleted_records)`.
+    async fn load_all(&self) -> Result<(i64, Vec<ViewRecord>), FlightSqlError>;
+
+    /// Incremental delta load since `since_rev`. Returns `(max_revision, changed_records_including_tombstones)`.
+    async fn load_since(&self, since_rev: i64) -> Result<(i64, Vec<ViewRecord>), FlightSqlError>;
+
+    /// Upsert a view definition (replaces existing view_sql & resets column comments, matching DuckDB semantics).
+    async fn upsert_view(
+        &self,
+        view_name: &str,
+        view_sql: &str,
+        view_comment: Option<&str>,
+        depends_on: &[String],
+        updated_by: &str,
+    ) -> Result<i64, FlightSqlError>;
+
+    /// Update a view's COMMENT ON VIEW metadata.
+    async fn update_view_comment(
+        &self,
+        view_name: &str,
+        comment: Option<&str>,
+        updated_by: &str,
+    ) -> Result<i64, FlightSqlError>;
+
+    /// Upsert a single column's COMMENT ON COLUMN metadata and bump the parent view's revision.
+    async fn upsert_column_comment(
+        &self,
+        view_name: &str,
+        column_name: &str,
+        comment: Option<&str>,
+        updated_by: &str,
+    ) -> Result<i64, FlightSqlError>;
+
+    /// Soft-delete (tombstone) a view so peer replicas execute `DROP VIEW IF EXISTS`.
+    async fn mark_deleted(
+        &self,
+        view_name: &str,
+        updated_by: &str,
+    ) -> Result<i64, FlightSqlError>;
+}
+
+/// Runtime observability and quarantine state for catalog synchronization on this replica.
+pub struct CatalogState {
+    pub applied_revision: AtomicI64,
+    pub initial_sync_done: AtomicBool,
+    pub last_sync_epoch_secs: AtomicU64,
+    pub consecutive_errors: AtomicU64,
+    /// Quarantined poison-pill views (`view_name -> last_error_message`).
+    pub broken_views: DashMap<String, String>,
+}
+
+impl CatalogState {
+    pub fn new() -> Self {
         Self {
-            version: 0,
-            views: BTreeMap::new(),
-            generated: now_millis(),
-            source_instance: instance_id.to_string(),
+            applied_revision: AtomicI64::new(0),
+            initial_sync_done: AtomicBool::new(false),
+            last_sync_epoch_secs: AtomicU64::new(0),
+            consecutive_errors: AtomicU64::new(0),
+            broken_views: DashMap::new(),
         }
     }
 
-    /// Increment version and update metadata.
-    pub fn bump_version(&mut self, instance_id: &str) {
-        self.version += 1;
-        self.generated = now_millis();
-        self.source_instance = instance_id.to_string();
-    }
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_catalog_new() {
-        let cat = Catalog::new("inst-1");
-        assert_eq!(cat.version, 0);
-        assert!(cat.views.is_empty());
-        assert_eq!(cat.source_instance, "inst-1");
+    pub fn applied_revision(&self) -> i64 {
+        self.applied_revision.load(Ordering::SeqCst)
     }
 
-    #[test]
-    fn test_catalog_bump_version() {
-        let mut cat = Catalog::new("inst-1");
-        cat.bump_version("inst-2");
-        assert_eq!(cat.version, 1);
-        assert_eq!(cat.source_instance, "inst-2");
+    pub fn advance_revision(&self, rev: i64) {
+        self.applied_revision.fetch_max(rev, Ordering::SeqCst);
     }
 
-    #[test]
-    fn test_catalog_serde_roundtrip() {
-        let mut cat = Catalog::new("inst-1");
-        cat.views.insert(
-            "my_view".to_string(),
-            ViewDef {
-                sql: "CREATE VIEW my_view AS SELECT 1".to_string(),
-                depends_on: vec![],
-            },
-        );
-
-        let json = serde_json::to_string(&cat).unwrap();
-        let deserialized: Catalog = serde_json::from_str(&json).unwrap();
-        assert_eq!(cat, deserialized);
+    pub fn mark_sync_success(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.last_sync_epoch_secs.store(now, Ordering::SeqCst);
+        self.consecutive_errors.store(0, Ordering::SeqCst);
     }
 
-    #[test]
-    fn test_catalog_view_ordering() {
-        let mut cat = Catalog::new("inst-1");
-        cat.views.insert("z_view".to_string(), ViewDef { sql: "SELECT 1".to_string(), depends_on: vec![] });
-        cat.views.insert("a_view".to_string(), ViewDef { sql: "SELECT 2".to_string(), depends_on: vec![] });
+    pub fn mark_sync_error(&self) -> u64 {
+        self.consecutive_errors.fetch_add(1, Ordering::SeqCst) + 1
+    }
 
-        // BTreeMap maintains sorted order
-        let keys: Vec<&String> = cat.views.keys().collect();
-        assert_eq!(keys, vec!["a_view", "z_view"]);
+    pub fn sync_lag_secs(&self) -> u64 {
+        let last = self.last_sync_epoch_secs.load(Ordering::SeqCst);
+        if last == 0 {
+            return 0;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        now.saturating_sub(last)
     }
 }

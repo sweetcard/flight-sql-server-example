@@ -1,36 +1,37 @@
-mod audit;
-mod auth;
-mod backend;
-mod cache;
 mod catalog;
 mod config;
-mod correlation;
+mod engine;
 mod error;
-mod health;
-mod keepalive;
-mod metrics;
-mod metrics_layer;
-mod pool;
-mod query_gate;
+mod flight;
+mod middleware;
 mod run_mode;
-mod shutdown;
-mod ticket;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_flight::flight_service_server::FlightServiceServer;
 use clap::Parser;
 use tonic::transport::Server;
 
-use audit::AuditPolicy;
-use auth::{AuthConfig, AuthLayer, RateLimiter};
-use backend::{DuckDBFlightSqlServer, ServerBuildOpts};
-use catalog::manager::CatalogManager;
-use catalog::sync::CatalogState;
+use catalog::coordinator::CatalogCoordinator;
+use catalog::mysql_store::MysqlCatalogStore;
+use catalog::syncer::CatalogSyncer;
+use catalog::{CatalogState, CatalogStore};
 use config::ServerConfig;
+use engine::executor::Executor;
+use engine::{Engine, EngineConfig};
+use flight::ticket::TicketSigner;
+use flight::DuckDBFlightSqlServer;
+use middleware::auth::{AuthConfig, AuthLayer, AuthThrottle};
+use middleware::correlation::CorrelationLayer;
+use middleware::health::{serve_health, HealthState};
+use middleware::metrics::MetricsState;
+use middleware::metrics_layer::MetricsLayer;
+use middleware::query_gate::QueryGate;
+use middleware::shutdown::shutdown_token;
+use run_mode::RunMode;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Install ring as the default TLS crypto provider (required by rustls 0.23+)
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
@@ -66,7 +67,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             .init();
     }
 
-    // Validate configuration
+    // Validate configuration (fail-fast)
     match cfg.validate() {
         Err(errors) => {
             for e in &errors {
@@ -81,192 +82,227 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Build init SQL with env var expansion and resource limits
-    let init_sql = config::build_init_sql(&cfg);
-    if !init_sql.is_empty() {
-        tracing::info!("  Init SQL: {}", config::redact_sql(&init_sql));
+    let effective_mode = cfg.effective_run_mode();
+    let run_mode = RunMode::from_str(&effective_mode)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let user_init_sql = config::load_user_init_sql(&cfg);
+    if !user_init_sql.is_empty() {
+        tracing::info!("Init SQL: {}", config::redact_sql(&user_init_sql));
     }
 
-    // Parse run mode (using effective_run_mode for auto-detection)
-    let effective_mode = cfg.effective_run_mode();
-    let run_mode = run_mode::RunMode::from_str(&effective_mode)
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-
-    // Auth configuration
-    let auth_config = if cfg.admin_password.is_empty() {
-        Arc::new(
-            AuthConfig::new(
-                cfg.username.clone(),
-                cfg.password.clone(),
-                cfg.effective_secret(),
-            )
-            .with_previous_secret(&cfg.secret_key_previous),
-        )
-    } else {
-        Arc::new(
-            AuthConfig::with_admin_password(
-                cfg.username.clone(),
-                cfg.password.clone(),
-                cfg.admin_password.clone(),
-                cfg.effective_secret(),
-            )
-            .with_previous_secret(&cfg.secret_key_previous),
-        )
-    };
-
-    // Start health check + metrics server
-    let metrics_state = metrics::MetricsState::new();
-    let health_state = health::HealthState::with_metrics(metrics_state.clone());
-    metrics_state.metrics.pool_size.set(cfg.connection_pool_size as i64);
-
-    // Set up graceful shutdown
-    let shutdown = shutdown::shutdown_token(
-        cfg.graceful_shutdown_timeout,
-        cfg.max_instance_lifetime,
-    );
-
-    // Create CatalogManager for multi-instance mode
-    let (catalog_manager, catalog_state) = if run_mode.should_start_catalog_sync() {
-        let instance_id = uuid::Uuid::new_v4().to_string();
-        let state = Arc::new(CatalogState::new());
-
-        // S3 client will be created inside CatalogManager
-        let s3 = catalog::s3::S3Client::from_env(&cfg.catalog_s3_bucket, &cfg.catalog_s3_key)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error> { format!("S3 client init: {e}").into() })?;
-
-        // Create a dedicated sync connection — will be created after service.build()
-        // For now, we'll create it after service is built
-        (Some((s3, state.clone(), instance_id)), Some(state))
-    } else {
-        (None, None)
-    };
-
-    // Create DuckDB backend with all modules wired in
-    // Note: catalog_manager is wired after service is built (needs shared_db for sync conn)
-    let mut service = DuckDBFlightSqlServer::build(ServerBuildOpts {
+    // Build DuckDB Engine
+    let engine_cfg = EngineConfig {
         database_filename: cfg.database_filename.clone(),
+        default_catalog: cfg.effective_default_catalog(),
+        timezone: cfg.duckdb_timezone.clone(),
+        extension_dir: cfg.duckdb_extension_dir.clone(),
+        autoinstall: cfg.duckdb_autoinstall,
+        memory_limit: cfg.duckdb_memory_limit.clone(),
+        threads: cfg.duckdb_threads.clone(),
+        temp_directory: cfg.duckdb_temp_directory.clone(),
+        max_temp_size: cfg.duckdb_max_temp_size.clone(),
+        s3_secret: cfg.s3_config(),
+        init_sql: user_init_sql,
+        sandbox_enabled: cfg.effective_sandbox(),
         readonly: cfg.readonly,
-        init_sql,
-        print_queries: cfg.print_queries,
         pool_size: cfg.connection_pool_size as usize,
         query_timeout: cfg.query_timeout,
-        autoinstall: cfg.duckdb_autoinstall,
-        query_concurrency_limit: cfg.query_concurrency_limit,
-        audit_policy: AuditPolicy::default(),
-        metrics: metrics_state.metrics.clone(),
-        query_cache_capacity: 256,
-        query_cache_ttl_secs: 300,
-        shutdown_token: shutdown.clone(),
-        ticket_hmac_key: auth_config.keys.ticket_hmac_key.clone(),
+        copy_timeout: cfg.copy_timeout,
+        print_queries: cfg.print_queries,
         run_mode,
-        catalog_manager: None, // Wired below after shared_db is available
-    })?;
-
-    // Wire CatalogManager now that shared_db is available
-    let catalog_manager_arc = if let Some((s3, state, instance_id)) = catalog_manager {
-        let sync_conn = service
-            .shared_db()
-            .connect()
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-        let sync_conn = Arc::new(std::sync::Mutex::new(sync_conn));
-
-        let mgr = Arc::new(CatalogManager::new(s3, sync_conn, state.clone(), instance_id));
-
-        // Start catalog sync loop
-        let mgr_clone = mgr.clone();
-        let state_clone = state.clone();
-        let poll_interval = std::time::Duration::from_secs(cfg.catalog_sync_interval);
-        tokio::spawn(async move {
-            catalog::sync::catalog_sync_loop(mgr_clone, state_clone, poll_interval).await;
-        });
-
-        Some(mgr)
-    } else {
-        None
+        has_admin_password: !cfg.admin_password.is_empty(),
     };
 
-    // Inject CatalogManager into the service (needed for CAS DDL)
-    service.set_catalog_manager(catalog_manager_arc);
+    let engine = Arc::new(
+        Engine::open(engine_cfg).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+    );
 
-    let addr = cfg.listen_addr();
-
-    tracing::info!("Flight SQL Server (Rust) starting");
-    tracing::info!("  Listening on {}", addr);
-    tracing::info!("  Backend: {}", cfg.backend);
-    tracing::info!("  Database: {}", if cfg.database_filename.is_empty() { ":memory:" } else { &cfg.database_filename });
-    tracing::info!("  TLS: {}", if cfg.tls.is_some() { "enabled" } else { "disabled" });
-    tracing::info!("  Read-only: {}", cfg.readonly);
-    tracing::info!("  Pool size: {}", cfg.connection_pool_size);
-    tracing::info!("  Query timeout: {}s", cfg.query_timeout);
-    tracing::info!("  Query concurrency limit: {}", cfg.query_concurrency_limit);
-    tracing::info!("  Health port: {}", cfg.health_port);
-    tracing::info!("  Run mode: {}", run_mode);
-    if run_mode.should_start_catalog_sync() {
-        tracing::info!("  Catalog S3: s3://{}/{}", cfg.catalog_s3_bucket, cfg.catalog_s3_key);
-        tracing::info!("  Catalog sync interval: {}s", cfg.catalog_sync_interval);
+    // Offline self-test mode (for Docker build / CI verification)
+    if cfg.self_test {
+        engine
+            .run_self_test()
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        return Ok(());
     }
 
-    // Spawn health check server
+    // Observability + Health (starts with ready = false!)
+    let metrics_state = MetricsState::new();
+    let health_state = HealthState::with_metrics(metrics_state.clone());
+    metrics_state
+        .metrics
+        .pool_size
+        .set(cfg.connection_pool_size as i64);
+
+    // Spawn HTTP health & metrics server early so /healthz=200 & /ready=503 during startup sync
     {
         let health_port = cfg.health_port;
-        let state = health_state.clone();
+        let hs = health_state.clone();
         tokio::spawn(async move {
-            if let Err(e) = health::serve_health(health_port, state).await {
+            if let Err(e) = serve_health(health_port, hs).await {
                 tracing::error!("Health server error: {e}");
             }
         });
     }
 
-    // Build gRPC server
-    let flight_svc = FlightServiceServer::new(service);
-    let rate_limiter = Arc::new(tokio::sync::Mutex::new(RateLimiter::new()));
-    let auth_layer = AuthLayer {
-        config: auth_config,
-        rate_limiter,
+    // Graceful shutdown (marks /ready=false immediately on SIGTERM, waits preStop, then drains)
+    let shutdown = shutdown_token(
+        health_state.clone(),
+        cfg.prestop_grace_secs,
+        cfg.graceful_shutdown_timeout,
+        cfg.max_instance_lifetime,
+    );
+
+    // Multi-instance CatalogStore + blocking initial sync BEFORE /ready=true
+    let (coordinator, syncer) = if run_mode.should_start_catalog_sync() {
+        let instance_id = uuid::Uuid::new_v4().to_string();
+        let store: Arc<dyn CatalogStore> = Arc::new(
+            MysqlCatalogStore::from_url(&cfg.catalog_mysql_url)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?,
+        );
+        let cat_state = Arc::new(CatalogState::new());
+        let coord = Arc::new(CatalogCoordinator::new(
+            store.clone(),
+            engine.clone(),
+            cat_state.clone(),
+            instance_id,
+        ));
+        let syncer = Arc::new(CatalogSyncer::new(
+            store,
+            engine.clone(),
+            cat_state,
+            metrics_state.metrics.clone(),
+        ));
+
+        // Blocking startup replay before opening traffic
+        syncer
+            .initial_sync()
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> {
+                format!("Initial catalog sync failed: {e}").into()
+            })?;
+
+        let poll_ms = cfg.effective_catalog_sync_interval_ms();
+        tokio::spawn(syncer.clone().run_background_loop(
+            Duration::from_millis(poll_ms),
+            shutdown.clone(),
+        ));
+
+        (Some(coord), Some(syncer))
+    } else {
+        (None, None)
     };
 
-    let metrics_layer = metrics_layer::MetricsLayer::new(metrics_state.metrics.clone());
+    // Auth + TicketSigner
+    let auth_config = Arc::new(
+        AuthConfig::new(
+            cfg.username.clone(),
+            cfg.password.clone(),
+            cfg.effective_secret(),
+            cfg.jwt_ttl_secs,
+        )
+        .with_admin_password(&cfg.admin_password)
+        .with_previous_secret(&cfg.secret_key_previous),
+    );
+    let signer = TicketSigner::new(
+        auth_config.keys.ticket_hmac_key.clone(),
+        auth_config
+            .keys_previous
+            .as_ref()
+            .map(|k| k.ticket_hmac_key.clone()),
+    );
+
+    // Executor + Flight SQL Service
+    let query_gate = Arc::new(QueryGate::new(
+        cfg.query_concurrency_limit,
+        shutdown.clone(),
+    ));
+    let executor = Arc::new(Executor::new(
+        engine.clone(),
+        query_gate,
+        metrics_state.metrics.clone(),
+        coordinator,
+        syncer,
+    ));
+
+    let service = DuckDBFlightSqlServer::new(
+        executor,
+        signer,
+        metrics_state.metrics.clone(),
+        shutdown.clone(),
+    );
+
+    let addr = cfg.listen_addr();
+    tracing::info!("Flight SQL Server v2 (Rust / DuckDB 2.0 LTS) starting");
+    tracing::info!("  Listening on {}", addr);
+    tracing::info!(
+        "  Database: {}",
+        if cfg.database_filename.is_empty() {
+            ":memory:"
+        } else {
+            &cfg.database_filename
+        }
+    );
+    tracing::info!(
+        "  Default catalog: {}",
+        cfg.effective_default_catalog()
+            .as_deref()
+            .unwrap_or("(default)")
+    );
+    tracing::info!("  Run mode: {}", run_mode);
+    tracing::info!("  Sandbox: {}", cfg.effective_sandbox());
+    tracing::info!("  Read-only: {}", cfg.readonly);
+    tracing::info!("  TimeZone: {}", cfg.duckdb_timezone);
+    tracing::info!(
+        "  Pool: {}, Concurrency: {}, QueryTimeout: {}s, CopyTimeout: {}s",
+        cfg.connection_pool_size,
+        cfg.query_concurrency_limit,
+        cfg.query_timeout,
+        cfg.copy_timeout
+    );
+
+    let flight_svc = FlightServiceServer::new(service);
+    let auth_layer = AuthLayer {
+        config: auth_config,
+        throttle: Arc::new(AuthThrottle::new()),
+        metrics: metrics_state.metrics.clone(),
+    };
+    let metrics_layer = MetricsLayer::new(metrics_state.metrics.clone());
 
     let mut builder = Server::builder()
-        .layer(
-            tower::ServiceBuilder::new()
-                .layer(metrics_layer) // Outermost: captures full request lifecycle
-                .layer(correlation::CorrelationLayer)
-                .layer(auth_layer)
-                .into_inner(),
-        );
+        .http2_keepalive_interval(Some(Duration::from_secs(15)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .tcp_keepalive(Some(Duration::from_secs(30)));
 
-    // Configure TLS
+    if cfg.max_connection_age_secs > 0 {
+        builder = builder.max_connection_age(Duration::from_secs(cfg.max_connection_age_secs));
+    }
+
     if let Some(tls) = cfg.tls_config()? {
         builder = builder.tls_config(tls)?;
         tracing::info!("  TLS configured successfully");
     }
 
-    // Mark as ready after server is configured.
-    // For multi-instance mode, readiness also depends on initial catalog sync completing.
+    let router = builder
+        .layer(
+            tower::ServiceBuilder::new()
+                .layer(metrics_layer)
+                .layer(CorrelationLayer)
+                .layer(auth_layer)
+                .into_inner(),
+        )
+        .add_service(flight_svc);
+
+    // Bind TCP listener BEFORE marking /ready = true
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     health_state.set_ready(true);
+    tracing::info!("Server ready on {}", addr);
 
-    // Spawn a task to update readiness based on catalog sync state (multi-instance mode)
-    if let Some(cat_state) = catalog_state {
-        let hs = health_state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                hs.set_ready(cat_state.is_ready() || cat_state.initial_sync_done.load(std::sync::atomic::Ordering::SeqCst));
-            }
-        });
-    }
-
-    // Serve with graceful shutdown
-    builder
-        .add_service(flight_svc)
-        .serve_with_shutdown(addr, shutdown.cancelled_owned())
+    router
+        .serve_with_incoming_shutdown(incoming, shutdown.cancelled_owned())
         .await?;
 
-    // Mark as not ready during shutdown
     health_state.set_ready(false);
-
     tracing::info!("Server shut down gracefully");
     Ok(())
 }

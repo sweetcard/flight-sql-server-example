@@ -1,0 +1,510 @@
+use std::sync::Arc;
+
+use arrow::array::{Array, Int16Array, RecordBatch, StringArray};
+use arrow_flight::encode::FlightDataEncoderBuilder;
+use arrow_flight::sql::metadata::{GetTablesBuilder, SqlInfoData, SqlInfoDataBuilder};
+use arrow_flight::sql::{
+    CommandGetCatalogs, CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys,
+    CommandGetImportedKeys, CommandGetPrimaryKeys, CommandGetSqlInfo, CommandGetTableTypes,
+    CommandGetTables, ProstMessageExt, SqlInfo, SqlSupportedTransaction,
+};
+use arrow_flight::{FlightDescriptor, FlightEndpoint, FlightInfo, Ticket};
+use arrow_schema::{DataType, Field, Schema};
+use duckdb::types::Value as DV;
+use futures::{stream, TryStreamExt};
+use prost::Message;
+use tonic::{Request, Response, Status};
+
+use crate::engine::executor::Executor;
+use crate::engine::schema::introspect_table_schema;
+
+static SQL_KEYWORDS: &[&str] = &[
+    "ABS", "ADD", "ALL", "ALLOCATE", "ALTER", "AND", "ANY", "ARE", "ARRAY", "AS", "ASC",
+    "ASENSITIVE", "ASYMMETRIC", "AT", "ATOMIC", "AUTHORIZATION", "AVG", "BEGIN", "BETWEEN",
+    "BIGINT", "BINARY", "BIT", "BLOB", "BOOLEAN", "BOTH", "BY", "CALL", "CALLED", "CARDINALITY",
+    "CASCADE", "CASCADED", "CASE", "CAST", "CEIL", "CEILING", "CHAR", "CHARACTER",
+    "CHARACTER_LENGTH", "CHECK", "CLOB", "CLOSE", "COALESCE", "COLLATE", "COLLECT", "COLUMN",
+    "COMMIT", "CONCAT", "CONDITION", "CONNECT", "CONSTRAINT", "CONVERT", "COPY", "CORR",
+    "CORRESPONDING", "COUNT", "COVAR_POP", "COVAR_SAMP", "CREATE", "CROSS", "CUBE", "CUME_DIST",
+    "CURRENT", "CURRENT_CATALOG", "CURRENT_DATE", "CURRENT_PATH", "CURRENT_ROLE",
+    "CURRENT_SCHEMA", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "CURSOR", "CYCLE",
+    "DATABASE", "DATE", "DAY", "DEALLOCATE", "DEC", "DECIMAL", "DECLARE", "DEFAULT", "DELETE",
+    "DENSE_RANK", "DEREF", "DESC", "DESCRIBE", "DETERMINISTIC", "DISCONNECT", "DISTINCT", "DO",
+    "DOUBLE", "DROP", "DYNAMIC", "EACH", "ELEMENT", "ELSE", "ELSEIF", "END", "ESCAPE", "EVERY",
+    "EXCEPT", "EXEC", "EXECUTE", "EXISTS", "EXIT", "EXP", "EXPORT", "EXTERNAL", "EXTRACT",
+    "FALSE", "FETCH", "FILTER", "FIRST", "FLOAT", "FLOOR", "FOR", "FOREIGN", "FREE", "FROM",
+    "FULL", "FUNCTION", "FUSION", "GET", "GLOBAL", "GO", "GOTO", "GRANT", "GROUP", "GROUPING",
+    "HAVING", "HOLD", "HOUR", "IDENTITY", "IF", "IMPORT", "IN", "INDEX", "INDICATOR", "INNER",
+    "INOUT", "INPUT", "INSENSITIVE", "INSERT", "INT", "INTEGER", "INTERSECT", "INTERSECTION",
+    "INTERVAL", "INTO", "IS", "JOIN", "KEY", "LANGUAGE", "LARGE", "LAST", "LATERAL", "LEADING",
+    "LEFT", "LIKE", "LIMIT", "LN", "LOCAL", "LOCALTIME", "LOCALTIMESTAMP", "LOWER", "MAP",
+    "MATCH", "MAX", "MEMBER", "MERGE", "METHOD", "MIN", "MINUTE", "MOD", "MODIFIES", "MODULE",
+    "MONTH", "MULTISET", "NATIONAL", "NATURAL", "NCHAR", "NCLOB", "NEW", "NEXT", "NO", "NONE",
+    "NORMALIZE", "NOT", "NULL", "NULLIF", "NULLS", "NUMERIC", "OCTET_LENGTH", "OF", "OFFSET",
+    "OLD", "ON", "ONLY", "OPEN", "OR", "ORDER", "OUT", "OUTER", "OUTPUT", "OVER", "OVERLAPS",
+    "OVERLAY", "PARAMETER", "PARTITION", "PERCENTILE_CONT", "PERCENTILE_DISC", "PERCENT_RANK",
+    "PIVOT", "POSITION", "POWER", "PRAGMA", "PRECISION", "PREPARE", "PRIMARY", "PROCEDURE",
+    "QUALIFY", "RANGE", "RANK", "READ", "READS", "REAL", "RECURSIVE", "REF", "REFERENCES",
+    "REFERENCING", "REGR_AVGX", "REGR_AVGY", "REGR_COUNT", "REGR_INTERCEPT", "REGR_R2",
+    "REGR_SLOPE", "REGR_SXX", "REGR_SXY", "REGR_SYY", "RELEASE", "REPLACE", "RESET", "RESTRICT",
+    "RESULT", "RETURN", "RETURNS", "REVOKE", "RIGHT", "ROLLBACK", "ROLLUP", "ROW", "ROWS",
+    "ROW_NUMBER", "SAVEPOINT", "SCHEMA", "SCOPE", "SCROLL", "SEARCH", "SECOND", "SELECT",
+    "SENSITIVE", "SEQUENCE", "SESSION", "SESSION_USER", "SET", "SHOW", "SIMILAR", "SMALLINT",
+    "SOME", "SPECIFIC", "SPECIFICTYPE", "SQL", "SQLEXCEPTION", "SQLSTATE", "SQLWARNING", "SQRT",
+    "START", "STATIC", "STDDEV_POP", "STDDEV_SAMP", "STRUCT", "SUBMULTISET", "SUBSTRING", "SUM",
+    "SYMMETRIC", "SYSTEM", "SYSTEM_USER", "TABLE", "TABLESAMPLE", "TEMPORARY", "THEN", "TIME",
+    "TIMESTAMP", "TIMEZONE_HOUR", "TIMEZONE_MINUTE", "TINYINT", "TO", "TRAILING", "TRANSACTION",
+    "TRANSLATE", "TRANSLATION", "TREAT", "TRIGGER", "TRIM", "TRUE", "TRUNCATE", "UESCAPE",
+    "UNION", "UNIQUE", "UNKNOWN", "UNNEST", "UNPIVOT", "UPDATE", "UPPER", "USER", "USING", "UUID",
+    "VALUE", "VALUES", "VARCHAR", "VARYING", "VAR_POP", "VAR_SAMP", "VIEW", "WHEN", "WHENEVER",
+    "WHERE", "WHILE", "WIDTH_BUCKET", "WINDOW", "WITH", "WITHIN", "WITHOUT", "WORK", "WRITE",
+    "YEAR", "ZONE",
+];
+
+static SQL_NUMERIC_FUNCTIONS: &[&str] = &[
+    "ABS", "ACOS", "ASIN", "ATAN", "ATAN2", "CEIL", "CEILING", "COS", "COT", "DEGREES", "EXP",
+    "FLOOR", "GREATEST", "LEAST", "LN", "LOG", "LOG2", "LOG10", "MOD", "PI", "POWER", "RADIANS",
+    "RANDOM", "ROUND", "SIGN", "SIN", "SQRT", "TAN", "TRUNC",
+];
+
+static SQL_STRING_FUNCTIONS: &[&str] = &[
+    "ASCII", "BIT_LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "CONCAT", "CONCAT_WS", "CONTAINS",
+    "ENDS_WITH", "FORMAT", "INITCAP", "INSTR", "LCASE", "LEFT", "LENGTH", "LIKE", "LIKE_ESCAPE",
+    "LOCATE", "LOWER", "LPAD", "LTRIM", "MD5", "OCTET_LENGTH", "OVERLAY", "POSITION", "PREFIX",
+    "PRINTF", "REGEXP_MATCHES", "REGEXP_REPLACE", "REPEAT", "REPLACE", "REVERSE", "RIGHT",
+    "RPAD", "RTRIM", "STARTS_WITH", "STRING_SPLIT", "STRIP_ACCENTS", "SUBSTR", "SUBSTRING",
+    "SUFFIX", "TRIM", "UCASE", "UNICODE", "UPPER",
+];
+
+pub fn build_sql_info(readonly: bool) -> SqlInfoData {
+    let mut builder = SqlInfoDataBuilder::new();
+    builder.append(SqlInfo::FlightSqlServerName, "DuckDB Flight SQL Server (Rust v2)");
+    builder.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
+    builder.append(SqlInfo::FlightSqlServerArrowVersion, "60");
+    builder.append(
+        SqlInfo::FlightSqlServerTransaction,
+        SqlSupportedTransaction::Transaction as i32,
+    );
+    builder.append(SqlInfo::FlightSqlServerSql, true);
+    builder.append(SqlInfo::FlightSqlServerReadOnly, readonly);
+    builder.append(SqlInfo::FlightSqlServerSubstrait, false);
+    builder.append(SqlInfo::FlightSqlServerCancel, false);
+    builder.append(SqlInfo::SqlDdlSchema, true);
+    builder.append(SqlInfo::SqlNullOrdering, 0i32); // SQL_NULLS_SORTED_HIGH
+    builder.append(SqlInfo::SqlKeywords, SQL_KEYWORDS as &[&str]);
+    builder.append(SqlInfo::SqlNumericFunctions, SQL_NUMERIC_FUNCTIONS as &[&str]);
+    builder.append(SqlInfo::SqlStringFunctions, SQL_STRING_FUNCTIONS as &[&str]);
+    builder.build().expect("SqlInfoData build")
+}
+
+pub type DoGetStream = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<arrow_flight::FlightData, Status>> + Send>,
+>;
+
+fn encode_batches_stream(schema: Arc<Schema>, batches: Vec<RecordBatch>) -> DoGetStream {
+    let batch_stream = stream::iter(batches.into_iter().map(Ok));
+    let encoder = FlightDataEncoderBuilder::new()
+        .with_schema(schema)
+        .build(batch_stream)
+        .map_err(Status::from);
+    Box::pin(encoder)
+}
+
+fn rewrap_batches(schema: &Arc<Schema>, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+    batches
+        .into_iter()
+        .filter_map(|b| RecordBatch::try_new(schema.clone(), b.columns().to_vec()).ok())
+        .collect()
+}
+
+fn flight_info_for_cmd<M: ProstMessageExt>(
+    cmd: &M,
+    schema: &Schema,
+    fd: FlightDescriptor,
+) -> Result<Response<FlightInfo>, Status> {
+    let ticket = Ticket::new(cmd.as_any().encode_to_vec());
+    let endpoint = FlightEndpoint::new().with_ticket(ticket);
+    let info = FlightInfo::new()
+        .try_with_schema(schema)
+        .map_err(|e| Status::internal(format!("Encode metadata schema: {e}")))?
+        .with_endpoint(endpoint)
+        .with_descriptor(fd);
+    Ok(Response::new(info))
+}
+
+// ---- SqlInfo ----
+
+pub fn get_flight_info_sql_info(
+    sql_info: &SqlInfoData,
+    query: CommandGetSqlInfo,
+    request: Request<FlightDescriptor>,
+) -> Result<Response<FlightInfo>, Status> {
+    let fd = request.into_inner();
+    let ticket = Ticket::new(query.as_any().encode_to_vec());
+    let schema = query.into_builder(sql_info).schema();
+    let info = FlightInfo::new()
+        .try_with_schema(schema.as_ref())
+        .map_err(|e| Status::internal(e.to_string()))?
+        .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
+        .with_descriptor(fd);
+    Ok(Response::new(info))
+}
+
+pub fn do_get_sql_info(
+    sql_info: &SqlInfoData,
+    query: CommandGetSqlInfo,
+) -> Result<Response<DoGetStream>, Status> {
+    let builder = query.into_builder(sql_info);
+    let schema = builder.schema();
+    let batch = builder.build().map_err(Status::from)?;
+    Ok(Response::new(encode_batches_stream(schema, vec![batch])))
+}
+
+// ---- Catalogs ----
+
+fn catalogs_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![Field::new(
+        "catalog_name",
+        DataType::Utf8,
+        false,
+    )]))
+}
+
+pub fn get_flight_info_catalogs(
+    query: CommandGetCatalogs,
+    request: Request<FlightDescriptor>,
+) -> Result<Response<FlightInfo>, Status> {
+    flight_info_for_cmd(&query, &catalogs_schema(), request.into_inner())
+}
+
+pub async fn do_get_catalogs(executor: &Executor) -> Result<Response<DoGetStream>, Status> {
+    let sql = "SELECT DISTINCT catalog_name FROM information_schema.schemata ORDER BY catalog_name";
+    let (_, batches) = executor.execute_metadata_query(sql, vec![]).await?;
+    let expected = catalogs_schema();
+    let batches = rewrap_batches(&expected, batches);
+    Ok(Response::new(encode_batches_stream(expected, batches)))
+}
+
+// ---- DbSchemas ----
+
+fn db_schemas_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("catalog_name", DataType::Utf8, true),
+        Field::new("db_schema_name", DataType::Utf8, false),
+    ]))
+}
+
+pub fn get_flight_info_schemas(
+    query: CommandGetDbSchemas,
+    request: Request<FlightDescriptor>,
+) -> Result<Response<FlightInfo>, Status> {
+    flight_info_for_cmd(&query, &db_schemas_schema(), request.into_inner())
+}
+
+pub async fn do_get_schemas(
+    executor: &Executor,
+    query: CommandGetDbSchemas,
+) -> Result<Response<DoGetStream>, Status> {
+    let mut sql = "SELECT catalog_name, schema_name AS db_schema_name FROM information_schema.schemata WHERE 1=1".to_string();
+    let mut params = Vec::new();
+    if let Some(catalog) = &query.catalog {
+        sql.push_str(" AND catalog_name = ?");
+        params.push(DV::Text(catalog.clone()));
+    }
+    if let Some(schema_filter) = &query.db_schema_filter_pattern {
+        sql.push_str(" AND schema_name LIKE ?");
+        params.push(DV::Text(schema_filter.clone()));
+    }
+    sql.push_str(" ORDER BY catalog_name, db_schema_name");
+
+    let (_, batches) = executor.execute_metadata_query(&sql, params).await?;
+    let expected = db_schemas_schema();
+    let batches = rewrap_batches(&expected, batches);
+    Ok(Response::new(encode_batches_stream(expected, batches)))
+}
+
+// ---- Tables (with full `include_schema = true` support + per-view fault isolation!) ----
+
+pub fn get_flight_info_tables(
+    query: CommandGetTables,
+    request: Request<FlightDescriptor>,
+) -> Result<Response<FlightInfo>, Status> {
+    let fd = request.into_inner();
+    let ticket = Ticket::new(query.as_any().encode_to_vec());
+    let builder: GetTablesBuilder = query.into_builder();
+    let schema = builder.schema();
+    let info = FlightInfo::new()
+        .try_with_schema(schema.as_ref())
+        .map_err(|e| Status::internal(e.to_string()))?
+        .with_endpoint(FlightEndpoint::new().with_ticket(ticket))
+        .with_descriptor(fd);
+    Ok(Response::new(info))
+}
+
+pub async fn do_get_tables(
+    executor: &Executor,
+    query: CommandGetTables,
+) -> Result<Response<DoGetStream>, Status> {
+    let include_schema = query.include_schema;
+    let mut sql = "SELECT table_catalog AS catalog_name, table_schema AS db_schema_name, table_name, table_type FROM information_schema.tables WHERE 1=1".to_string();
+    let mut params = Vec::new();
+
+    if let Some(catalog) = &query.catalog {
+        sql.push_str(" AND table_catalog = ?");
+        params.push(DV::Text(catalog.clone()));
+    }
+    if let Some(schema_filter) = &query.db_schema_filter_pattern {
+        sql.push_str(" AND table_schema LIKE ?");
+        params.push(DV::Text(schema_filter.clone()));
+    }
+    if let Some(table_filter) = &query.table_name_filter_pattern {
+        sql.push_str(" AND table_name LIKE ?");
+        params.push(DV::Text(table_filter.clone()));
+    }
+    if !query.table_types.is_empty() {
+        let placeholders: Vec<&str> = query.table_types.iter().map(|_| "?").collect();
+        sql.push_str(&format!(" AND table_type IN ({})", placeholders.join(", ")));
+        for t in &query.table_types {
+            params.push(DV::Text(t.clone()));
+        }
+    }
+    sql.push_str(" ORDER BY table_catalog, table_schema, table_name");
+
+    let (_, batches) = executor.execute_metadata_query(&sql, params).await?;
+
+    // Collect matched table tuples
+    let mut table_rows: Vec<(String, String, String, String)> = Vec::new();
+    for batch in &batches {
+        let c_arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| Status::internal("Expected Utf8 catalog_name"))?;
+        let s_arr = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| Status::internal("Expected Utf8 db_schema_name"))?;
+        let t_arr = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| Status::internal("Expected Utf8 table_name"))?;
+        let tt_arr = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| Status::internal("Expected Utf8 table_type"))?;
+        for row_idx in 0..batch.num_rows() {
+            table_rows.push((
+                if c_arr.is_null(row_idx) { String::new() } else { c_arr.value(row_idx).to_string() },
+                if s_arr.is_null(row_idx) { String::new() } else { s_arr.value(row_idx).to_string() },
+                t_arr.value(row_idx).to_string(),
+                tt_arr.value(row_idx).to_string(),
+            ));
+        }
+    }
+
+    // Build Flight SQL GetTables response (including serialized IPC table_schema when requested)
+    let engine = executor.engine.clone();
+    let (schema, batch) = tokio::task::spawn_blocking(move || -> Result<(Arc<Schema>, RecordBatch), String> {
+        // Clear builder filters since SQL already filtered (avoids double-filtering edge cases on empty strings)
+        let mut builder = GetTablesBuilder::new(
+            Option::<String>::None,
+            Option::<String>::None,
+            Option::<String>::None,
+            Vec::<String>::new(),
+            include_schema,
+        );
+        let raw_conn = if include_schema {
+            Some(engine.open_raw_connection()?)
+        } else {
+            None
+        };
+        let empty_schema = Schema::empty();
+
+        for (cat, sch, tbl, ttype) in table_rows {
+            if let Some(ref raw) = raw_conn {
+                // Per-view fault isolation: broken external view returns empty schema instead of failing getColumns()
+                let tbl_schema = match introspect_table_schema(
+                    raw,
+                    if cat.is_empty() { None } else { Some(cat.as_str()) },
+                    if sch.is_empty() { None } else { Some(sch.as_str()) },
+                    &tbl,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!(
+                            catalog = %cat,
+                            schema = %sch,
+                            table = %tbl,
+                            error = %e,
+                            "Table schema introspection failed during GetTables(include_schema=true); returning empty schema"
+                        );
+                        Arc::new(empty_schema.clone())
+                    }
+                };
+                builder
+                    .append(&cat, &sch, &tbl, &ttype, tbl_schema.as_ref())
+                    .map_err(|e| format!("GetTablesBuilder append: {e}"))?;
+            } else {
+                builder
+                    .append(&cat, &sch, &tbl, &ttype, &empty_schema)
+                    .map_err(|e| format!("GetTablesBuilder append: {e}"))?;
+            }
+        }
+
+        let out_schema = builder.schema();
+        let batch = builder.build().map_err(|e| format!("GetTablesBuilder build: {e}"))?;
+        Ok((out_schema, batch))
+    })
+    .await
+    .map_err(|e| Status::internal(format!("GetTables join error: {e}")))?
+    .map_err(Status::internal)?;
+
+    Ok(Response::new(encode_batches_stream(schema, vec![batch])))
+}
+
+// ---- Table Types ----
+
+fn table_types_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![Field::new(
+        "table_type",
+        DataType::Utf8,
+        false,
+    )]))
+}
+
+pub fn get_flight_info_table_types(
+    query: CommandGetTableTypes,
+    request: Request<FlightDescriptor>,
+) -> Result<Response<FlightInfo>, Status> {
+    flight_info_for_cmd(&query, &table_types_schema(), request.into_inner())
+}
+
+pub async fn do_get_table_types(executor: &Executor) -> Result<Response<DoGetStream>, Status> {
+    let sql = "SELECT DISTINCT table_type FROM information_schema.tables ORDER BY table_type";
+    let (_, batches) = executor.execute_metadata_query(sql, vec![]).await?;
+    let expected = table_types_schema();
+    let batches = rewrap_batches(&expected, batches);
+    Ok(Response::new(encode_batches_stream(expected, batches)))
+}
+
+// ---- Primary Keys (required by DataEase JdbcProvider.java:178) ----
+
+fn primary_keys_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("catalog_name", DataType::Utf8, true),
+        Field::new("db_schema_name", DataType::Utf8, true),
+        Field::new("table_name", DataType::Utf8, false),
+        Field::new("column_name", DataType::Utf8, false),
+        Field::new("key_sequence", DataType::Int32, false),
+        Field::new("key_name", DataType::Utf8, true),
+    ]))
+}
+
+pub fn get_flight_info_primary_keys(
+    query: CommandGetPrimaryKeys,
+    request: Request<FlightDescriptor>,
+) -> Result<Response<FlightInfo>, Status> {
+    flight_info_for_cmd(&query, &primary_keys_schema(), request.into_inner())
+}
+
+pub async fn do_get_primary_keys(
+    executor: &Executor,
+    query: CommandGetPrimaryKeys,
+) -> Result<Response<DoGetStream>, Status> {
+    let mut sql = "SELECT \
+            database_name AS catalog_name, \
+            schema_name AS db_schema_name, \
+            table_name, \
+            unnest(constraint_column_names) AS column_name, \
+            CAST(generate_subscripts(constraint_column_names, 1) AS INTEGER) AS key_sequence, \
+            CAST('PRIMARY' AS VARCHAR) AS key_name \
+        FROM duckdb_constraints() \
+        WHERE constraint_type = 'PRIMARY KEY' AND table_name = ?"
+        .to_string();
+    let mut params = vec![DV::Text(query.table.clone())];
+    if let Some(ref cat) = query.catalog {
+        sql.push_str(" AND database_name = ?");
+        params.push(DV::Text(cat.clone()));
+    }
+    if let Some(ref sch) = query.db_schema {
+        sql.push_str(" AND schema_name = ?");
+        params.push(DV::Text(sch.clone()));
+    }
+
+    let expected = primary_keys_schema();
+    // Views have no PK constraints; return empty batch with spec schema cleanly
+    let batches = match executor.execute_metadata_query(&sql, params).await {
+        Ok((_, b)) => rewrap_batches(&expected, b),
+        Err(e) => {
+            tracing::debug!(error = %e, "PrimaryKeys query fell back to empty result");
+            vec![RecordBatch::new_empty(expected.clone())]
+        }
+    };
+    Ok(Response::new(encode_batches_stream(expected, batches)))
+}
+
+// ---- Imported / Exported / CrossReference Keys (empty valid Flight SQL spec schema) ----
+
+fn foreign_keys_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("pk_catalog_name", DataType::Utf8, true),
+        Field::new("pk_db_schema_name", DataType::Utf8, true),
+        Field::new("pk_table_name", DataType::Utf8, false),
+        Field::new("pk_column_name", DataType::Utf8, false),
+        Field::new("fk_catalog_name", DataType::Utf8, true),
+        Field::new("fk_db_schema_name", DataType::Utf8, true),
+        Field::new("fk_table_name", DataType::Utf8, false),
+        Field::new("fk_column_name", DataType::Utf8, false),
+        Field::new("key_sequence", DataType::Int32, false),
+        Field::new("fk_key_name", DataType::Utf8, true),
+        Field::new("pk_key_name", DataType::Utf8, true),
+        Field::new("update_rule", DataType::UInt8, false),
+        Field::new("delete_rule", DataType::UInt8, false),
+    ]))
+}
+
+pub fn get_flight_info_imported_keys(
+    query: CommandGetImportedKeys,
+    request: Request<FlightDescriptor>,
+) -> Result<Response<FlightInfo>, Status> {
+    flight_info_for_cmd(&query, &foreign_keys_schema(), request.into_inner())
+}
+
+pub fn do_get_imported_keys() -> Result<Response<DoGetStream>, Status> {
+    let schema = foreign_keys_schema();
+    let empty = RecordBatch::new_empty(schema.clone());
+    Ok(Response::new(encode_batches_stream(schema, vec![empty])))
+}
+
+pub fn get_flight_info_exported_keys(
+    query: CommandGetExportedKeys,
+    request: Request<FlightDescriptor>,
+) -> Result<Response<FlightInfo>, Status> {
+    flight_info_for_cmd(&query, &foreign_keys_schema(), request.into_inner())
+}
+
+pub fn do_get_exported_keys() -> Result<Response<DoGetStream>, Status> {
+    let schema = foreign_keys_schema();
+    let empty = RecordBatch::new_empty(schema.clone());
+    Ok(Response::new(encode_batches_stream(schema, vec![empty])))
+}
+
+pub fn get_flight_info_cross_reference(
+    query: CommandGetCrossReference,
+    request: Request<FlightDescriptor>,
+) -> Result<Response<FlightInfo>, Status> {
+    flight_info_for_cmd(&query, &foreign_keys_schema(), request.into_inner())
+}
+
+pub fn do_get_cross_reference() -> Result<Response<DoGetStream>, Status> {
+    let schema = foreign_keys_schema();
+    let empty = RecordBatch::new_empty(schema.clone());
+    Ok(Response::new(encode_batches_stream(schema, vec![empty])))
+}
+
+// Keep unused imports clean if needed
+#[allow(dead_code)]
+fn _keep_types(_: Option<Int16Array>) {}

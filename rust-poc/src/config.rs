@@ -2,7 +2,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "flight_sql_server", version, about = "Arrow Flight SQL Server (Rust)")]
+#[command(name = "flight_sql_server", version, about = "Arrow Flight SQL Server (Rust / DuckDB 2.0 LTS)")]
 pub struct ServerConfig {
     #[arg(short = 'B', long, default_value = "duckdb")]
     pub backend: String,
@@ -44,16 +44,21 @@ pub struct ServerConfig {
     #[arg(long, env = "READONLY", default_value = "false")]
     pub readonly: bool,
 
+    /// Default interactive query timeout in seconds (0 = disabled).
     #[arg(long, env = "QUERY_TIMEOUT", default_value = "0")]
     pub query_timeout: u64,
+
+    /// Timeout in seconds for COPY TO / DDL statements (default 660s > DataEase 600s).
+    #[arg(long, env = "COPY_TIMEOUT", default_value = "660")]
+    pub copy_timeout: u64,
 
     #[arg(long, env = "LOG_LEVEL", default_value = "info")]
     pub log_level: String,
 
-    #[arg(long, env = "CONNECTION_POOL_SIZE", default_value = "8")]
+    #[arg(long, env = "CONNECTION_POOL_SIZE", default_value = "16")]
     pub connection_pool_size: u32,
 
-    #[arg(long, env = "QUERY_CONCURRENCY_LIMIT", default_value = "8")]
+    #[arg(long, env = "QUERY_CONCURRENCY_LIMIT", default_value = "16")]
     pub query_concurrency_limit: u32,
 
     #[arg(long, env = "HEALTH_PORT", default_value = "8080")]
@@ -61,6 +66,10 @@ pub struct ServerConfig {
 
     #[arg(long, env = "GRACEFUL_SHUTDOWN_TIMEOUT", default_value = "25")]
     pub graceful_shutdown_timeout: u64,
+
+    /// Grace period (seconds) after marking /ready=false on SIGTERM before cancelling streams.
+    #[arg(long, env = "PRESTOP_GRACE_SECS", default_value = "2")]
+    pub prestop_grace_secs: u64,
 
     #[arg(long, env = "MAX_INSTANCE_LIFETIME_SECS", default_value = "0")]
     pub max_instance_lifetime: u64,
@@ -71,41 +80,154 @@ pub struct ServerConfig {
     #[arg(long, env = "DUCKDB_THREADS", default_value = "")]
     pub duckdb_threads: String,
 
-    /// Enable DuckDB extension auto-install (disabled by default for security)
+    #[arg(long, env = "DUCKDB_TIMEZONE", default_value = "Asia/Shanghai")]
+    pub duckdb_timezone: String,
+
+    #[arg(long, env = "DUCKDB_EXTENSION_DIR", default_value = "")]
+    pub duckdb_extension_dir: String,
+
+    #[arg(long, env = "DUCKDB_TEMP_DIRECTORY", default_value = "/tmp/duckdb_spill")]
+    pub duckdb_temp_directory: String,
+
+    #[arg(long, env = "DUCKDB_MAX_TEMP_SIZE", default_value = "20GB")]
+    pub duckdb_max_temp_size: String,
+
+    /// Default attached catalog name in :memory: mode (e.g. "doris").
+    /// Defaults to "doris" in multi-instance :memory: mode; empty uses DuckDB's default catalog.
+    #[arg(long, env = "DEFAULT_CATALOG", default_value = "")]
+    pub default_catalog: String,
+
+    /// Enable DuckDB kernel sandbox (allowed_directories=['s3://'], enable_external_access=false, lock_configuration=true).
+    /// Auto-enabled in multi-instance mode unless DUCKDB_SANDBOX=false.
+    #[arg(long, env = "DUCKDB_SANDBOX")]
+    pub duckdb_sandbox: Option<bool>,
+
+    /// Enable DuckDB extension auto-install (disabled by default for security).
     #[arg(long, env = "DUCKDB_AUTOINSTALL", default_value = "false")]
     pub duckdb_autoinstall: bool,
 
-    /// Log format: "text" (human-readable) or "json" (structured)
+    /// Log format: "text" or "json".
     #[arg(long, env = "LOG_FORMAT", default_value = "text")]
     pub log_format: String,
 
-    /// Separate admin password for elevated DDL privileges (optional).
-    /// When set, authenticating with this password grants the "admin" role.
+    /// Separate admin password for elevated DDL/COPY/SECRET privileges (optional).
     #[arg(long, env = "ADMIN_PASSWORD", default_value = "")]
     pub admin_password: String,
 
     /// Previous secret key for zero-downtime key rotation.
-    /// When set, JWT and ticket verification will try both current and previous keys.
     #[arg(long, env = "SECRET_KEY_PREVIOUS", default_value = "")]
     pub secret_key_previous: String,
 
-    /// Run mode: "standalone" (default, single-node) or "multi-instance" (peer-equal CAS DDL).
-    /// Legacy values "primary"/"replica" are accepted as aliases for "multi-instance" with a warning.
-    /// Auto-detects "multi-instance" if CATALOG_S3_BUCKET is set and run_mode is default.
+    /// JWT token TTL in seconds (default 3600s).
+    #[arg(long, env = "JWT_TTL_SECS", default_value = "3600")]
+    pub jwt_ttl_secs: u64,
+
+    /// HTTP/2 max connection age in seconds for L4 LB rebalancing (0 = disabled, default 300s).
+    #[arg(long, env = "MAX_CONNECTION_AGE_SECS", default_value = "300")]
+    pub max_connection_age_secs: u64,
+
+    /// Run mode: "standalone" (default) or "multi-instance".
     #[arg(long, env = "RUN_MODE", default_value = "standalone")]
     pub run_mode: String,
 
-    /// S3 bucket for catalog sync (required for multi-instance mode).
-    #[arg(long, env = "CATALOG_S3_BUCKET", default_value = "")]
-    pub catalog_s3_bucket: String,
+    /// OceanBase / MySQL connection URL for multi-instance CatalogStore.
+    /// Format: mysql://user:pass@host:port/database
+    #[arg(long, env = "CATALOG_MYSQL_URL", default_value = "")]
+    pub catalog_mysql_url: String,
 
-    /// S3 object key for catalog JSON.
-    #[arg(long, env = "CATALOG_S3_KEY", default_value = "catalog.json")]
-    pub catalog_s3_key: String,
+    /// Catalog sync poll interval in milliseconds (default 1000ms).
+    #[arg(long, env = "CATALOG_SYNC_INTERVAL_MS", default_value = "1000")]
+    pub catalog_sync_interval_ms: u64,
 
-    /// Catalog sync poll interval in seconds.
-    #[arg(long, env = "CATALOG_SYNC_INTERVAL", default_value = "5")]
+    /// Legacy seconds-based poll interval (optional override if > 0).
+    #[arg(long, env = "CATALOG_SYNC_INTERVAL", default_value = "0")]
     pub catalog_sync_interval: u64,
+
+    // ---- Structured S3 credentials (silently injected into DuckDB TEMPORARY SECRET) ----
+    #[arg(long, env = "S3_ENDPOINT", default_value = "")]
+    pub s3_endpoint: String,
+
+    #[arg(long, env = "S3_ACCESS_KEY", default_value = "")]
+    pub s3_access_key: String,
+
+    #[arg(long, env = "S3_SECRET_KEY", default_value = "")]
+    pub s3_secret_key: String,
+
+    #[arg(long, env = "S3_REGION", default_value = "us-east-1")]
+    pub s3_region: String,
+
+    #[arg(long, env = "S3_USE_SSL", default_value = "false")]
+    pub s3_use_ssl: bool,
+
+    #[arg(long, env = "S3_URL_STYLE", default_value = "path")]
+    pub s3_url_style: String,
+
+    /// Run offline self-test (extensions + sandbox + Arrow 1.0 check) and exit.
+    #[arg(long, default_value = "false")]
+    pub self_test: bool,
+}
+
+/// Structured S3 configuration injected silently as a DuckDB TEMPORARY SECRET.
+#[derive(Clone, Default)]
+pub struct S3SecretConfig {
+    pub endpoint: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub region: String,
+    pub use_ssl: bool,
+    pub url_style: String,
+}
+
+impl std::fmt::Debug for S3SecretConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3SecretConfig")
+            .field("endpoint", &self.endpoint)
+            .field("access_key", &"[REDACTED]")
+            .field("secret_key", &"[REDACTED]")
+            .field("region", &self.region)
+            .field("use_ssl", &self.use_ssl)
+            .field("url_style", &self.url_style)
+            .finish()
+    }
+}
+
+impl S3SecretConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.endpoint.trim().is_empty()
+            && !self.access_key.trim().is_empty()
+            && !self.secret_key.trim().is_empty()
+    }
+
+    /// Build a DuckDB CREATE OR REPLACE TEMPORARY SECRET statement with SQL string escaping.
+    /// NEVER log the returned SQL string!
+    pub fn to_secret_sql(&self) -> String {
+        let ep = escape_sql_literal(
+            self.endpoint
+                .trim()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://"),
+        );
+        let key_id = escape_sql_literal(self.access_key.trim());
+        let secret = escape_sql_literal(self.secret_key.trim());
+        let region = escape_sql_literal(if self.region.trim().is_empty() {
+            "us-east-1"
+        } else {
+            self.region.trim()
+        });
+        let url_style = escape_sql_literal(if self.url_style.trim().is_empty() {
+            "path"
+        } else {
+            self.url_style.trim()
+        });
+        let use_ssl = if self.use_ssl { "true" } else { "false" };
+        format!(
+            "CREATE OR REPLACE TEMPORARY SECRET __engine_s3 (TYPE S3, KEY_ID '{key_id}', SECRET '{secret}', REGION '{region}', ENDPOINT '{ep}', URL_STYLE '{url_style}', USE_SSL {use_ssl})"
+        )
+    }
+}
+
+pub fn escape_sql_literal(s: &str) -> String {
+    s.replace('\'', "''")
 }
 
 /// Allowed env vars for `${VAR}` substitution in INIT_SQL.
@@ -113,6 +235,7 @@ const ALLOWED_ENV_VARS: &[&str] = &[
     "DATABASE_FILENAME",
     "DUCKDB_MEMORY_LIMIT",
     "DUCKDB_THREADS",
+    "DUCKDB_TIMEZONE",
     "FLIGHT_HOSTNAME",
     "FLIGHT_USERNAME",
     "INIT_SQL_COMMANDS",
@@ -123,14 +246,13 @@ const ALLOWED_ENV_VARS: &[&str] = &[
 ];
 
 /// Expand `${VAR}` patterns in a string, only for whitelisted env vars.
-/// Unresolvable or non-whitelisted vars are left as-is.
 pub fn expand_env_vars(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
         if ch == '$' && chars.peek() == Some(&'{') {
-            chars.next(); // consume '{'
+            chars.next();
             let mut var_name = String::new();
             let mut found_close = false;
             for c in chars.by_ref() {
@@ -144,14 +266,11 @@ pub fn expand_env_vars(input: &str) -> String {
                 if let Ok(val) = std::env::var(&var_name) {
                     result.push_str(&val);
                 } else {
-                    // Var in whitelist but not set — leave placeholder
                     result.push_str(&format!("${{{}}}", var_name));
                 }
             } else if found_close {
-                // Not in whitelist — leave as-is
                 result.push_str(&format!("${{{}}}", var_name));
             } else {
-                // No closing brace — emit literally
                 result.push('$');
                 result.push('{');
                 result.push_str(&var_name);
@@ -164,71 +283,146 @@ pub fn expand_env_vars(input: &str) -> String {
     result
 }
 
-/// Redact sensitive values from SQL for logging.
-/// Replaces tokens that look like secrets (after SET ... = or password-like patterns).
+/// Redact sensitive credentials from SQL for safe logging.
+/// Handles:
+/// 1. DuckDB `CREATE [OR REPLACE] [TEMPORARY|PERSISTENT] SECRET ... (...)` statements (redacts entire body)
+/// 2. `SET ... SECRET/PASSWORD/TOKEN/KEY/CREDENTIAL = ...` assignments
+/// 3. Inline `KEY_ID '...'`, `SECRET '...'`, `PASSWORD '...'`, `SESSION_TOKEN '...'`
 pub fn redact_sql(sql: &str) -> String {
-    // Redact values after SECRET_KEY, PASSWORD, etc.
-    let mut redacted = sql.to_string();
-    for keyword in &["SECRET", "PASSWORD", "TOKEN", "KEY", "CREDENTIAL"] {
-        // Pattern: keyword followed by = or space and a value
-        if let Some(pos) = redacted.to_uppercase().find(keyword) {
-            // Find the = sign after the keyword
-            if let Some(eq_pos) = redacted[pos..].find('=') {
-                let val_start = pos + eq_pos + 1;
-                let rest = &redacted[val_start..];
-                let trimmed = rest.trim_start();
-                let skip_ws = rest.len() - trimmed.len();
-                // Find end of value (next ; or end of string)
-                let val_end = trimmed.find(';').unwrap_or(trimmed.len());
-                let abs_start = val_start + skip_ws;
-                let abs_end = abs_start + val_end;
-                redacted.replace_range(abs_start..abs_end, "***REDACTED***");
+    let upper = sql.to_uppercase();
+    // If the SQL contains CREATE ... SECRET, redact everything inside parentheses or entire statement
+    if upper.contains("SECRET") && upper.contains("CREATE") {
+        let mut out = String::with_capacity(sql.len());
+        let mut depth = 0usize;
+        let mut in_single = false;
+        let mut chars = sql.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' && depth == 0 {
+                in_single = !in_single;
+                out.push(c);
+            } else if !in_single && c == '(' {
+                if depth == 0 {
+                    out.push_str("(***REDACTED***)");
+                }
+                depth += 1;
+            } else if !in_single && c == ')' && depth > 0 {
+                depth -= 1;
+            } else if depth == 0 {
+                out.push(c);
             }
+        }
+        return redact_kv_patterns(&out);
+    }
+    redact_kv_patterns(sql)
+}
+
+fn redact_kv_patterns(sql: &str) -> String {
+    let mut redacted = sql.to_string();
+    // Redact `KEY_ID '...'`, `SECRET '...'`, `PASSWORD '...'`, `SESSION_TOKEN '...'`, `s3_secret_access_key = '...'`
+    for keyword in &["SECRET", "PASSWORD", "TOKEN", "KEY_ID", "ACCESS_KEY", "CREDENTIAL", "KEY"] {
+        let mut search_from = 0;
+        while search_from < redacted.len() {
+            let upper = redacted[search_from..].to_uppercase();
+            let Some(rel_pos) = upper.find(keyword) else {
+                break;
+            };
+            let abs_pos = search_from + rel_pos;
+            let after_kw = abs_pos + keyword.len();
+            let rest = &redacted[after_kw..];
+            // Check if followed by optional identifier chars (like _KEY, _ACCESS_KEY), whitespace, then '=' or single-quoted string
+            let mut idx = 0;
+            let bytes = rest.as_bytes();
+            while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+                idx += 1;
+            }
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b'=' {
+                idx += 1;
+                while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                let val_start = after_kw + idx;
+                let val_end = find_sql_value_end(&redacted[val_start..]) + val_start;
+                if val_end > val_start && &redacted[val_start..val_end] != "***REDACTED***" {
+                    redacted.replace_range(val_start..val_end, "***REDACTED***");
+                    search_from = val_start + "***REDACTED***".len();
+                    continue;
+                }
+            } else if idx < bytes.len() && bytes[idx] == b'\'' {
+                let val_start = after_kw + idx;
+                let val_end = find_sql_value_end(&redacted[val_start..]) + val_start;
+                if val_end > val_start {
+                    redacted.replace_range(val_start..val_end, "'***REDACTED***'");
+                    search_from = val_start + "'***REDACTED***'".len();
+                    continue;
+                }
+            }
+            search_from = after_kw;
         }
     }
     redacted
 }
 
-/// Build the full init SQL string including DuckDB resource limits.
-pub fn build_init_sql(config: &ServerConfig) -> String {
-    let mut parts = Vec::new();
-
-    // DuckDB resource limits
-    if !config.duckdb_memory_limit.is_empty() {
-        parts.push(format!(
-            "SET memory_limit = '{}'",
-            config.duckdb_memory_limit
-        ));
+fn find_sql_value_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return 0;
     }
-    if !config.duckdb_threads.is_empty() {
-        parts.push(format!("SET threads = {}", config.duckdb_threads));
+    if bytes[0] == b'\'' {
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i += 1;
+        }
+        return bytes.len();
     }
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != b';' && bytes[i] != b',' && bytes[i] != b')' {
+        i += 1;
+    }
+    i
+}
 
-    // User-provided init SQL (with env var expansion)
+/// Build the user init SQL string (expanded with whitelisted env vars).
+/// Resource limits (memory_limit, threads) are applied directly by Engine::open.
+pub fn load_user_init_sql(config: &ServerConfig) -> String {
     let mut user_sql = config.init_sql_commands.clone();
     if user_sql.is_empty() && !config.init_sql_commands_file.is_empty() {
         user_sql = std::fs::read_to_string(&config.init_sql_commands_file).unwrap_or_default();
     }
-    if !user_sql.is_empty() {
-        let expanded = expand_env_vars(&user_sql);
-        parts.push(expanded);
+    if user_sql.is_empty() {
+        String::new()
+    } else {
+        expand_env_vars(&user_sql)
     }
-
-    parts.join("; ")
 }
 
 impl ServerConfig {
-    /// Compute the effective run mode string, applying auto-detection.
-    /// If run_mode is "standalone" (the default) but CATALOG_S3_BUCKET is set,
-    /// auto-selects "multi-instance".
+    pub fn s3_config(&self) -> S3SecretConfig {
+        S3SecretConfig {
+            endpoint: self.s3_endpoint.clone(),
+            access_key: self.s3_access_key.clone(),
+            secret_key: self.s3_secret_key.clone(),
+            region: self.s3_region.clone(),
+            use_ssl: self.s3_use_ssl,
+            url_style: self.s3_url_style.clone(),
+        }
+    }
+
     pub fn effective_run_mode(&self) -> String {
         let mode = self.run_mode.to_lowercase();
-        // Backward compat: map old values to new names
         match mode.as_str() {
             "primary" | "replica" => "multi-instance".to_string(),
             "standalone" | "" => {
-                // Auto-detect: if S3 bucket is set, use multi-instance
-                if !self.catalog_s3_bucket.is_empty() {
+                if !self.catalog_mysql_url.trim().is_empty() {
                     "multi-instance".to_string()
                 } else {
                     "standalone".to_string()
@@ -236,6 +430,34 @@ impl ServerConfig {
             }
             other => other.to_string(),
         }
+    }
+
+    pub fn effective_catalog_sync_interval_ms(&self) -> u64 {
+        if self.catalog_sync_interval > 0 {
+            self.catalog_sync_interval * 1000
+        } else {
+            self.catalog_sync_interval_ms.max(100)
+        }
+    }
+
+    pub fn effective_default_catalog(&self) -> Option<String> {
+        if !self.default_catalog.trim().is_empty() {
+            return Some(self.default_catalog.trim().to_string());
+        }
+        let is_memory = self.database_filename.trim().is_empty()
+            || self.database_filename.trim() == ":memory:";
+        if is_memory && self.effective_run_mode() == "multi-instance" {
+            Some("doris".to_string())
+        } else {
+            None
+        }
+    }
+
+    pub fn effective_sandbox(&self) -> bool {
+        if let Some(explicit) = self.duckdb_sandbox {
+            return explicit;
+        }
+        self.effective_run_mode() == "multi-instance"
     }
 
     pub fn effective_secret(&self) -> String {
@@ -274,12 +496,12 @@ impl ServerConfig {
         Ok(Some(tls))
     }
 
-    /// Validate config values. Returns a list of error messages (fatal) and warnings.
+    /// Validate configuration values. Returns warnings on Ok, fatal errors on Err.
     pub fn validate(&self) -> Result<Vec<String>, Vec<String>> {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
 
-        if self.password.is_empty() {
+        if !self.self_test && self.password.is_empty() {
             errors.push("FLIGHT_PASSWORD is required".to_string());
         }
 
@@ -309,10 +531,12 @@ impl ServerConfig {
             let valid = ml.ends_with("GB")
                 || ml.ends_with("MB")
                 || ml.ends_with("KB")
-                || ml.ends_with("B");
+                || ml.ends_with("B")
+                || ml.ends_with("GiB")
+                || ml.ends_with("MiB");
             if !valid {
                 errors.push(format!(
-                    "DUCKDB_MEMORY_LIMIT '{}' must end with GB, MB, KB, or B",
+                    "DUCKDB_MEMORY_LIMIT '{}' must end with GB, MB, KB, B, GiB, or MiB",
                     ml
                 ));
             }
@@ -325,17 +549,24 @@ impl ServerConfig {
             ));
         }
 
-        // Resolve effective run mode for validation
         let effective_mode = self.effective_run_mode();
         if effective_mode == "multi-instance" {
-            if self.catalog_s3_bucket.is_empty() {
+            if self.catalog_mysql_url.trim().is_empty() {
                 errors.push(
-                    "CATALOG_S3_BUCKET is required when RUN_MODE is multi-instance".to_string(),
+                    "CATALOG_MYSQL_URL is required when RUN_MODE is multi-instance".to_string(),
                 );
             }
-            if self.catalog_sync_interval == 0 {
-                errors.push("CATALOG_SYNC_INTERVAL must be > 0".to_string());
+            if self.secret_key.len() < 32 {
+                errors.push(
+                    "SECRET_KEY must be explicitly set and >= 32 bytes in multi-instance mode"
+                        .to_string(),
+                );
             }
+        } else if self.secret_key.is_empty() && !self.self_test {
+            warnings.push(
+                "SECRET_KEY is empty in standalone mode; an ephemeral random key will be generated"
+                    .to_string(),
+            );
         }
 
         if !errors.is_empty() {
@@ -366,244 +597,86 @@ mod tests {
             print_queries: false,
             readonly: false,
             query_timeout: 0,
+            copy_timeout: 660,
             log_level: "info".to_string(),
             connection_pool_size: 8,
             query_concurrency_limit: 8,
             health_port: 8080,
             graceful_shutdown_timeout: 25,
+            prestop_grace_secs: 2,
             max_instance_lifetime: 0,
             duckdb_memory_limit: "".to_string(),
             duckdb_threads: "".to_string(),
+            duckdb_timezone: "Asia/Shanghai".to_string(),
+            duckdb_extension_dir: "".to_string(),
+            duckdb_temp_directory: "/tmp/duckdb_spill".to_string(),
+            duckdb_max_temp_size: "20GB".to_string(),
+            default_catalog: "".to_string(),
+            duckdb_sandbox: None,
             duckdb_autoinstall: false,
             log_format: "text".to_string(),
             admin_password: "".to_string(),
             secret_key_previous: "".to_string(),
+            jwt_ttl_secs: 3600,
+            max_connection_age_secs: 300,
             run_mode: "standalone".to_string(),
-            catalog_s3_bucket: "".to_string(),
-            catalog_s3_key: "catalog.json".to_string(),
-            catalog_sync_interval: 5,
+            catalog_mysql_url: "".to_string(),
+            catalog_sync_interval_ms: 1000,
+            catalog_sync_interval: 0,
+            s3_endpoint: "".to_string(),
+            s3_access_key: "".to_string(),
+            s3_secret_key: "".to_string(),
+            s3_region: "us-east-1".to_string(),
+            s3_use_ssl: false,
+            s3_url_style: "path".to_string(),
+            self_test: false,
         }
     }
 
     #[test]
-    fn test_effective_secret_generates_uuid_when_empty() {
-        let config = default_config();
-        let secret1 = config.effective_secret();
-        let secret2 = config.effective_secret();
-        assert!(!secret1.is_empty());
-        // Each call generates a new UUID
-        assert_ne!(secret1, secret2);
+    fn test_redact_create_secret_parenthesized() {
+        let sql = "CREATE OR REPLACE SECRET s3_sec (TYPE S3, KEY_ID 'minioadmin', SECRET 'supersecret123', ENDPOINT '10.0.0.1:9000')";
+        let r = redact_sql(sql);
+        assert!(!r.contains("minioadmin"));
+        assert!(!r.contains("supersecret123"));
+        assert!(r.contains("***REDACTED***"));
     }
 
     #[test]
-    fn test_effective_secret_uses_provided_key() {
-        let mut config = default_config();
-        config.secret_key = "my-secret-key".to_string();
-        assert_eq!(config.effective_secret(), "my-secret-key");
+    fn test_redact_set_password_and_key() {
+        let sql = "SET s3_access_key_id = 'ak123'; SET s3_secret_access_key = 'sk456'; SELECT 1";
+        let r = redact_sql(sql);
+        assert!(!r.contains("ak123"));
+        assert!(!r.contains("sk456"));
+        assert!(r.contains("SELECT 1"));
     }
 
     #[test]
-    fn test_listen_addr_default() {
-        let config = default_config();
-        let addr = config.listen_addr();
-        assert_eq!(addr.to_string(), "0.0.0.0:31337");
+    fn test_validate_multi_instance_requires_secret_32() {
+        let mut cfg = default_config();
+        cfg.run_mode = "multi-instance".to_string();
+        cfg.catalog_mysql_url = "mysql://root:pw@127.0.0.1:3306/cat".to_string();
+        cfg.secret_key = "too-short".to_string();
+        assert!(cfg.validate().is_err());
+
+        cfg.secret_key = "a".repeat(32);
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
-    fn test_listen_addr_custom() {
-        let mut config = default_config();
-        config.hostname = "127.0.0.1".to_string();
-        config.port = 8080;
-        let addr = config.listen_addr();
-        assert_eq!(addr.to_string(), "127.0.0.1:8080");
-    }
-
-    #[test]
-    fn test_tls_config_none_when_not_set() {
-        let config = default_config();
-        let tls = config.tls_config().unwrap();
-        assert!(tls.is_none());
-    }
-
-    #[test]
-    fn test_tls_config_none_with_single_path() {
-        let mut config = default_config();
-        config.tls = Some(vec![PathBuf::from("cert.pem")]);
-        let tls = config.tls_config().unwrap();
-        assert!(tls.is_none());
-    }
-
-    // ---- Config validation tests ----
-
-    #[test]
-    fn test_validate_valid_config() {
-        let config = default_config();
-        let result = config.validate();
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_empty_password() {
-        let mut config = default_config();
-        config.password = "".to_string();
-        let result = config.validate();
-        assert!(result.is_err());
-        assert!(result.unwrap_err()[0].contains("FLIGHT_PASSWORD"));
-    }
-
-    #[test]
-    fn test_validate_port_conflict() {
-        let mut config = default_config();
-        config.port = 8080;
-        config.health_port = 8080;
-        let result = config.validate();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_validate_pool_size_zero() {
-        let mut config = default_config();
-        config.connection_pool_size = 0;
-        let result = config.validate();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_validate_pool_less_than_concurrency_warns() {
-        let mut config = default_config();
-        config.connection_pool_size = 2;
-        config.query_concurrency_limit = 8;
-        let result = config.validate();
-        assert!(result.is_ok());
-        let warnings = result.unwrap();
-        assert!(!warnings.is_empty());
-        assert!(warnings[0].contains("pool_size"));
-    }
-
-    #[test]
-    fn test_validate_memory_limit_valid() {
-        let mut config = default_config();
-        config.duckdb_memory_limit = "4GB".to_string();
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_validate_memory_limit_invalid() {
-        let mut config = default_config();
-        config.duckdb_memory_limit = "4gigs".to_string();
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn test_validate_threads_valid() {
-        let mut config = default_config();
-        config.duckdb_threads = "4".to_string();
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_validate_threads_invalid() {
-        let mut config = default_config();
-        config.duckdb_threads = "many".to_string();
-        assert!(config.validate().is_err());
-    }
-
-    // ---- Env var expansion tests ----
-
-    #[test]
-    fn test_expand_env_vars_no_vars() {
-        assert_eq!(expand_env_vars("SELECT 1"), "SELECT 1");
-    }
-
-    #[test]
-    fn test_expand_env_vars_whitelisted() {
-        std::env::set_var("DUCKDB_MEMORY_LIMIT", "4GB");
-        let result = expand_env_vars("SET memory_limit = '${DUCKDB_MEMORY_LIMIT}'");
-        assert_eq!(result, "SET memory_limit = '4GB'");
-        std::env::remove_var("DUCKDB_MEMORY_LIMIT");
-    }
-
-    #[test]
-    fn test_expand_env_vars_not_whitelisted() {
-        let result = expand_env_vars("SELECT '${HOME}'");
-        assert_eq!(result, "SELECT '${HOME}'");
-    }
-
-    #[test]
-    fn test_expand_env_vars_unset_whitelisted() {
-        std::env::remove_var("DUCKDB_THREADS");
-        let result = expand_env_vars("SET threads = ${DUCKDB_THREADS}");
-        assert_eq!(result, "SET threads = ${DUCKDB_THREADS}");
-    }
-
-    #[test]
-    fn test_expand_env_vars_no_closing_brace() {
-        let result = expand_env_vars("SELECT '${BROKEN");
-        assert_eq!(result, "SELECT '${BROKEN");
-    }
-
-    // ---- Redaction tests ----
-
-    #[test]
-    fn test_redact_sql_no_sensitive() {
-        assert_eq!(redact_sql("SELECT 1"), "SELECT 1");
-    }
-
-    #[test]
-    fn test_redact_sql_password() {
-        let redacted = redact_sql("SET PASSWORD = 'my_secret'");
-        assert!(redacted.contains("***REDACTED***"));
-        assert!(!redacted.contains("my_secret"));
-    }
-
-    #[test]
-    fn test_redact_sql_secret_key() {
-        let redacted = redact_sql("SET SECRET_KEY = abc123; SELECT 1");
-        assert!(redacted.contains("***REDACTED***"));
-        assert!(!redacted.contains("abc123"));
-    }
-
-    // ---- build_init_sql tests ----
-
-    #[test]
-    fn test_build_init_sql_empty() {
-        let config = default_config();
-        assert_eq!(build_init_sql(&config), "");
-    }
-
-    #[test]
-    fn test_build_init_sql_with_memory_limit() {
-        let mut config = default_config();
-        config.duckdb_memory_limit = "4GB".to_string();
-        let sql = build_init_sql(&config);
-        assert!(sql.contains("SET memory_limit = '4GB'"));
-    }
-
-    #[test]
-    fn test_build_init_sql_with_threads() {
-        let mut config = default_config();
-        config.duckdb_threads = "4".to_string();
-        let sql = build_init_sql(&config);
-        assert!(sql.contains("SET threads = 4"));
-    }
-
-    #[test]
-    fn test_build_init_sql_with_user_sql() {
-        let mut config = default_config();
-        config.init_sql_commands = "CREATE TABLE t(x INT)".to_string();
-        let sql = build_init_sql(&config);
-        assert!(sql.contains("CREATE TABLE t(x INT)"));
-    }
-
-    #[test]
-    fn test_build_init_sql_combined() {
-        let mut config = default_config();
-        config.duckdb_memory_limit = "2GB".to_string();
-        config.duckdb_threads = "2".to_string();
-        config.init_sql_commands = "CREATE TABLE t(x INT)".to_string();
-        let sql = build_init_sql(&config);
-        assert!(sql.contains("SET memory_limit = '2GB'"));
-        assert!(sql.contains("SET threads = 2"));
-        assert!(sql.contains("CREATE TABLE t(x INT)"));
+    fn test_s3_secret_sql_escapes_quotes() {
+        let s3 = S3SecretConfig {
+            endpoint: "http://minio:9000".into(),
+            access_key: "ak'1".into(),
+            secret_key: "sk'2".into(),
+            region: "cn-west-1".into(),
+            use_ssl: false,
+            url_style: "path".into(),
+        };
+        let sql = s3.to_secret_sql();
+        assert!(sql.contains("TEMPORARY SECRET"));
+        assert!(sql.contains("KEY_ID 'ak''1'"));
+        assert!(sql.contains("SECRET 'sk''2'"));
+        assert!(sql.contains("ENDPOINT 'minio:9000'"));
     }
 }

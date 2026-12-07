@@ -1,0 +1,431 @@
+pub mod classify;
+pub mod executor;
+pub mod params;
+pub mod pool;
+pub mod schema;
+pub mod spool;
+
+use std::ffi::CString;
+use std::ptr;
+use std::sync::Arc;
+
+use duckdb::Connection;
+
+use crate::config::{escape_sql_literal, S3SecretConfig};
+use crate::run_mode::RunMode;
+use pool::{create_pool, DuckDbPool};
+use spool::ResultSpool;
+
+/// Core DuckDB extensions required for production operation (Fail-Fast if missing when offline dir is set).
+const CORE_EXTENSIONS: &[&str] = &["httpfs", "aws", "icu", "json"];
+/// Additional extensions matching legacy C++ parity (avro must load before iceberg).
+const OPTIONAL_EXTENSIONS: &[&str] = &["avro", "iceberg", "fts", "inet", "excel"];
+
+/// RAII wrapper over `libduckdb_sys::duckdb_database`.
+/// All pooled, transaction, and schema-introspection connections share the same in-process database.
+pub struct SharedDb(libduckdb_sys::duckdb_database);
+
+unsafe impl Send for SharedDb {}
+unsafe impl Sync for SharedDb {}
+
+impl SharedDb {
+    pub fn open(path: &str) -> Result<Self, String> {
+        let c_path = CString::new(path).map_err(|e| e.to_string())?;
+        let mut db: libduckdb_sys::duckdb_database = ptr::null_mut();
+        let r = unsafe { libduckdb_sys::duckdb_open(c_path.as_ptr(), &mut db) };
+        if r != libduckdb_sys::DuckDBSuccess || db.is_null() {
+            return Err(format!("Failed to open DuckDB database '{path}'"));
+        }
+        Ok(Self(db))
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::open(":memory:")
+    }
+
+    /// Create a new `duckdb::Connection` sharing this database instance.
+    pub fn connect(&self) -> Result<Connection, String> {
+        unsafe { Connection::open_from_raw(self.0).map_err(|e| e.to_string()) }
+    }
+
+    /// Open a raw C API connection wrapped in RAII `RawConn`.
+    pub fn raw_connect(&self) -> Result<RawConn, String> {
+        let mut conn: libduckdb_sys::duckdb_connection = ptr::null_mut();
+        let r = unsafe { libduckdb_sys::duckdb_connect(self.0, &mut conn) };
+        if r != libduckdb_sys::DuckDBSuccess || conn.is_null() {
+            return Err("Failed to open raw DuckDB C API connection".to_string());
+        }
+        Ok(RawConn(conn))
+    }
+}
+
+impl Drop for SharedDb {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libduckdb_sys::duckdb_close(&mut self.0);
+            }
+        }
+    }
+}
+
+/// RAII wrapper for a raw `libduckdb_sys::duckdb_connection`.
+pub struct RawConn(libduckdb_sys::duckdb_connection);
+
+impl RawConn {
+    pub fn as_ptr(&self) -> libduckdb_sys::duckdb_connection {
+        self.0
+    }
+
+    /// Execute a simple SQL statement with no result needed (used for `USE "<cat>"`).
+    pub fn exec_ignore(&self, sql: &str) -> Result<(), String> {
+        let c_sql = CString::new(sql).map_err(|e| e.to_string())?;
+        let mut res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
+        let state = unsafe { libduckdb_sys::duckdb_query(self.0, c_sql.as_ptr(), &mut res) };
+        let err = if state != libduckdb_sys::DuckDBSuccess {
+            unsafe {
+                let p = libduckdb_sys::duckdb_result_error(&mut res);
+                if p.is_null() {
+                    Some("duckdb_query failed".to_string())
+                } else {
+                    Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+                }
+            }
+        } else {
+            None
+        };
+        unsafe {
+            libduckdb_sys::duckdb_destroy_result(&mut res);
+        }
+        if let Some(msg) = err {
+            Err(msg)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for RawConn {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                libduckdb_sys::duckdb_disconnect(&mut self.0);
+            }
+        }
+    }
+}
+
+/// Runtime configuration for the DuckDB `Engine`.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub database_filename: String,
+    pub default_catalog: Option<String>,
+    pub timezone: String,
+    pub extension_dir: String,
+    pub autoinstall: bool,
+    pub memory_limit: String,
+    pub threads: String,
+    pub temp_directory: String,
+    pub max_temp_size: String,
+    pub s3_secret: S3SecretConfig,
+    pub init_sql: String,
+    pub sandbox_enabled: bool,
+    pub readonly: bool,
+    pub pool_size: usize,
+    pub query_timeout: u64,
+    pub copy_timeout: u64,
+    pub print_queries: bool,
+    pub run_mode: RunMode,
+    pub has_admin_password: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            database_filename: String::new(),
+            default_catalog: None,
+            timezone: "Asia/Shanghai".to_string(),
+            extension_dir: String::new(),
+            autoinstall: false,
+            memory_limit: String::new(),
+            threads: String::new(),
+            temp_directory: String::new(),
+            max_temp_size: String::new(),
+            s3_secret: S3SecretConfig::default(),
+            init_sql: String::new(),
+            sandbox_enabled: false,
+            readonly: false,
+            pool_size: 8,
+            query_timeout: 0,
+            copy_timeout: 660,
+            print_queries: false,
+            run_mode: RunMode::SingleNode,
+            has_admin_password: false,
+        }
+    }
+}
+
+/// Core DuckDB execution engine encapsulating SharedDb, zero-unsafe pool, spool, and configuration.
+pub struct Engine {
+    pub shared_db: Arc<SharedDb>,
+    pub pool: DuckDbPool,
+    pub spool: Arc<ResultSpool>,
+    pub config: EngineConfig,
+    pub ddl_mutex: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Engine {
+    pub fn open(config: EngineConfig) -> Result<Self, String> {
+        let is_memory = config.database_filename.trim().is_empty()
+            || config.database_filename.trim() == ":memory:";
+
+        let shared_db = if is_memory {
+            SharedDb::open_in_memory()?
+        } else {
+            SharedDb::open(&config.database_filename)?
+        };
+
+        let conn = shared_db.connect()?;
+
+        // 1. Lock Arrow IPC v1.0 output format for JDBC 16 & ADBC 1.8 wire compatibility
+        conn.execute_batch("SET GLOBAL arrow_output_version = '1.0'")
+            .map_err(|e| format!("Failed to set arrow_output_version: {e}"))?;
+        let _ = conn.execute_batch("SET GLOBAL arrow_lossless_conversion = false");
+
+        // 2. Configure offline extension directory BEFORE loading any extension
+        let ext_dir = config.extension_dir.trim();
+        if !ext_dir.is_empty() {
+            let escaped = escape_sql_literal(ext_dir);
+            // DuckDB 2.0.1 uses extension_directories (list); fallback to legacy extension_directory
+            if conn
+                .execute_batch(&format!(
+                    "SET GLOBAL extension_directories = ['{escaped}']"
+                ))
+                .is_err()
+            {
+                conn.execute_batch(&format!("SET GLOBAL extension_directory = '{escaped}'"))
+                    .map_err(|e| format!("Failed to set extension directory: {e}"))?;
+            }
+        }
+        conn.execute_batch(&format!(
+            "SET autoinstall_known_extensions = {}",
+            if config.autoinstall { "true" } else { "false" }
+        ))
+        .map_err(|e| format!("Failed to set autoinstall_known_extensions: {e}"))?;
+        let _ = conn.execute_batch("SET autoload_known_extensions = true");
+
+        // 3. Load extensions (core extensions fail-fast when offline extension_dir or sandbox is set)
+        let strict_ext = !ext_dir.is_empty() || config.sandbox_enabled;
+        for ext in CORE_EXTENSIONS {
+            if let Err(e) = conn.execute_batch(&format!("LOAD {ext}")) {
+                if strict_ext {
+                    return Err(format!("Core extension '{ext}' failed to load: {e}"));
+                }
+                tracing::warn!(extension = ext, error = %e, "Core extension not loaded (dev/unit mode)");
+            }
+        }
+        for ext in OPTIONAL_EXTENSIONS {
+            if let Err(e) = conn.execute_batch(&format!("LOAD {ext}")) {
+                tracing::warn!(extension = ext, error = %e, "Optional extension not loaded");
+            }
+        }
+
+        // 4. Timezone (default Asia/Shanghai matching C++ production container)
+        let tz = if config.timezone.trim().is_empty() {
+            "Asia/Shanghai"
+        } else {
+            config.timezone.trim()
+        };
+        let tz_esc = escape_sql_literal(tz);
+        let _ = conn.execute_batch(&format!("SET GLOBAL TimeZone = '{tz_esc}'"));
+        let _ = conn.execute_batch(&format!("SET TimeZone = '{tz_esc}'"));
+
+        // 5. Resource limits & spill directory
+        if !config.memory_limit.trim().is_empty() {
+            let ml = escape_sql_literal(config.memory_limit.trim());
+            conn.execute_batch(&format!("SET GLOBAL memory_limit = '{ml}'"))
+                .map_err(|e| format!("Failed to set memory_limit: {e}"))?;
+        }
+        if !config.threads.trim().is_empty() {
+            let th = config
+                .threads
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid DUCKDB_THREADS '{}'", config.threads))?;
+            conn.execute_batch(&format!("SET GLOBAL threads = {th}"))
+                .map_err(|e| format!("Failed to set threads: {e}"))?;
+        }
+        if !config.temp_directory.trim().is_empty() {
+            let tmp = config.temp_directory.trim();
+            let _ = std::fs::create_dir_all(tmp);
+            let tmp_esc = escape_sql_literal(tmp);
+            let _ = conn.execute_batch(&format!("SET GLOBAL temp_directory = '{tmp_esc}'"));
+        }
+        if !config.max_temp_size.trim().is_empty() {
+            let mts = escape_sql_literal(config.max_temp_size.trim());
+            let _ = conn.execute_batch(&format!(
+                "SET GLOBAL max_temp_directory_size = '{mts}'"
+            ));
+        }
+
+        // 6. Attach default in-memory catalog alias (e.g. "doris") for :memory: stateless mode
+        if is_memory {
+            if let Some(ref cat) = config.default_catalog {
+                let cat_ident = quote_ident(cat);
+                conn.execute_batch(&format!("ATTACH ':memory:' AS {cat_ident}; USE {cat_ident};"))
+                    .map_err(|e| format!("Failed to attach default catalog '{cat}': {e}"))?;
+            }
+        }
+
+        // 7. Silently inject structured S3 TEMPORARY SECRET (never logged)
+        if config.s3_secret.is_configured() {
+            let secret_sql = config.s3_secret.to_secret_sql();
+            conn.execute_batch(&secret_sql)
+                .map_err(|e| format!("Failed to configure S3 secret (credentials redacted): {e}"))?;
+            tracing::info!(
+                endpoint = %config.s3_secret.endpoint,
+                region = %config.s3_secret.region,
+                use_ssl = config.s3_secret.use_ssl,
+                "Configured DuckDB TEMPORARY S3 secret"
+            );
+        }
+
+        // 8. Run user INIT_SQL via execute_batch (never naive split(';'))
+        if !config.init_sql.trim().is_empty() {
+            conn.execute_batch(&config.init_sql)
+                .map_err(|e| format!("INIT_SQL execution failed: {e}"))?;
+        }
+
+        // 9. Lock kernel sandbox LAST (after extensions, spill dir, S3 secret, and INIT_SQL)
+        // Proven in Gate G5: allowed_directories=['s3://'] + enable_external_access=false
+        // + lock_configuration=true allows S3 read/COPY AND temp_directory spill, while blocking
+        // local file reads (/proc/self/environ) and runtime config tampering.
+        if config.sandbox_enabled {
+            conn.execute_batch(
+                "SET allowed_directories = ['s3://']; \
+                 SET enable_external_access = false; \
+                 SET lock_configuration = true;",
+            )
+            .map_err(|e| format!("Failed to enable DuckDB kernel sandbox: {e}"))?;
+            tracing::info!("DuckDB kernel sandbox enabled (allowed_directories=['s3://'], enable_external_access=false, lock_configuration=true)");
+        }
+
+        drop(conn);
+
+        let shared_db = Arc::new(shared_db);
+        let pool = create_pool(
+            shared_db.clone(),
+            config.pool_size,
+            config.default_catalog.clone().filter(|_| is_memory),
+            if config.sandbox_enabled {
+                None
+            } else {
+                Some(tz.to_string())
+            },
+        )?;
+
+        // Bounded result spool for unpreparable read-only queries (e.g. PIVOT):
+        // max 128 entries, max 256 MiB, 120s TTL
+        let spool = Arc::new(ResultSpool::new(128, 256 * 1024 * 1024, 120));
+
+        Ok(Self {
+            shared_db,
+            pool,
+            spool,
+            config,
+            ddl_mutex: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
+    /// Open a dedicated connection (for explicit transactions or catalog sync) with session defaults applied.
+    pub fn open_dedicated_connection(&self) -> Result<Connection, String> {
+        let conn = self.shared_db.connect()?;
+        self.apply_connection_defaults(&conn);
+        Ok(conn)
+    }
+
+    /// Open a raw C API connection with default catalog selected (for zero-side-effect schema introspection).
+    pub fn open_raw_connection(&self) -> Result<RawConn, String> {
+        let raw = self.shared_db.raw_connect()?;
+        let is_memory = self.config.database_filename.trim().is_empty()
+            || self.config.database_filename.trim() == ":memory:";
+        if is_memory {
+            if let Some(ref cat) = self.config.default_catalog {
+                let _ = raw.exec_ignore(&format!("USE {}", quote_ident(cat)));
+            }
+        }
+        Ok(raw)
+    }
+
+    fn apply_connection_defaults(&self, conn: &Connection) {
+        let is_memory = self.config.database_filename.trim().is_empty()
+            || self.config.database_filename.trim() == ":memory:";
+        if is_memory {
+            if let Some(ref cat) = self.config.default_catalog {
+                let _ = conn.execute_batch(&format!("USE {}", quote_ident(cat)));
+            }
+        }
+        if !self.config.sandbox_enabled && !self.config.timezone.trim().is_empty() {
+            let tz_esc = escape_sql_literal(self.config.timezone.trim());
+            let _ = conn.execute_batch(&format!("SET TimeZone = '{tz_esc}'"));
+        }
+    }
+
+    /// Run offline startup self-test verifying extensions, Arrow v1.0 lock, JSON/ICU, and sandbox.
+    pub fn run_self_test(&self) -> Result<(), String> {
+        let conn = self.open_dedicated_connection()?;
+
+        let ver: String = conn
+            .query_row("SELECT version()", [], |r| r.get(0))
+            .map_err(|e| format!("self-test version query failed: {e}"))?;
+        let arrow_ver: String = conn
+            .query_row(
+                "SELECT current_setting('arrow_output_version')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("self-test arrow_output_version failed: {e}"))?;
+        if arrow_ver != "1.0" {
+            return Err(format!("Expected arrow_output_version='1.0', got '{arrow_ver}'"));
+        }
+
+        let json_val: String = conn
+            .query_row(
+                "SELECT json_extract_string('{\"province\":\"四川\"}', '$.province')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("self-test json_extract_string failed: {e}"))?;
+        if json_val != "四川" {
+            return Err(format!("Unexpected JSON extraction result: '{json_val}'"));
+        }
+
+        if self.config.sandbox_enabled {
+            if conn
+                .execute_batch("SELECT * FROM read_text('/proc/self/environ')")
+                .is_ok()
+            {
+                return Err("Sandbox self-test FAILED: local file read was not blocked".to_string());
+            }
+            if conn
+                .execute_batch("SET arrow_output_version = '1.4'")
+                .is_ok()
+            {
+                return Err("Sandbox self-test FAILED: lock_configuration did not block SET".to_string());
+            }
+        }
+
+        tracing::info!(
+            duckdb_version = %ver,
+            arrow_output_version = %arrow_ver,
+            sandbox = self.config.sandbox_enabled,
+            "Engine self-test PASSED"
+        );
+        Ok(())
+    }
+}
+
+/// Safely double-quote a DuckDB identifier (`"` -> `""`).
+pub fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}

@@ -17,10 +17,8 @@ pub struct CatalogSyncer {
     engine: Arc<Engine>,
     state: Arc<CatalogState>,
     metrics: ServerMetrics,
-    /// SingleFlight mutex ensuring only one sync executes at a time.
-    sync_lock: Mutex<()>,
-    /// Debounce timestamp for on-demand RYW `sync_now()` calls (100ms window).
-    last_ryw_sync: Mutex<Option<Instant>>,
+    /// SingleFlight mutex ensuring only one sync executes at a time; stores timestamp when the last sync started.
+    sync_lock: Mutex<Option<Instant>>,
 }
 
 impl CatalogSyncer {
@@ -35,15 +33,15 @@ impl CatalogSyncer {
             engine,
             state,
             metrics,
-            sync_lock: Mutex::new(()),
-            last_ryw_sync: Mutex::new(None),
+            sync_lock: Mutex::new(None),
         }
     }
 
     /// Blocking startup full sync: ensures schema, loads all views, reconciles into `:memory:`.
     /// Must succeed before `/ready` transitions from `false` to `true`.
     pub async fn initial_sync(&self) -> Result<(), FlightSqlError> {
-        let _guard = self.sync_lock.lock().await;
+        let mut last_started = self.sync_lock.lock().await;
+        *last_started = Some(Instant::now());
         let start = Instant::now();
 
         self.store.ensure_schema().await?;
@@ -88,7 +86,12 @@ impl CatalogSyncer {
 
     /// Incremental poll sync (protected by SingleFlight lock).
     pub async fn sync_once(&self) -> Result<usize, FlightSqlError> {
-        let _guard = self.sync_lock.lock().await;
+        let mut last_started = self.sync_lock.lock().await;
+        *last_started = Some(Instant::now());
+        self.sync_once_locked().await
+    }
+
+    async fn sync_once_locked(&self) -> Result<usize, FlightSqlError> {
         self.metrics.catalog_syncs_total.inc();
 
         let since_rev = self.state.applied_revision();
@@ -148,21 +151,20 @@ impl CatalogSyncer {
     }
 
     /// On-demand Read-Your-Writes synchronization barrier triggered on `Catalog Error: does not exist`.
-    /// Uses SingleFlight + 100ms debounce to prevent thundering herd against OceanBase/MySQL.
+    /// Uses true SingleFlight coalescing: concurrent misses arriving while a sync is in flight share
+    /// that sync, whereas a miss arriving *after* a prior sync started always triggers a fresh pull
+    /// (guaranteeing 0ms cross-replica RYW even under back-to-back multi-writer DDL bursts).
     pub async fn sync_now(&self) -> Result<usize, FlightSqlError> {
-        {
-            let mut last = self.last_ryw_sync.lock().await;
-            if let Some(prev) = *last {
-                if prev.elapsed() < Duration::from_millis(100) {
-                    // Another request just synced within 100ms; wait for any in-flight sync_lock then return
-                    drop(last);
-                    let _g = self.sync_lock.lock().await;
-                    return Ok(0);
-                }
+        let req_time = Instant::now();
+        let mut last_started = self.sync_lock.lock().await;
+        if let Some(prev_start) = *last_started {
+            if prev_start >= req_time {
+                // Another sync already started *after* this caller hit Catalog Error; coalesced!
+                return Ok(0);
             }
-            *last = Some(Instant::now());
         }
-        self.sync_once().await
+        *last_started = Some(Instant::now());
+        self.sync_once_locked().await
     }
 
     /// Run background incremental polling loop until shutdown token is cancelled.

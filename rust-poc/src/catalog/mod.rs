@@ -88,15 +88,30 @@ pub enum CatalogMutation {
     DeleteView {
         view_name: String,
     },
+    /// Atomic authoritative rename (closes P0-04 / P1-02 stale rename overwriting D2):
+    /// Validates `old_name` active + `new_name` unused + `expected_base_rev` under `FOR UPDATE`
+    /// (guaranteeing `new_view_sql` was produced by DuckDB from the exact authoritative `old_name` rev),
+    /// writes `new_view_sql` + `depends_on`, copies authoritative `view_comment` & ALL `column_comments`
+    /// directly inside the store transaction, and tombstones `old_name`.
+    RenameView {
+        old_name: String,
+        new_name: String,
+        new_view_sql: String,
+        depends_on: Vec<String>,
+        expected_base_rev: Option<i64>,
+    },
 }
 
 impl CatalogMutation {
-    pub fn view_name(&self) -> &str {
+    pub fn affected_view_names(&self) -> Vec<&str> {
         match self {
             CatalogMutation::UpsertView { view_name, .. }
             | CatalogMutation::UpdateViewComment { view_name, .. }
             | CatalogMutation::UpsertColumnComment { view_name, .. }
-            | CatalogMutation::DeleteView { view_name } => view_name,
+            | CatalogMutation::DeleteView { view_name } => vec![view_name.as_str()],
+            CatalogMutation::RenameView {
+                old_name, new_name, ..
+            } => vec![old_name.as_str(), new_name.as_str()],
         }
     }
 }

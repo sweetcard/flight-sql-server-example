@@ -601,6 +601,11 @@ pub async fn get_flight_info_prepared_statement(
                 "Prepared statement does not belong to current caller",
             ));
         }
+        // P1-08: Reject cross-pod/stale bound handle collisions via 128-bit `bind_id`.
+        // Note: `payload.bind_id.is_none()` MUST remain allowed on the local binding pod for
+        // Arrow Flight SQL JDBC 16.0.0 compatibility (JDBC 16 ignores DoPutPreparedStatementResult's
+        // updated handle and reuses the original handle on the same pinned TCP connection; any other
+        // replica without this local entry rejects via `payload.has_params` -> UNAVAILABLE).
         if payload.bind_id.is_some() && entry.bind_id != payload.bind_id {
             return Err(Status::unavailable(
                 "Prepared statement parameters were rebound on another replica; please re-bind and retry",
@@ -686,6 +691,11 @@ pub async fn do_get_prepared_statement(
                 "Prepared statement does not belong to current caller",
             ));
         }
+        // P1-08: Reject cross-pod/stale bound handle collisions via 128-bit `bind_id`.
+        // Note: `payload.bind_id.is_none()` MUST remain allowed on the local binding pod for
+        // Arrow Flight SQL JDBC 16.0.0 compatibility (JDBC 16 ignores DoPutPreparedStatementResult's
+        // updated handle and reuses the original handle on the same pinned TCP connection; any other
+        // replica without this local entry rejects via `payload.has_params` -> UNAVAILABLE).
         if payload.bind_id.is_some() && entry.bind_id != payload.bind_id {
             return Err(Status::unavailable(
                 "Prepared statement parameters were rebound on another replica; please re-bind and retry",

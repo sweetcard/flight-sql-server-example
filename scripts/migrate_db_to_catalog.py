@@ -210,34 +210,41 @@ def normalize_view_sql(view_sql: str) -> str:
 
 
 def normalize_sql_for_diff(sql: str) -> str:
-    """Lexer-aware SQL canonicalization preserving string literals, quoted identifiers, and Unicode identifiers.
+    """Lexer-aware SQL canonicalization preserving string literals, quoted identifiers,
+    Unicode identifiers, and case-sensitive non-keyword tokens (e.g. DuckDB JSON dot keys `.a` vs `.A`).
 
     - Strips comments and normalizes whitespace outside literals.
-    - Uppercases ONLY recognized ASCII SQL keywords and folds ASCII-only unquoted words via ASCII casefold;
-      NEVER applies Unicode case folding (so `ß` and `ss` remain distinct, closes P0-08 M12!).
+    - Uppercases ONLY recognized ASCII SQL keywords when NOT preceded by `.` (closes P0-08 JSON `.a`/`.A`!).
+    - Preserves original casing verbatim for all non-keyword words and Unicode identifiers (closes M12 `ß`/`ss`!).
     """
     s = normalize_view_sql(sql)
     tokens = tokenize_sql(s)
     parts: List[str] = []
+    prev_non_ws = ""
     for kind, text, _st, _en in tokens:
         if kind in ("SPACE", "COMMENT"):
             continue
         if kind in ("STRING", "IDENT"):
             parts.append(text)
+            prev_non_ws = text
         elif kind == "WORD":
             au = ascii_upper(text)
-            if au in ASCII_SQL_KEYWORDS:
-                parts.append(au)
-            elif text.isascii():
+            if prev_non_ws != "." and au in ASCII_SQL_KEYWORDS:
                 parts.append(au)
             else:
-                # Preserve non-ASCII Unicode identifiers verbatim (never fold `ß` -> `SS`!)
                 parts.append(text)
+            prev_non_ws = text
         else:
             parts.append(text)
+            prev_non_ws = text
     while parts and parts[-1] == ";":
         parts.pop()
     return " ".join(parts)
+
+
+def compute_view_sql_sha256(sql: str) -> str:
+    import hashlib
+    return hashlib.sha256(normalize_sql_for_diff(sql).encode("utf-8")).hexdigest()
 
 
 def connect_flight(
@@ -438,7 +445,12 @@ def resolve_effective_scope(source_snap: dict, cli_prefix: str) -> str:
 
 
 def load_source_snapshot(args) -> dict:
-    allow_non_main = getattr(args, "allow_non_main_schema", False) or args.mode == "audit"
+    # P1-05: `--allow-non-main-schema` is STRICTLY restricted to read-only audit mode!
+    if getattr(args, "allow_non_main_schema", False) and args.mode != "audit":
+        raise ValueError(
+            "--allow-non-main-schema is only allowed in --mode audit; stateless multi-instance targets only support schema 'main'."
+        )
+    allow_non_main = args.mode == "audit"
     if args.source_json:
         with open(args.source_json, "r", encoding="utf-8") as f:
             snap = json.load(f)
@@ -766,16 +778,46 @@ def apply_view_set(
     return len(succeeded_views), sum(succeeded_comments_per_view.values()), failed
 
 
+def load_existing_manifest(
+    managed_manifest_path: str,
+    target_uri: str = "",
+) -> Tuple[Dict[str, dict], Optional[dict]]:
+    """Load an existing managed manifest (v2 list or v3 entry-map with sql_sha256 & target binding)."""
+    if not managed_manifest_path or not os.path.exists(managed_manifest_path):
+        return {}, None
+    with open(managed_manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+    m_target = manifest.get("target_flight") or ""
+    if m_target and target_uri and m_target != target_uri:
+        raise ValueError(
+            f"Managed manifest target '{m_target}' does not match current --target-flight '{target_uri}'"
+        )
+    entries: Dict[str, dict] = {}
+    raw_entries = manifest.get("managed_entries")
+    if isinstance(raw_entries, dict):
+        for k, v in raw_entries.items():
+            entries[k] = dict(v) if isinstance(v, dict) else {}
+    else:
+        for name in manifest.get("managed_views") or []:
+            entries[name] = {}
+    return entries, manifest
+
+
 def load_prune_authority(
     managed_manifest_path: str,
     prune_list_path: str,
     effective_prefix: str,
-) -> Optional[Set[str]]:
-    """Load verified ownership set or explicitly approved deletion list for `--prune-deleted` (P0-07 M03-M05)."""
-    allowed: Optional[Set[str]] = None
+    target_uri: str = "",
+) -> Tuple[Optional[Dict[str, Optional[str]]], Set[str]]:
+    """Load verified ownership map (`view_name -> expected_sql_sha256 or None`) and explicit prune list.
+    Closes P0-07 (M03-M05 + independent target recreation drift protection).
+    """
+    manifest_map: Optional[Dict[str, Optional[str]]] = None
+    explicit_list: Set[str] = set()
     if managed_manifest_path:
-        with open(managed_manifest_path, "r", encoding="utf-8") as f:
-            manifest = json.load(f)
+        entries, manifest = load_existing_manifest(managed_manifest_path, target_uri=target_uri)
+        if manifest is None:
+            raise FileNotFoundError(f"Managed manifest not found: {managed_manifest_path}")
         m_prefix = (manifest.get("scope") or {}).get("view_prefix_filter", "") or ""
         if m_prefix and effective_prefix and not effective_prefix.startswith(m_prefix):
             raise ValueError(
@@ -785,27 +827,39 @@ def load_prune_authority(
             raise ValueError(
                 f"Managed manifest is scoped to '{m_prefix}', cannot apply to unscoped target"
             )
-        allowed = set(manifest.get("managed_views") or [])
+        manifest_map = {k: (v.get("sql_sha256") or None) for k, v in entries.items()}
     if prune_list_path:
         with open(prune_list_path, "r", encoding="utf-8") as f:
             raw = json.load(f)
-        approved = set(raw if isinstance(raw, list) else raw.get("prune_views", []))
-        allowed = approved if allowed is None else (allowed | approved)
-    return allowed
+        explicit_list = set(raw if isinstance(raw, list) else raw.get("prune_views", []))
+    return manifest_map, explicit_list
 
 
-def save_managed_manifest(path: str, effective_prefix: str, managed_views: Set[str]) -> None:
+def save_managed_manifest(
+    path: str,
+    effective_prefix: str,
+    managed_entries: Dict[str, dict],
+    target_uri: str = "",
+) -> None:
+    """Atomically publish managed manifest v3 (only called AFTER verify succeeds, P0-07)."""
     payload = {
-        "manifest_version": 2,
+        "manifest_version": 3,
         "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "target_flight": target_uri,
         "scope": {
             "view_prefix_filter": effective_prefix,
             "full_export": not bool(effective_prefix),
         },
-        "managed_views": sorted(managed_views),
+        "managed_views": sorted(managed_entries.keys()),
+        "managed_entries": {k: managed_entries[k] for k in sorted(managed_entries.keys())},
     }
-    with open(path, "w", encoding="utf-8") as f:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
 
 
 def run_verify(
@@ -918,6 +972,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="Print planned actions without mutating target")
     ap.add_argument("--prune-deleted", action="store_true", help="In --mode diff, DROP previously managed or explicitly approved views deleted in source")
     ap.add_argument("--managed-manifest", default="", help="JSON state file recording views owned/migrated by this tool (required for safe --prune-deleted)")
+    ap.add_argument("--adopt-existing", action="store_true", help="Explicitly adopt pre-existing identical target views into --managed-manifest (default: zero-write views are NOT adopted)")
+    ap.add_argument("--force-prune-drifted", action="store_true", help="Allow pruning a managed view even if its target SQL diverged from the manifest hash")
     ap.add_argument("--prune-list", default="", help="Optional JSON file listing explicitly approved view names allowed to be pruned")
     ap.add_argument("--smoke-explain", action="store_true", help="In --mode verify, run EXPLAIN on every target view")
     ap.add_argument("--tls-skip-verify", action="store_true", help="Skip TLS certificate verification (opt-in for self-signed certs only)")
@@ -960,19 +1016,43 @@ def main():
     )
     try:
         if args.mode == "apply":
+            existing_entries, existing_manifest = (
+                load_existing_manifest(args.managed_manifest, target_uri=args.target_flight)
+                if args.managed_manifest
+                else ({}, None)
+            )
             v_ok, c_ok, failed = apply_view_set(target_conn, source_snap["views"], dry_run=args.dry_run)
             tag = "[DRY-RUN]" if args.dry_run else "[APPLY]"
             print(f"\n{tag} Done in {time.perf_counter()-t0:.2f}s: views={v_ok}, comments={c_ok}, failed={len(failed)}")
             for fitem in failed[:15]:
                 print(f"  [FAILED] {fitem['view_name']}: {fitem['error']}")
             if not args.dry_run:
-                if args.managed_manifest and not failed:
-                    save_managed_manifest(args.managed_manifest, effective_prefix, set(source_snap["views"].keys()))
                 ok = run_verify(source_snap, target_conn, effective_prefix, smoke_explain=args.smoke_explain)
                 if failed or not ok:
                     sys.exit(1)
+                # Publish manifest atomically ONLY after verify succeeds, preserving out-of-scope entries!
+                if args.managed_manifest:
+                    merged_entries = dict(existing_entries)
+                    for vname, srec in source_snap["views"].items():
+                        merged_entries[vname] = {"sql_sha256": compute_view_sql_sha256(srec["sql"])}
+                    manifest_scope = (
+                        ""
+                        if (existing_manifest and not (existing_manifest.get("scope") or {}).get("view_prefix_filter"))
+                        else effective_prefix
+                    )
+                    save_managed_manifest(
+                        args.managed_manifest,
+                        manifest_scope,
+                        merged_entries,
+                        target_uri=args.target_flight,
+                    )
 
         elif args.mode == "diff":
+            existing_entries, existing_manifest = (
+                load_existing_manifest(args.managed_manifest, target_uri=args.target_flight)
+                if args.managed_manifest
+                else ({}, None)
+            )
             target_snap = extract_from_duckdb_conn(
                 lambda sql: flight_query(target_conn, sql),
                 source_label=f"flight-sql:{args.target_flight}",
@@ -998,20 +1078,24 @@ def main():
                 if not effective_prefix or v.startswith(effective_prefix)
             )
 
-            # P0-07 (M03-M05): Prune ONLY views backed by prior migration ownership manifest or explicit prune-list!
+            # P0-07 (M03-M05 + independent recreation guard):
+            # Prune ONLY views backed by prior migration ownership manifest (matching recorded SQL hash!)
+            # or an explicit one-shot `--prune-list`!
             to_delete: List[str] = []
             unmanaged_extra: List[str] = []
+            drifted_extra: List[str] = []
             if args.prune_deleted and extra_in_scope:
                 try:
-                    prune_authority = load_prune_authority(
+                    manifest_map, explicit_list = load_prune_authority(
                         args.managed_manifest,
                         args.prune_list,
                         effective_prefix,
+                        target_uri=args.target_flight,
                     )
                 except Exception as e:
                     print(f"ERROR: {e}", file=sys.stderr)
                     sys.exit(2)
-                if prune_authority is None:
+                if manifest_map is None and not explicit_list:
                     print(
                         f"ERROR: --prune-deleted requires --managed-manifest <file> or --prune-list <file> "
                         f"to prove ownership before dropping {len(extra_in_scope)} extra view(s): {extra_in_scope[:10]}",
@@ -1019,8 +1103,15 @@ def main():
                     )
                     sys.exit(2)
                 for vname in extra_in_scope:
-                    if vname in prune_authority:
+                    if vname in explicit_list:
                         to_delete.append(vname)
+                    elif manifest_map is not None and vname in manifest_map:
+                        recorded_hash = manifest_map[vname]
+                        current_hash = compute_view_sql_sha256(tgt_views[vname]["sql"])
+                        if recorded_hash and recorded_hash != current_hash and not args.force_prune_drifted:
+                            drifted_extra.append(vname)
+                        else:
+                            to_delete.append(vname)
                     else:
                         unmanaged_extra.append(vname)
             else:
@@ -1028,10 +1119,15 @@ def main():
 
             print(
                 f"\n[DIFF] Scope={effective_prefix or '(FULL)'} | Changed/added views: {len(to_upsert)}, "
-                f"Eligible prune: {len(to_delete)}, Unmanaged/skipped extra: {len(unmanaged_extra)}"
+                f"Eligible prune: {len(to_delete)}, Unmanaged/skipped extra: {len(unmanaged_extra)}, "
+                f"Drifted/protected: {len(drifted_extra)}"
             )
             if unmanaged_extra and args.prune_deleted:
                 print(f"  [SKIP UNMANAGED] Not in managed manifest / prune list (preserved): {unmanaged_extra[:10]}")
+            if drifted_extra and args.prune_deleted:
+                print(
+                    f"  [SKIP DRIFTED] Target SQL diverged from manifest generation (preserved; pass --force-prune-drifted to override): {drifted_extra[:10]}"
+                )
 
             upsert_failed: List[dict] = []
             if to_upsert:
@@ -1040,6 +1136,7 @@ def main():
                 for fitem in upsert_failed[:15]:
                     print(f"  [FAILED] {fitem['view_name']}: {fitem['error']}")
 
+            actually_dropped: Set[str] = set()
             if upsert_failed and to_delete and args.prune_deleted:
                 print(
                     f"[ABORT] Skipping --prune-deleted ({len(to_delete)} views) because {len(upsert_failed)} upsert(s) failed!",
@@ -1056,6 +1153,7 @@ def main():
                         try:
                             flight_exec_ddl(target_conn, f"DROP VIEW IF EXISTS {quote_ident(vname)}")
                             dropped += 1
+                            actually_dropped.add(vname)
                         except Exception as e:
                             drop_failed.append((vname, str(e).splitlines()[0][:160]))
                 print(f"[DIFF] Pruned {dropped} deleted managed views (failed={len(drop_failed)})")
@@ -1067,11 +1165,41 @@ def main():
                 print(f"[DIFF] Skipped dropping {len(extra_in_scope)} extra target views (pass --prune-deleted --managed-manifest <file>): {extra_in_scope[:10]}")
 
             if not args.dry_run:
-                if args.managed_manifest and not upsert_failed:
-                    save_managed_manifest(args.managed_manifest, effective_prefix, set(src_views.keys()))
                 ok = run_verify(source_snap, target_conn, effective_prefix, smoke_explain=args.smoke_explain)
                 if upsert_failed or not ok:
                     sys.exit(1)
+                # P0-07: Publish manifest ONLY after verify passes!
+                # Preserve out-of-scope entries; record ONLY previously owned views + actually upserted views
+                # (zero-write pre-existing target views are NEVER silently adopted without --adopt-existing!).
+                if args.managed_manifest:
+                    merged_entries = {
+                        k: v for k, v in existing_entries.items() if k not in actually_dropped
+                    }
+                    for vname, srec in to_upsert.items():
+                        merged_entries[vname] = {"sql_sha256": compute_view_sql_sha256(srec["sql"])}
+                    if args.adopt_existing:
+                        for vname, srec in src_views.items():
+                            merged_entries.setdefault(
+                                vname, {"sql_sha256": compute_view_sql_sha256(srec["sql"])}
+                            )
+                    else:
+                        # Refresh hash for already-owned views still in source
+                        for vname, srec in src_views.items():
+                            if vname in merged_entries:
+                                merged_entries[vname] = {
+                                    "sql_sha256": compute_view_sql_sha256(srec["sql"])
+                                }
+                    manifest_scope = (
+                        ""
+                        if (existing_manifest and not (existing_manifest.get("scope") or {}).get("view_prefix_filter"))
+                        else effective_prefix
+                    )
+                    save_managed_manifest(
+                        args.managed_manifest,
+                        manifest_scope,
+                        merged_entries,
+                        target_uri=args.target_flight,
+                    )
 
         elif args.mode == "verify":
             ok = run_verify(source_snap, target_conn, effective_prefix, smoke_explain=args.smoke_explain)

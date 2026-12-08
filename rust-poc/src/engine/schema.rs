@@ -102,10 +102,12 @@ pub fn verify_native_readonly(
 
     if prep_state != libduckdb_sys::DuckDBSuccess || prepared_ptr.is_null() {
         // Safe unpreparable read-only statements (PIVOT/UNPIVOT/SUMMARIZE/SHOW/DESCRIBE/EXPLAIN)
-        // are allowed ONLY when classified as single-statement read-only Query.
+        // are allowed ONLY when DuckDB C API confirmed stmt_count == 1, outer classifier matched
+        // read-only unpreparable query, AND zero mutating/admin keywords exist outside literals (P0-01).
         if cls.kind == StatementKind::Query
             && cls.statement_count == 1
             && cls.is_read_only_unpreparable_candidate
+            && has_no_mutation_keywords(sql)
         {
             return Ok(());
         }
@@ -130,6 +132,141 @@ pub fn verify_native_readonly(
         );
     }
     Ok(())
+}
+
+/// Strict token scanner verifying zero mutating/admin SQL keywords exist outside string literals,
+/// quoted identifiers, and SQL comments (hardens the unpreparable read-only fallback, P0-01).
+pub fn has_no_mutation_keywords(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (nested)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Single-quoted string literal
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Double-quoted identifier
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Dollar-quoted literal ($tag$...$tag$)
+        if b == b'$' {
+            let mut j = i + 1;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'$' {
+                let tag = &bytes[i..=j];
+                i = j + 1;
+                while i + tag.len() <= len {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = sql[start..i].to_ascii_uppercase();
+            if matches!(
+                word.as_str(),
+                "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "MERGE"
+                    | "CREATE"
+                    | "DROP"
+                    | "ALTER"
+                    | "TRUNCATE"
+                    | "COPY"
+                    | "ATTACH"
+                    | "DETACH"
+                    | "PRAGMA"
+                    | "CALL"
+                    | "SET"
+                    | "RESET"
+                    | "EXPORT"
+                    | "IMPORT"
+                    | "CHECKPOINT"
+                    | "VACUUM"
+                    | "LOAD"
+                    | "INSTALL"
+                    | "BEGIN"
+                    | "COMMIT"
+                    | "ROLLBACK"
+                    | "ANALYZE"
+                    | "COMMENT"
+            ) {
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Introspect both dataset_schema and parameter_schema using DuckDB's native C API

@@ -70,8 +70,8 @@ ENV JWT_TTL_SECS="86400"
 ENV MALLOC_ARENA_MAX="4"
 USER flight
 
-# Offline self-test at image build time: verifies real binary, extensions, Arrow 1.0 lock, and sandbox
-RUN /usr/local/bin/flight_sql_server --self-test --duckdb-sandbox=true 2>&1 | grep -q "Engine self-test PASSED"
+# Offline self-test at image build time: verifies real binary exits 0 AND emits exact pass marker (P1-14)
+RUN bash -o pipefail -c '/usr/local/bin/flight_sql_server --self-test --duckdb-sandbox=true 2>&1 | grep -q "Engine self-test PASSED"'
 
 ENTRYPOINT ["/opt/flight_sql/docker-entrypoint.sh"]
 CMD []

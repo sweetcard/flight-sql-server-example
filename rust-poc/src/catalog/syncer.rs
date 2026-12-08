@@ -69,32 +69,70 @@ impl CatalogSyncer {
             let state_c = state.clone();
             tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let conn = engine_c.open_dedicated_connection()?;
-                let mut rep = reconcile_records(&conn, &records, &state_c);
 
-                // P1-23: Remove any pre-existing local managed views (e.g. from INIT_SQL) that are
-                // absent from the authoritative active view set so startup state strictly matches CatalogStore.
+                // P1-23: Clean unmanaged local views (including any non-'main' orphan views from INIT_SQL)
+                // BEFORE reconciling authoritative views so managed views are never broken by a post-drop!
                 let auth_active: HashSet<&str> = records
                     .iter()
                     .filter(|r| !r.deleted)
                     .map(|r| r.view_name.as_str())
                     .collect();
+                let mut pre_dropped = 0usize;
+                let mut pre_failed_drops = 0usize;
+
                 let local_views = snapshot_local_views(&conn)?;
                 for local_name in local_views.keys() {
                     if !auth_active.contains(local_name.as_str()) {
-                        let drop_sql = format!("DROP VIEW IF EXISTS {}", quote_ident(local_name));
+                        let drop_sql = format!("DROP VIEW IF EXISTS main.{}", quote_ident(local_name));
                         match conn.execute_batch(&drop_sql) {
-                            Ok(()) => rep.dropped_views += 1,
+                            Ok(()) => pre_dropped += 1,
                             Err(e) => {
-                                rep.failed_drops += 1;
+                                pre_failed_drops += 1;
                                 tracing::error!(
                                     view = %local_name,
                                     error = %e,
-                                    "Failed to drop unmanaged local view during initial_sync"
+                                    "Failed to drop unmanaged local main view during initial_sync"
                                 );
                             }
                         }
                     }
                 }
+
+                // Also drop any non-'main' user views present in current database at cold start (P1-23)
+                let mut non_main_views: Vec<(String, String)> = Vec::new();
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT schema_name, view_name FROM duckdb_views() \
+                     WHERE internal = false AND database_name = current_database() AND schema_name <> 'main'",
+                ) {
+                    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                        for row in rows.flatten() {
+                            non_main_views.push(row);
+                        }
+                    }
+                }
+                for (schema_name, vname) in non_main_views {
+                    let drop_sql = format!(
+                        "DROP VIEW IF EXISTS {}.{}",
+                        quote_ident(&schema_name),
+                        quote_ident(&vname)
+                    );
+                    match conn.execute_batch(&drop_sql) {
+                        Ok(()) => pre_dropped += 1,
+                        Err(e) => {
+                            pre_failed_drops += 1;
+                            tracing::error!(
+                                schema = %schema_name,
+                                view = %vname,
+                                error = %e,
+                                "Failed to drop non-main orphan view during initial_sync"
+                            );
+                        }
+                    }
+                }
+
+                let mut rep = reconcile_records(&conn, &records, &state_c);
+                rep.dropped_views += pre_dropped;
+                rep.failed_drops += pre_failed_drops;
                 Ok(rep)
             })
             .await

@@ -257,6 +257,77 @@ impl CatalogStore for MemoryCatalogStore {
                         applied: true,
                     });
                 }
+                CatalogMutation::RenameView {
+                    old_name,
+                    new_name,
+                    new_view_sql,
+                    depends_on,
+                    expected_base_rev,
+                } => {
+                    let Some(src) = staged.get(old_name).cloned() else {
+                        return Err(FlightSqlError::InvalidArgument(format!(
+                            "View '{old_name}' does not exist"
+                        )));
+                    };
+                    if src.deleted {
+                        return Err(FlightSqlError::InvalidArgument(format!(
+                            "View '{old_name}' was deleted"
+                        )));
+                    }
+                    if let Some(dst) = staged.get(new_name) {
+                        if !dst.deleted {
+                            return Err(FlightSqlError::InvalidArgument(format!(
+                                "Catalog Error: View with name \"{new_name}\" already exists!"
+                            )));
+                        }
+                    }
+                    if let Some(exp) = expected_base_rev {
+                        let base_rev = initial_revs.get(old_name).copied().unwrap_or(src.revision);
+                        if base_rev != *exp {
+                            return Err(FlightSqlError::CatalogStore(format!(
+                                "STALE_BASE_REV: view '{old_name}' expected rev {exp}, authoritative rev {base_rev}"
+                            )));
+                        }
+                    }
+                    staged_rev += 1;
+                    let rev_new = staged_rev;
+                    staged.insert(
+                        new_name.clone(),
+                        ViewRecord {
+                            view_name: new_name.clone(),
+                            view_sql: new_view_sql.clone(),
+                            view_comment: src.view_comment,
+                            column_comments: src.column_comments,
+                            depends_on: depends_on.clone(),
+                            deleted: false,
+                            revision: rev_new,
+                        },
+                    );
+                    staged_rev += 1;
+                    let rev_old = staged_rev;
+                    staged.insert(
+                        old_name.clone(),
+                        ViewRecord {
+                            view_name: old_name.clone(),
+                            view_sql: String::new(),
+                            view_comment: None,
+                            column_comments: BTreeMap::new(),
+                            depends_on: Vec::new(),
+                            deleted: true,
+                            revision: rev_old,
+                        },
+                    );
+                    assigned.push(AppliedMutationResult {
+                        view_name: new_name.clone(),
+                        revision: rev_new,
+                        applied: true,
+                    });
+                    assigned.push(AppliedMutationResult {
+                        view_name: old_name.clone(),
+                        revision: rev_old,
+                        applied: true,
+                    });
+                }
             }
         }
 

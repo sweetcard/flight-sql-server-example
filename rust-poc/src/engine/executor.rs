@@ -265,6 +265,12 @@ impl Executor {
             .effective_timeout(&cls, client_timeout)
             .map(|d| Instant::now() + d);
 
+        // P0-01: Enforce DuckDB native read-only check BEFORE any transaction probe!
+        if enforce_readonly_native {
+            self.enforce_native_readonly_check(sql, &cls, prepare_deadline)
+                .await?;
+        }
+
         // P1-22: Inside an explicit transaction, probe the transaction connection FIRST for
         // single queries so uncommitted / shadowing TEMP tables (even when string literals
         // contain `?` or `$`) report the exact transaction schema.
@@ -287,13 +293,21 @@ impl Executor {
                             });
                         }
                         Err(err_msg) => {
+                            if err_msg.contains("Transaction has already ended") {
+                                return Err(Status::failed_precondition(err_msg));
+                            }
                             if txn_attempt == 0
                                 && is_catalog_missing_error(&err_msg)
                                 && self.syncer.is_some()
                             {
                                 txn_attempt += 1;
                                 if let Some(ref syncer) = self.syncer {
-                                    let _ = syncer.sync_now().await;
+                                    let _ = await_with_deadline(
+                                        prepare_deadline,
+                                        syncer.sync_now(),
+                                        "Catalog sync timed out during transaction prepare",
+                                    )
+                                    .await?;
                                 }
                                 continue;
                             }
@@ -345,7 +359,12 @@ impl Executor {
                     {
                         attempt += 1;
                         if let Some(ref syncer) = self.syncer {
-                            let _ = syncer.sync_now().await;
+                            let _ = await_with_deadline(
+                                prepare_deadline,
+                                syncer.sync_now(),
+                                "Catalog sync timed out during prepare",
+                            )
+                            .await?;
                         }
                         continue;
                     }
@@ -367,7 +386,7 @@ impl Executor {
                                     &cls,
                                     sub,
                                     role,
-                                    client_timeout,
+                                    prepare_deadline,
                                 )
                                 .await;
                         }
@@ -385,7 +404,7 @@ impl Executor {
                                 &cls,
                                 sub,
                                 role,
-                                client_timeout,
+                                prepare_deadline,
                             )
                             .await;
                     }
@@ -404,6 +423,10 @@ impl Executor {
         let trimmed = sql.trim().trim_end_matches(';');
         let probe_sql = format!("SELECT * FROM ({trimmed}) AS __probe LIMIT 0");
         let guard = txn_lease.conn().clone().lock_owned().await;
+        // P1-10: Re-verify transaction has not ended before probing on the transaction connection!
+        if txn_lease.is_closed() {
+            return Err("Transaction has already ended".to_string());
+        }
 
         tokio::task::spawn_blocking(move || -> Result<Arc<Schema>, String> {
             let _txn_lease = txn_lease;
@@ -422,14 +445,23 @@ impl Executor {
         cls: &SqlClassification,
         sub: &str,
         role: &str,
-        client_timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<PreparedSchemaResult, Status> {
-        match self.probe_schema_on_txn(sql, txn_lease.clone()).await {
+        match await_with_deadline(
+            deadline,
+            self.probe_schema_on_txn(sql, txn_lease.clone()),
+            "Transaction fallback prepare timed out",
+        )
+        .await?
+        {
             Ok(schema) => Ok(PreparedSchemaResult {
                 dataset_schema: schema,
                 parameter_schema: Arc::new(Schema::empty()),
                 spooled_key: None,
             }),
+            Err(err_msg) if err_msg.contains("Transaction has already ended") => {
+                Err(Status::failed_precondition(err_msg))
+            }
             Err(_) => {
                 self.fallback_spool_unpreparable_query(
                     sql,
@@ -437,7 +469,7 @@ impl Executor {
                     cls,
                     sub,
                     role,
-                    client_timeout,
+                    deadline,
                 )
                 .await
             }
@@ -451,11 +483,11 @@ impl Executor {
         cls: &SqlClassification,
         sub: &str,
         role: &str,
-        client_timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<PreparedSchemaResult, Status> {
         let max_bytes = self.engine.spool.max_bytes();
         let (schema, batches) = self
-            .execute_collect_batches(sql, target, &[], cls, client_timeout, Some(max_bytes))
+            .execute_collect_batches(sql, target, &[], cls, deadline, Some(max_bytes))
             .await?;
         let key = uuid::Uuid::new_v4().as_bytes().to_vec();
         self.engine
@@ -565,7 +597,12 @@ impl Executor {
                     {
                         attempt += 1;
                         if let Some(ref syncer) = self.syncer {
-                            let _ = syncer.sync_now().await;
+                            let _ = await_with_deadline(
+                                deadline,
+                                syncer.sync_now(),
+                                "Catalog sync timed out during query execution",
+                            )
+                            .await?;
                         }
                         continue;
                     }
@@ -581,36 +618,48 @@ impl Executor {
         cls: &SqlClassification,
         deadline: Option<Instant>,
     ) -> Result<(), Status> {
-        let engine = self.engine.clone();
-        let sql_owned = sql.to_string();
-        let cls_clone = cls.clone();
-        let check_res = await_with_deadline(
-            deadline,
-            tokio::task::spawn_blocking(move || {
-                let raw = engine.open_raw_connection()?;
-                verify_native_readonly(&raw, &sql_owned, &cls_clone)
-            }),
-            "Read-only SQL verification timed out",
-        )
-        .await?
-        .map_err(|e| Status::internal(format!("Read-only check join error: {e}")))?;
+        // P0-01 fail-closed: NEVER return Ok(()) on missing object! Sync once and RE-VERIFY natively!
+        for attempt in 0..2u8 {
+            let engine = self.engine.clone();
+            let sql_owned = sql.to_string();
+            let cls_clone = cls.clone();
+            let check_res = await_with_deadline(
+                deadline,
+                tokio::task::spawn_blocking(move || {
+                    let raw = engine.open_raw_connection()?;
+                    verify_native_readonly(&raw, &sql_owned, &cls_clone)
+                }),
+                "Read-only SQL verification timed out",
+            )
+            .await?
+            .map_err(|e| Status::internal(format!("Read-only check join error: {e}")))?;
 
-        match check_res {
-            Ok(()) => Ok(()),
-            Err(err_msg) => {
-                if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
-                    return Err(Status::permission_denied(msg.trim()));
+            match check_res {
+                Ok(()) => return Ok(()),
+                Err(err_msg) => {
+                    if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
+                        return Err(Status::permission_denied(msg.trim()));
+                    }
+                    if attempt == 0 && is_catalog_missing_error(&err_msg) && self.syncer.is_some() {
+                        if let Some(ref syncer) = self.syncer {
+                            let _ = await_with_deadline(
+                                deadline,
+                                syncer.sync_now(),
+                                "Catalog sync timed out during read-only verification",
+                            )
+                            .await?;
+                        }
+                        continue;
+                    }
+                    return Err(Status::invalid_argument(format!(
+                        "Read-only SQL validation failed: {err_msg}"
+                    )));
                 }
-                // If object does not exist yet on this pod (cross-pod RYW), allow downstream
-                // execution path to trigger `sync_now()` and retry cleanly.
-                if is_catalog_missing_error(&err_msg) && self.syncer.is_some() {
-                    return Ok(());
-                }
-                Err(Status::invalid_argument(format!(
-                    "Read-only SQL validation failed: {err_msg}"
-                )))
             }
         }
+        Err(Status::invalid_argument(
+            "Read-only SQL validation failed after catalog refresh",
+        ))
     }
 
     async fn execute_stream_once(
@@ -870,17 +919,18 @@ impl Executor {
     }
 
     /// Execute a query and collect all batches (used for metadata queries and unpreparable PIVOT spooling).
+    /// Respects the caller's single absolute `deadline` (P1-18).
     pub async fn execute_collect_batches(
         &self,
         sql: &str,
         target: ConnTarget,
         params: &[RecordBatch],
         cls: &SqlClassification,
-        client_timeout: Option<Duration>,
+        deadline: Option<Instant>,
         max_bytes: Option<usize>,
     ) -> Result<(Arc<Schema>, Vec<RecordBatch>), Status> {
         use futures::StreamExt;
-        let timeout = self.effective_timeout(cls, client_timeout);
+        let timeout = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
         let param_rows = arrow_params_to_duckdb_rows(params).map_err(Status::invalid_argument)?;
         let txn_arc = match target {
             ConnTarget::Pooled => None,
@@ -952,6 +1002,15 @@ impl Executor {
         role: &str,
         client_timeout: Option<Duration>,
     ) -> Result<i64, Status> {
+        // P0-01 fail-closed: Update endpoints are unconditionally forbidden for read-only / non-admin callers!
+        if self.engine.config.readonly
+            || (self.engine.config.has_admin_password && role != "admin")
+        {
+            return Err(Status::permission_denied(
+                "Update operations are not permitted in read-only / non-admin mode",
+            ));
+        }
+
         let cls = classify_sql(sql);
         let in_txn = matches!(target, ConnTarget::Txn(_));
         check_policy(

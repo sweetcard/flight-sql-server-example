@@ -41,104 +41,176 @@ impl CatalogCoordinator {
         }
     }
 
-    /// Pull & reconcile latest catalog delta inline while caller ALREADY holds `ddl_mutex`
-    /// (deadlock-free refresh for stale base-revision retry & `CreateIfNotExists` no-op sync).
-    async fn refresh_local_under_ddl_lock(&self) -> Result<(), FlightSqlError> {
-        // Omit quarantined revs on explicit conflict/no-op refresh so broken views also self-heal.
-        let effective_revs = self.state.snapshot_effective_revs(false);
-        let delta = self.store.load_delta(&effective_revs, None).await?;
-        if !delta.records.is_empty() {
-            let engine = self.engine.clone();
-            let state = self.state.clone();
-            let records = delta.records;
-            let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let conn = engine.open_dedicated_connection()?;
-                Ok(reconcile_records(&conn, &records, &state))
-            })
-            .await
-            .map_err(|e| FlightSqlError::Internal(format!("Inline refresh join error: {e}")))?
-            .map_err(FlightSqlError::Internal)?;
-            if report.failed_drops == 0 {
-                self.state.set_applied_fingerprint(Some(delta.fingerprint));
-                self.state.advance_revision(delta.head_rev);
-            }
-        }
-        Ok(())
-    }
-
+    /// Execute a Catalog DDL inside a cancel-safe detached task that OWNS `ddl_mutex` through
+    /// Phase 1 validation, Phase 2 authoritative commit, Phase 3 local DuckDB apply, and `confirm_applied`.
+    /// (Closes R3-P0-01: RPC timeout or client cancellation can NEVER release `ddl_mutex` while a
+    /// blocking local write or inline refresh is still in flight!)
     pub async fn execute_catalog_ddl(&self, sql: &str) -> Result<i64, FlightSqlError> {
-        let _ddl_guard = self.engine.ddl_mutex.lock().await;
+        let store = self.store.clone();
+        let engine = self.engine.clone();
+        let state = self.state.clone();
+        let instance_id = self.instance_id.clone();
+        let sql_owned = sql.to_string();
 
-        let upsert_mode = detect_upsert_mode(sql);
-        let is_create_or_replace = is_create_or_replace_view(sql);
+        let handle = tokio::spawn(async move {
+            let _ddl_guard = engine.ddl_mutex.clone().lock_owned().await;
+            execute_catalog_ddl_locked(store, engine, state, instance_id, sql_owned).await
+        });
 
-        // Retry bounded times after inline authoritative refresh on `STALE_BASE_REV`
-        // (closes P0-04 stale writer masking while maintaining liveness under multi-pod contention).
-        // Outer `await_with_deadline` also bounds total wall-clock time to `query_timeout`.
-        const MAX_STALE_ATTEMPTS: u8 = 32;
-        for attempt in 0..MAX_STALE_ATTEMPTS {
-            // Snapshot locally confirmed per-view revisions BEFORE Phase 1 validation
-            let local_revs: HashMap<String, i64> = self
-                .state
-                .applied_view_revs
-                .iter()
-                .map(|e| (e.key().clone(), *e.value()))
+        handle
+            .await
+            .map_err(|e| FlightSqlError::Internal(format!("Catalog DDL task panicked: {e}")))?
+    }
+}
+
+/// Pull & reconcile latest catalog delta inline while caller ALREADY holds `ddl_mutex`
+/// (deadlock-free refresh for stale base-revision retry & `CreateIfNotExists` no-op sync).
+/// Fails closed if `report.failed_drops > 0` (closes P0-04).
+async fn refresh_local_under_ddl_lock(
+    store: &Arc<dyn CatalogStore>,
+    engine: &Arc<Engine>,
+    state: &Arc<CatalogState>,
+) -> Result<(), FlightSqlError> {
+    // Omit quarantined revs on explicit conflict/no-op refresh so broken views also self-heal.
+    let effective_revs = state.snapshot_effective_revs(false);
+    let delta = store.load_delta(&effective_revs, None).await?;
+    if !delta.records.is_empty() {
+        let engine_c = engine.clone();
+        let state_c = state.clone();
+        let records = delta.records;
+        let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let conn = engine_c.open_dedicated_connection()?;
+            Ok(reconcile_records(&conn, &records, &state_c))
+        })
+        .await
+        .map_err(|e| FlightSqlError::Internal(format!("Inline refresh join error: {e}")))?
+        .map_err(FlightSqlError::Internal)?;
+        if report.failed_drops > 0 {
+            state.set_applied_fingerprint(None);
+            return Err(FlightSqlError::Internal(format!(
+                "Inline catalog refresh had {} failed local DROP VIEW operation(s)",
+                report.failed_drops
+            )));
+        }
+        state.set_applied_fingerprint(Some(delta.fingerprint));
+        state.advance_revision(delta.head_rev);
+    }
+    Ok(())
+}
+
+async fn execute_catalog_ddl_locked(
+    store: Arc<dyn CatalogStore>,
+    engine: Arc<Engine>,
+    state: Arc<CatalogState>,
+    instance_id: String,
+    sql: String,
+) -> Result<i64, FlightSqlError> {
+    let upsert_mode = detect_upsert_mode(&sql);
+    let is_create_or_replace = is_create_or_replace_view(&sql);
+    let is_alter_rename = is_alter_view_rename(&sql);
+
+    // Retry bounded times after inline authoritative refresh on `STALE_BASE_REV`
+    // (closes P0-04 stale writer masking while maintaining liveness under multi-pod contention).
+    const MAX_STALE_ATTEMPTS: u8 = 32;
+    let mut ine_refreshed = false;
+
+    for attempt in 0..MAX_STALE_ATTEMPTS {
+        // Snapshot locally confirmed per-view revisions BEFORE Phase 1 validation
+        let local_revs: HashMap<String, i64> = state
+            .applied_view_revs
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect();
+
+        // Phase 1: Validate inside a rolled-back DuckDB transaction & compute exact semantic diff
+        let engine_c = engine.clone();
+        let sql_owned = sql.clone();
+        let mutations = tokio::task::spawn_blocking(move || -> Result<Vec<CatalogMutation>, String> {
+            let conn = engine_c.open_dedicated_connection()?;
+            let current_db: String = conn
+                .query_row("SELECT current_database()", [], |r| r.get(0))
+                .map_err(|e| format!("Query current_database failed: {e}"))?;
+            let before = snapshot_local_views(&conn)?;
+            let before_non_main = snapshot_non_main_views(&conn)?;
+
+            conn.execute_batch("BEGIN TRANSACTION")
+                .map_err(|e| format!("BEGIN validation tx failed: {e}"))?;
+
+            let exec_res = conn.execute_batch(&sql_owned);
+            if let Err(e) = exec_res {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(format!("DDL validation failed: {e}"));
+            }
+
+            // P1-05: Enforce single-schema 'main' contract via full snapshot diff (catches count-preserving edits!)
+            let after_non_main = match snapshot_non_main_views(&conn) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            };
+            if after_non_main != before_non_main {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(
+                    "Views in non-'main' schemas are not supported in stateless multi-instance mode"
+                        .to_string(),
+                );
+            }
+
+            let after = match snapshot_local_views(&conn) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            };
+
+            let known_views: HashSet<String> = after.keys().cloned().collect();
+            let mut muts = Vec::new();
+
+            let dropped: Vec<String> = before
+                .keys()
+                .filter(|name| !after.contains_key(*name))
+                .cloned()
+                .collect();
+            let created: Vec<String> = after
+                .keys()
+                .filter(|name| !before.contains_key(*name))
+                .cloned()
                 .collect();
 
-            // Phase 1: Validate inside a rolled-back DuckDB transaction & compute exact semantic diff
-            let engine = self.engine.clone();
-            let sql_owned = sql.to_string();
-            let mutations = tokio::task::spawn_blocking(move || -> Result<Vec<CatalogMutation>, String> {
-                let conn = engine.open_dedicated_connection()?;
-                let before = snapshot_local_views(&conn)?;
-                let before_non_main = count_non_main_views(&conn)?;
-
-                conn.execute_batch("BEGIN TRANSACTION")
-                    .map_err(|e| format!("BEGIN validation tx failed: {e}"))?;
-
-                let exec_res = conn.execute_batch(&sql_owned);
-                if let Err(e) = exec_res {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(format!("DDL validation failed: {e}"));
-                }
-
-                // P1-05: Enforce single-schema 'main' contract in stateless multi-instance mode
-                let after_non_main = match count_non_main_views(&conn) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        return Err(e);
-                    }
-                };
-                if after_non_main != before_non_main {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    return Err(
-                        "Views in non-'main' schemas are not supported in stateless multi-instance mode"
-                            .to_string(),
-                    );
-                }
-
-                let after = match snapshot_local_views(&conn) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        return Err(e);
-                    }
-                };
-
-                let known_views: HashSet<String> = after.keys().cloned().collect();
-                let mut muts = Vec::new();
-
+            // P0-04 / P1-02: Emit atomic authoritative `RenameView` with mandatory `expected_base_rev`
+            // so a stale replica refreshes to authoritative D2 before DuckDB rewrites `new_view_sql`
+            // and can NEVER overwrite D2 or drop its comments!
+            if is_alter_rename && dropped.len() == 1 && created.len() == 1 {
+                let old_name = dropped[0].clone();
+                let new_name = created[0].clone();
+                let after_v = after
+                    .get(&new_name)
+                    .ok_or_else(|| format!("Renamed view '{new_name}' missing from post-DDL snapshot"))?;
+                let deps = extract_view_dependencies(
+                    &conn,
+                    &new_name,
+                    &after_v.view_sql,
+                    &known_views,
+                );
+                // Always pass `Some(...)` (default 0 if untracked) so store NEVER skips base-rev check!
+                let base_rev = Some(local_revs.get(&old_name).copied().unwrap_or(0));
+                muts.push(CatalogMutation::RenameView {
+                    old_name,
+                    new_name,
+                    new_view_sql: after_v.view_sql.clone(),
+                    depends_on: deps,
+                    expected_base_rev: base_rev,
+                });
+            } else {
                 // Detect dropped views
-                for name in before.keys() {
-                    if !after.contains_key(name) {
-                        muts.push(CatalogMutation::DeleteView {
-                            view_name: name.clone(),
-                        });
-                    }
+                for name in dropped {
+                    muts.push(CatalogMutation::DeleteView { view_name: name });
                 }
 
-                // Detect created, renamed, replaced, or comment-updated views
+                // Detect created, replaced, or comment-updated views
                 for (name, after_v) in &after {
                     match before.get(name) {
                         None => {
@@ -148,7 +220,6 @@ impl CatalogCoordinator {
                                 &after_v.view_sql,
                                 &known_views,
                             );
-                            // Preserves ALL column comments on new/renamed views (closes Rename metadata loss!)
                             muts.push(CatalogMutation::UpsertView {
                                 view_name: name.clone(),
                                 view_sql: after_v.view_sql.clone(),
@@ -211,126 +282,201 @@ impl CatalogCoordinator {
                         }
                     }
                 }
+            }
 
-                // Empty-diff fallbacks in 'main' schema:
-                // 1) DROP VIEW [IF EXISTS] (heals quarantined poison-pill views)
-                // 2) CREATE OR REPLACE VIEW whose SQL matches this pod's local copy while
-                //    authoritative CatalogStore may hold a newer definition from another pod
-                if muts.is_empty() {
-                    if let Some(dropped_name) = parse_drop_view_target(&sql_owned) {
+            // Empty-diff fallbacks in managed current_db.'main' schema (P0-04, P1-02, P1-21):
+            // 1) DROP VIEW [IF EXISTS] (heals quarantined poison-pill views; rejects foreign catalog/schema)
+            // 2) CREATE OR REPLACE VIEW whose SQL matches local stale copy while store holds D2
+            // 3) COMMENT ON VIEW / COLUMN setting value equal to local stale cache (e.g. C1->C2->C1)
+            if muts.is_empty() {
+                match parse_drop_view_target_checked(&sql_owned, &current_db) {
+                    DropParseResult::ManagedMain(dropped_name) => {
                         muts.push(CatalogMutation::DeleteView {
                             view_name: dropped_name,
                         });
-                    } else if is_create_or_replace {
-                        if let Some(target_name) = parse_create_or_replace_view_target(&sql_owned) {
-                            let matched = after
-                                .get_key_value(&target_name)
-                                .or_else(|| {
+                    }
+                    DropParseResult::RejectedForeign(msg) => {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(msg);
+                    }
+                    DropParseResult::NotDropView => {
+                        if is_create_or_replace {
+                            if let Some(target_name) =
+                                parse_create_or_replace_view_target(&sql_owned, &current_db)
+                            {
+                                let matched = after.get_key_value(&target_name).or_else(|| {
                                     after
                                         .iter()
                                         .find(|(k, _)| k.eq_ignore_ascii_case(&target_name))
                                 });
+                                if let Some((actual_name, after_v)) = matched {
+                                    let deps = extract_view_dependencies(
+                                        &conn,
+                                        actual_name,
+                                        &after_v.view_sql,
+                                        &known_views,
+                                    );
+                                    muts.push(CatalogMutation::UpsertView {
+                                        view_name: actual_name.clone(),
+                                        view_sql: after_v.view_sql.clone(),
+                                        view_comment: after_v.view_comment.clone(),
+                                        column_comments: after_v.column_comments.clone(),
+                                        depends_on: deps,
+                                        mode: UpsertMode::Replace,
+                                    });
+                                }
+                            }
+                        } else if let Some(target_name) =
+                            parse_comment_on_view_target(&sql_owned, &current_db)
+                        {
+                            let matched = after.get_key_value(&target_name).or_else(|| {
+                                after
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&target_name))
+                            });
                             if let Some((actual_name, after_v)) = matched {
-                                let deps = extract_view_dependencies(
-                                    &conn,
-                                    actual_name,
-                                    &after_v.view_sql,
-                                    &known_views,
-                                );
-                                muts.push(CatalogMutation::UpsertView {
+                                muts.push(CatalogMutation::UpdateViewComment {
                                     view_name: actual_name.clone(),
-                                    view_sql: after_v.view_sql.clone(),
-                                    view_comment: after_v.view_comment.clone(),
-                                    column_comments: after_v.column_comments.clone(),
-                                    depends_on: deps,
-                                    mode: UpsertMode::Replace,
+                                    comment: after_v.view_comment.clone(),
+                                    expected_base_rev: local_revs.get(actual_name).copied(),
+                                });
+                            }
+                        } else if let Some((target_view, target_col)) =
+                            parse_comment_on_column_target(&sql_owned, &current_db)
+                        {
+                            let matched = after.get_key_value(&target_view).or_else(|| {
+                                after
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&target_view))
+                            });
+                            if let Some((actual_name, after_v)) = matched {
+                                let col_comment = after_v
+                                    .column_comments
+                                    .iter()
+                                    .find(|(c, _)| c.eq_ignore_ascii_case(&target_col))
+                                    .map(|(_, v)| v.clone());
+                                muts.push(CatalogMutation::UpsertColumnComment {
+                                    view_name: actual_name.clone(),
+                                    column_name: target_col,
+                                    comment: col_comment,
+                                    expected_base_rev: local_revs.get(actual_name).copied(),
                                 });
                             }
                         }
                     }
                 }
-
-                let _ = conn.execute_batch("ROLLBACK");
-
-                Ok(muts)
-            })
-            .await
-            .map_err(|e| FlightSqlError::Internal(format!("DDL validation task join error: {e}")))?
-            .map_err(FlightSqlError::InvalidArgument)?;
-
-            // Phase 2: Commit ALL mutations atomically in ONE database transaction (P1-01, P1-02, P1-07)
-            let assigned = match self.store.apply_mutations(&mutations, &self.instance_id).await {
-                Ok(a) => a,
-                Err(e) if attempt + 1 < MAX_STALE_ATTEMPTS && e.to_string().contains("STALE_BASE_REV") => {
-                    // P0-04 Blocker #1: Another pod updated the view's SQL since our last sync.
-                    // Immediately refresh local DuckDB to authoritative definition (D2) and re-validate + retry!
-                    tracing::debug!(
-                        attempt = attempt + 1,
-                        error = %e,
-                        "Stale base revision detected during catalog comment DDL; refreshing local catalog and retrying"
-                    );
-                    self.refresh_local_under_ddl_lock().await?;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-
-            // If `CreateIfNotExists` observed an already-existing authoritative view (applied == false),
-            // do NOT apply stale local SQL — refresh local DuckDB from the authoritative catalog instead!
-            if assigned.iter().any(|r| !r.applied) {
-                self.refresh_local_under_ddl_lock().await?;
-                return Ok(0);
             }
 
-            // Phase 3: Apply locally (writer gets 0ms read-your-writes)
-            if !mutations.is_empty() {
-                let engine = self.engine.clone();
-                let sql_apply = sql.to_string();
-                tokio::task::spawn_blocking(move || -> Result<(), String> {
-                    let conn = engine.open_dedicated_connection()?;
-                    conn.execute_batch(&sql_apply)
-                        .map_err(|e| format!("Local DDL apply failed after store commit: {e}"))
-                })
-                .await
-                .map_err(|e| FlightSqlError::Internal(format!("DDL apply join error: {e}")))?
-                .map_err(FlightSqlError::Internal)?;
+            let _ = conn.execute_batch("ROLLBACK");
 
-                let mut max_rev = 0i64;
-                for res in &assigned {
-                    if res.applied {
-                        self.state.confirm_applied(&res.view_name, res.revision);
-                        if res.revision > max_rev {
-                            max_rev = res.revision;
-                        }
-                    }
-                }
-                if max_rev > 0 {
-                    let _ = self.state.applied_revision.compare_exchange(
-                        max_rev - 1,
-                        max_rev,
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
-                }
+            Ok(muts)
+        })
+        .await
+        .map_err(|e| FlightSqlError::Internal(format!("DDL validation task join error: {e}")))?
+        .map_err(FlightSqlError::InvalidArgument)?;
+
+        // P0-04 / P1-02: If `CREATE VIEW IF NOT EXISTS` produced empty diff on a potentially stale pod
+        // (view exists locally, but another pod may have already dropped it in CatalogStore!),
+        // refresh local DuckDB ONCE and re-validate before treating it as a no-op!
+        if mutations.is_empty() && upsert_mode == UpsertMode::CreateIfNotExists && !ine_refreshed {
+            ine_refreshed = true;
+            refresh_local_under_ddl_lock(&store, &engine, &state).await?;
+            continue;
+        }
+
+        // Phase 2: Commit ALL mutations atomically in ONE database transaction (P1-01, P1-02, P1-07)
+        let assigned = match store.apply_mutations(&mutations, &instance_id).await {
+            Ok(a) => a,
+            Err(e)
+                if attempt + 1 < MAX_STALE_ATTEMPTS
+                    && e.to_string().contains("STALE_BASE_REV") =>
+            {
+                // P0-04 Blocker #1: Another pod updated the view since our last sync.
+                // Immediately refresh local DuckDB to authoritative definition (D2) and re-validate + retry!
+                tracing::debug!(
+                    attempt = attempt + 1,
+                    error = %e,
+                    "Stale base revision detected during catalog DDL; refreshing local catalog and retrying"
+                );
+                refresh_local_under_ddl_lock(&store, &engine, &state).await?;
+                continue;
             }
+            Err(e) => return Err(e),
+        };
 
+        // If `CreateIfNotExists` observed an already-existing authoritative view (applied == false),
+        // do NOT apply stale local SQL — refresh local DuckDB from the authoritative catalog instead!
+        if assigned.iter().any(|r| !r.applied) {
+            refresh_local_under_ddl_lock(&store, &engine, &state).await?;
             return Ok(0);
         }
 
-        Err(FlightSqlError::CatalogStore(
-            "Catalog DDL conflict persisted after refresh retry".to_string(),
-        ))
+        // Phase 3: Apply locally (writer gets 0ms read-your-writes) while STILL holding `_ddl_guard`
+        if !mutations.is_empty() {
+            let engine_c = engine.clone();
+            let sql_apply = sql.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let conn = engine_c.open_dedicated_connection()?;
+                conn.execute_batch(&sql_apply)
+                    .map_err(|e| format!("Local DDL apply failed after store commit: {e}"))
+            })
+            .await
+            .map_err(|e| FlightSqlError::Internal(format!("DDL apply join error: {e}")))?
+            .map_err(FlightSqlError::Internal)?;
+
+            let mut max_rev = 0i64;
+            for res in &assigned {
+                if res.applied {
+                    state.confirm_applied(&res.view_name, res.revision);
+                    if res.revision > max_rev {
+                        max_rev = res.revision;
+                    }
+                }
+            }
+            if max_rev > 0 {
+                let _ = state.applied_revision.compare_exchange(
+                    max_rev - 1,
+                    max_rev,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+        }
+
+        return Ok(0);
     }
+
+    Err(FlightSqlError::CatalogStore(
+        "Catalog DDL conflict persisted after refresh retry".to_string(),
+    ))
 }
 
-fn count_non_main_views(conn: &duckdb::Connection) -> Result<i64, String> {
-    conn.query_row(
-        "SELECT COUNT(*) FROM duckdb_views() \
-         WHERE internal = false AND database_name = current_database() AND schema_name <> 'main'",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(|e| format!("Query non-main views failed: {e}"))
+fn snapshot_non_main_views(
+    conn: &duckdb::Connection,
+) -> Result<Vec<(String, String, String, Option<String>)>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT schema_name, view_name, COALESCE(sql, ''), comment \
+             FROM duckdb_views() \
+             WHERE internal = false AND database_name = current_database() AND schema_name <> 'main' \
+             ORDER BY schema_name, view_name",
+        )
+        .map_err(|e| format!("Prepare non-main views snapshot failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|e| format!("Query non-main views snapshot failed: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("Read non-main view row failed: {e}"))?);
+    }
+    Ok(out)
 }
 
 /// Determine authoritative upsert mode from leading SQL keywords (P1-02).
@@ -368,8 +514,48 @@ fn is_create_or_replace_view(sql: &str) -> bool {
         && toks.get(3).map(|s| s.as_str()) == Some("VIEW")
 }
 
+fn is_alter_view_rename(sql: &str) -> bool {
+    let toks = crate::engine::classify::leading_keywords(sql, 4);
+    toks.first().map(|s| s.as_str()) == Some("ALTER")
+        && toks.get(1).map(|s| s.as_str()) == Some("VIEW")
+        && sql.to_ascii_uppercase().contains("RENAME")
+}
+
+/// Validate a 1-, 2-, or 3-part object name against `current_db.'main'` (P1-05 & P1-21).
+fn extract_managed_main_name(parts: &[&str], current_db: &str) -> Result<String, String> {
+    match parts.len() {
+        1 => Ok(unquote_ident_token(parts[0])),
+        2 => {
+            let sch = unquote_ident_token(parts[0]);
+            if sch.eq_ignore_ascii_case("main") {
+                Ok(unquote_ident_token(parts[1]))
+            } else {
+                Err(format!(
+                    "Views in non-'main' schema '{sch}' are not supported in stateless multi-instance mode"
+                ))
+            }
+        }
+        3 => {
+            let cat = unquote_ident_token(parts[0]);
+            let sch = unquote_ident_token(parts[1]);
+            if !cat.eq_ignore_ascii_case(current_db) {
+                return Err(format!(
+                    "Views in foreign catalog '{cat}' (expected '{current_db}') are not supported in stateless multi-instance mode"
+                ));
+            }
+            if !sch.eq_ignore_ascii_case("main") {
+                return Err(format!(
+                    "Views in non-'main' schema '{sch}' are not supported in stateless multi-instance mode"
+                ));
+            }
+            Ok(unquote_ident_token(parts[2]))
+        }
+        _ => Err("Unsupported multi-part view qualifier in stateless multi-instance mode".to_string()),
+    }
+}
+
 /// Extract `'main'`-schema view name from `CREATE OR REPLACE VIEW [cat.][main.]<name> ...`.
-fn parse_create_or_replace_view_target(sql: &str) -> Option<String> {
+fn parse_create_or_replace_view_target(sql: &str, current_db: &str) -> Option<String> {
     let tokens = tokenize_preserving_case(sql);
     let mut idx = 0usize;
     if !tokens.get(idx)?.eq_ignore_ascii_case("CREATE") {
@@ -407,19 +593,91 @@ fn parse_create_or_replace_view_target(sql: &str) -> Option<String> {
         idx += 1;
     }
 
-    if parts.len() == 2 {
-        if !unquote_ident_token(parts[0]).eq_ignore_ascii_case("main") {
-            return None;
-        }
-    } else if parts.len() == 3 {
-        if !unquote_ident_token(parts[1]).eq_ignore_ascii_case("main") {
-            return None;
-        }
-    } else if parts.len() > 3 {
+    extract_managed_main_name(&parts, current_db).ok()
+}
+
+/// Extract target view name from `COMMENT ON VIEW [cat.][main.]<name> IS ...` (closes empty-diff C1->C2->C1!).
+fn parse_comment_on_view_target(sql: &str, current_db: &str) -> Option<String> {
+    let tokens = tokenize_preserving_case(sql);
+    let mut idx = 0usize;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("COMMENT") {
         return None;
     }
+    idx += 1;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("ON") {
+        return None;
+    }
+    idx += 1;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("VIEW") {
+        return None;
+    }
+    idx += 1;
 
-    Some(unquote_ident_token(parts.last()?))
+    let mut parts: Vec<&str> = Vec::new();
+    let first = tokens.get(idx)?;
+    if matches!(first.as_str(), "." | ";" | "(" | ")") {
+        return None;
+    }
+    parts.push(first.as_str());
+    idx += 1;
+
+    while tokens.get(idx).map(|s| s.as_str()) == Some(".") {
+        idx += 1;
+        let next = tokens.get(idx)?;
+        if matches!(next.as_str(), "." | ";" | "(" | ")") {
+            return None;
+        }
+        parts.push(next.as_str());
+        idx += 1;
+    }
+
+    if !tokens.get(idx)?.eq_ignore_ascii_case("IS") {
+        return None;
+    }
+    extract_managed_main_name(&parts, current_db).ok()
+}
+
+/// Extract `(view_name, col_name)` from `COMMENT ON COLUMN [cat.][main.]<view>.<col> IS ...`.
+fn parse_comment_on_column_target(sql: &str, current_db: &str) -> Option<(String, String)> {
+    let tokens = tokenize_preserving_case(sql);
+    let mut idx = 0usize;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("COMMENT") {
+        return None;
+    }
+    idx += 1;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("ON") {
+        return None;
+    }
+    idx += 1;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("COLUMN") {
+        return None;
+    }
+    idx += 1;
+
+    let mut parts: Vec<&str> = Vec::new();
+    let first = tokens.get(idx)?;
+    if matches!(first.as_str(), "." | ";" | "(" | ")") {
+        return None;
+    }
+    parts.push(first.as_str());
+    idx += 1;
+
+    while tokens.get(idx).map(|s| s.as_str()) == Some(".") {
+        idx += 1;
+        let next = tokens.get(idx)?;
+        if matches!(next.as_str(), "." | ";" | "(" | ")") {
+            return None;
+        }
+        parts.push(next.as_str());
+        idx += 1;
+    }
+
+    if !tokens.get(idx)?.eq_ignore_ascii_case("IS") || parts.len() < 2 {
+        return None;
+    }
+    let col_name = unquote_ident_token(parts.last()?);
+    let view_name = extract_managed_main_name(&parts[..parts.len() - 1], current_db).ok()?;
+    Some((view_name, col_name))
 }
 
 /// Tokenize SQL preserving original identifier casing and stripping `--` / `/* */` comments (P1-21).
@@ -511,15 +769,22 @@ fn unquote_ident_token(raw: &str) -> String {
     }
 }
 
-/// Extract the exact `'main'`-schema view name from `DROP VIEW [IF EXISTS] [cat.][main.]<name> [CASCADE|RESTRICT]`.
-/// Rejects non-`'main'` schema qualifiers so an empty-diff DROP on another schema NEVER tombstones
-/// a managed `'main'` view of the same bare name (closes P1-21 & P1-05).
-fn parse_drop_view_target(sql: &str) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum DropParseResult {
+    NotDropView,
+    ManagedMain(String),
+    RejectedForeign(String),
+}
+
+/// Parse `DROP VIEW [IF EXISTS] [cat.][main.]<name> [CASCADE|RESTRICT]` against `current_db.'main'`.
+/// Explicitly rejects non-`'main'` schemas AND foreign attached catalogs instead of silently
+/// succeeding or stripping to bare name and tombstoning a managed `'main'` view (closes P1-21 & P1-05).
+fn parse_drop_view_target_checked(sql: &str, current_db: &str) -> DropParseResult {
     let tokens = tokenize_preserving_case(sql);
     let mut idx = 0usize;
 
-    if !tokens.get(idx)?.eq_ignore_ascii_case("DROP") {
-        return None;
+    if !tokens.get(idx).map(|s| s.eq_ignore_ascii_case("DROP")).unwrap_or(false) {
+        return DropParseResult::NotDropView;
     }
     idx += 1;
 
@@ -528,10 +793,10 @@ fn parse_drop_view_target(sql: &str) -> Option<String> {
         .map(|s| s.eq_ignore_ascii_case("TEMP") || s.eq_ignore_ascii_case("TEMPORARY"))
         .unwrap_or(false)
     {
-        return None;
+        return DropParseResult::NotDropView;
     }
-    if !tokens.get(idx)?.eq_ignore_ascii_case("VIEW") {
-        return None;
+    if !tokens.get(idx).map(|s| s.eq_ignore_ascii_case("VIEW")).unwrap_or(false) {
+        return DropParseResult::NotDropView;
     }
     idx += 1;
 
@@ -545,18 +810,22 @@ fn parse_drop_view_target(sql: &str) -> Option<String> {
     }
 
     let mut parts: Vec<&str> = Vec::new();
-    let first = tokens.get(idx)?;
+    let Some(first) = tokens.get(idx) else {
+        return DropParseResult::NotDropView;
+    };
     if first == "." || first == ";" {
-        return None;
+        return DropParseResult::NotDropView;
     }
     parts.push(first.as_str());
     idx += 1;
 
     while tokens.get(idx).map(|s| s.as_str()) == Some(".") {
         idx += 1;
-        let next = tokens.get(idx)?;
+        let Some(next) = tokens.get(idx) else {
+            return DropParseResult::NotDropView;
+        };
         if next == "." || next == ";" {
-            return None;
+            return DropParseResult::NotDropView;
         }
         parts.push(next.as_str());
         idx += 1;
@@ -567,26 +836,14 @@ fn parse_drop_view_target(sql: &str) -> Option<String> {
         {
             idx += 1;
         } else {
-            return None;
+            return DropParseResult::NotDropView;
         }
     }
 
-    // Enforce single-schema 'main' contract when schema qualifier is provided (P1-21)
-    if parts.len() == 2 {
-        let sch = unquote_ident_token(parts[0]);
-        if !sch.eq_ignore_ascii_case("main") {
-            return None;
-        }
-    } else if parts.len() == 3 {
-        let sch = unquote_ident_token(parts[1]);
-        if !sch.eq_ignore_ascii_case("main") {
-            return None;
-        }
-    } else if parts.len() > 3 {
-        return None;
+    match extract_managed_main_name(&parts, current_db) {
+        Ok(name) => DropParseResult::ManagedMain(name),
+        Err(msg) => DropParseResult::RejectedForeign(msg),
     }
-
-    Some(unquote_ident_token(parts.last()?))
 }
 
 #[cfg(test)]
@@ -599,27 +856,177 @@ mod tests {
     #[test]
     fn test_p1_21_parse_drop_view_target_comments_and_quotes() {
         assert_eq!(
-            parse_drop_view_target("DROP VIEW IF EXISTS my_View -- trailing comment word\n"),
-            Some("my_View".to_string())
+            parse_drop_view_target_checked("DROP VIEW IF EXISTS my_View -- trailing comment word\n", "doris"),
+            DropParseResult::ManagedMain("my_View".to_string())
         );
         assert_eq!(
-            parse_drop_view_target("DROP VIEW IF EXISTS main.v_orders /* comment */ CASCADE;"),
-            Some("v_orders".to_string())
+            parse_drop_view_target_checked("DROP VIEW IF EXISTS main.v_orders /* comment */ CASCADE;", "doris"),
+            DropParseResult::ManagedMain("v_orders".to_string())
         );
         assert_eq!(
-            parse_drop_view_target("DROP VIEW IF EXISTS main.\"a.b\" -- c"),
-            Some("a.b".to_string())
+            parse_drop_view_target_checked("DROP VIEW IF EXISTS doris.main.v_orders", "doris"),
+            DropParseResult::ManagedMain("v_orders".to_string())
         );
         assert_eq!(
-            parse_drop_view_target("DROP VIEW \"保单\"\"视图\""),
-            Some("保单\"视图".to_string())
+            parse_drop_view_target_checked("DROP VIEW IF EXISTS main.\"a.b\" -- c", "doris"),
+            DropParseResult::ManagedMain("a.b".to_string())
         );
-        // Non-main schema DROP MUST NOT strip to bare name and tombstone main.v_orders!
         assert_eq!(
-            parse_drop_view_target("DROP VIEW IF EXISTS other_schema.v_orders"),
-            None
+            parse_drop_view_target_checked("DROP VIEW \"保单\"\"视图\"", "doris"),
+            DropParseResult::ManagedMain("保单\"视图".to_string())
         );
-        assert_eq!(parse_drop_view_target("DROP TEMP VIEW t_local"), None);
+        // Non-main schema AND foreign attached catalog MUST be explicitly rejected!
+        assert!(matches!(
+            parse_drop_view_target_checked("DROP VIEW IF EXISTS other_schema.v_orders", "doris"),
+            DropParseResult::RejectedForeign(_)
+        ));
+        assert!(matches!(
+            parse_drop_view_target_checked("DROP VIEW IF EXISTS foreign_cat.main.v_orders", "doris"),
+            DropParseResult::RejectedForeign(_)
+        ));
+        assert_eq!(
+            parse_drop_view_target_checked("DROP TEMP VIEW t_local", "doris"),
+            DropParseResult::NotDropView
+        );
+    }
+
+    #[tokio::test]
+    async fn test_r3_stale_rename_preserves_d2_same_value_comment_and_stale_ine_recreate() {
+        let store = Arc::new(MemoryCatalogStore::new());
+        let engine_a = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state_a = Arc::new(CatalogState::new());
+        let coord_a = CatalogCoordinator::new(store.clone(), engine_a.clone(), state_a.clone(), "pod-a".into());
+
+        let engine_b = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state_b = Arc::new(CatalogState::new());
+        let coord_b = CatalogCoordinator::new(store.clone(), engine_b.clone(), state_b.clone(), "pod-b".into());
+
+        // 1. Both pods start with v_old = D1 (val=1) + col comment 'C1'
+        coord_a
+            .execute_catalog_ddl("CREATE VIEW v_old AS SELECT 1 AS val")
+            .await
+            .unwrap();
+        coord_a
+            .execute_catalog_ddl("COMMENT ON COLUMN v_old.val IS 'C1'")
+            .await
+            .unwrap();
+        {
+            let delta = store.load_all().await.unwrap();
+            let conn_b = engine_b.open_dedicated_connection().unwrap();
+            reconcile_records(&conn_b, &delta.records, &state_b);
+        }
+
+        // 2. Pod A replaces v_old with D2 (val=2) + col comment 'C2' (Pod B still stale on D1!)
+        coord_a
+            .execute_catalog_ddl("CREATE OR REPLACE VIEW v_old AS SELECT 2 AS val")
+            .await
+            .unwrap();
+        coord_a
+            .execute_catalog_ddl("COMMENT ON COLUMN v_old.val IS 'C2'")
+            .await
+            .unwrap();
+
+        // 3. Stale Pod B renames v_old -> v_new: MUST NOT overwrite D2 with stale D1!
+        coord_b
+            .execute_catalog_ddl("ALTER VIEW v_old RENAME TO v_new")
+            .await
+            .unwrap();
+
+        let delta = store.load_all().await.unwrap();
+        let rec_new = delta
+            .records
+            .iter()
+            .find(|r| r.view_name == "v_new" && !r.deleted)
+            .expect("v_new must be active in store");
+        assert!(
+            rec_new.view_sql.contains("SELECT 2"),
+            "Stale rename MUST preserve authoritative D2, got: {}",
+            rec_new.view_sql
+        );
+        assert_eq!(
+            rec_new.column_comments.get("val").map(|s| s.as_str()),
+            Some("C2"),
+            "Stale rename MUST preserve D2's authoritative column comment!"
+        );
+        let conn_b = engine_b.open_dedicated_connection().unwrap();
+        let val_b: i32 = conn_b
+            .query_row("SELECT val FROM v_new", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val_b, 2, "Pod B local v_new must query authoritative D2 (2)!");
+
+        // Verify a fresh 3rd replica (Pod C) reconciling from CatalogStore gets v_new = D2 (val=2) + 'C2'!
+        let engine_c = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state_c = Arc::new(CatalogState::new());
+        let conn_c = engine_c.open_dedicated_connection().unwrap();
+        reconcile_records(&conn_c, &delta.records, &state_c);
+        let val_c: i32 = conn_c
+            .query_row("SELECT val FROM v_new", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val_c, 2, "Pod C reconciled v_new must exist and query authoritative D2 (2)!");
+        let snap_c = snapshot_local_views(&conn_c).unwrap();
+        assert_eq!(
+            snap_c.get("v_new").unwrap().column_comments.get("val").map(|s| s.as_str()),
+            Some("C2"),
+            "Pod C reconciled v_new must preserve D2 column comment!"
+        );
+
+        // 4. Same-value comment C1 -> Pod A sets C2 -> stale Pod B (still cached C1) sets back to C1!
+        coord_a
+            .execute_catalog_ddl("CREATE VIEW v_cmt AS SELECT 1 AS k")
+            .await
+            .unwrap();
+        coord_a
+            .execute_catalog_ddl("COMMENT ON VIEW v_cmt IS 'C1'")
+            .await
+            .unwrap();
+        {
+            let delta = store.load_all().await.unwrap();
+            reconcile_records(&conn_b, &delta.records, &state_b);
+        }
+        coord_a
+            .execute_catalog_ddl("COMMENT ON VIEW v_cmt IS 'C2'")
+            .await
+            .unwrap();
+        coord_b
+            .execute_catalog_ddl("COMMENT ON VIEW v_cmt IS 'C1'")
+            .await
+            .unwrap();
+        let delta_c = store.load_all().await.unwrap();
+        let rec_c = delta_c
+            .records
+            .iter()
+            .find(|r| r.view_name == "v_cmt" && !r.deleted)
+            .unwrap();
+        assert_eq!(
+            rec_c.view_comment.as_deref(),
+            Some("C1"),
+            "Same-value comment back to C1 on stale Pod B MUST reach store and overwrite C2!"
+        );
+
+        // 5. Stale Pod B still sees v_drop locally, Pod A drops v_drop, Pod B runs CREATE VIEW IF NOT EXISTS -> MUST recreate!
+        coord_a
+            .execute_catalog_ddl("CREATE VIEW v_drop AS SELECT 10 AS x")
+            .await
+            .unwrap();
+        {
+            let delta = store.load_all().await.unwrap();
+            reconcile_records(&conn_b, &delta.records, &state_b);
+        }
+        coord_a
+            .execute_catalog_ddl("DROP VIEW v_drop")
+            .await
+            .unwrap();
+        coord_b
+            .execute_catalog_ddl("CREATE VIEW IF NOT EXISTS v_drop AS SELECT 20 AS x")
+            .await
+            .unwrap();
+        let delta_d = store.load_all().await.unwrap();
+        let rec_d = delta_d
+            .records
+            .iter()
+            .find(|r| r.view_name == "v_drop" && !r.deleted)
+            .expect("Stale CREATE VIEW IF NOT EXISTS after remote DROP must recreate v_drop!");
+        assert!(rec_d.view_sql.contains("SELECT 20"));
     }
 
     #[tokio::test]
@@ -859,5 +1266,91 @@ mod tests {
             "CREATE OR REPLACE VIEW matching stale local SQL must still overwrite remote D2, got: {}",
             rec3.view_sql
         );
+    }
+
+    #[tokio::test]
+    async fn test_r3_p0_01_rpc_timeout_does_not_release_ddl_mutex_early() {
+        use async_trait::async_trait;
+        use crate::catalog::{AppliedMutationResult, CatalogDelta, CatalogFingerprint};
+        use tokio::sync::Notify;
+
+        struct DelayedStore {
+            inner: MemoryCatalogStore,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl CatalogStore for DelayedStore {
+            async fn ensure_schema(&self) -> Result<(), FlightSqlError> {
+                self.inner.ensure_schema().await
+            }
+            async fn load_all(&self) -> Result<CatalogDelta, FlightSqlError> {
+                self.inner.load_all().await
+            }
+            async fn load_delta(
+                &self,
+                applied_revs: &HashMap<String, i64>,
+                last_applied_fp: Option<&CatalogFingerprint>,
+            ) -> Result<CatalogDelta, FlightSqlError> {
+                self.inner.load_delta(applied_revs, last_applied_fp).await
+            }
+            async fn apply_mutations(
+                &self,
+                mutations: &[CatalogMutation],
+                updated_by: &str,
+            ) -> Result<Vec<AppliedMutationResult>, FlightSqlError> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner.apply_mutations(mutations, updated_by).await
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let store = Arc::new(DelayedStore {
+            inner: MemoryCatalogStore::new(),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state = Arc::new(CatalogState::new());
+        let coord = CatalogCoordinator::new(store.clone(), engine.clone(), state.clone(), "pod-1".into());
+
+        // Start DDL 1 (R1) with a tight timeout that expires while apply_mutations is paused
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(80),
+            coord.execute_catalog_ddl("CREATE OR REPLACE VIEW v_lock AS SELECT 1 AS ver"),
+        )
+        .await;
+        assert!(timed_out.is_err(), "Outer RPC wait should time out while store is paused");
+
+        // Even AFTER outer RPC future was dropped on timeout, ddl_mutex MUST STILL be held!
+        assert!(
+            engine.ddl_mutex.try_lock().is_err(),
+            "R3-P0-01 VIOLATED: ddl_mutex was released before detached DDL task finished!"
+        );
+
+        // Release store so detached task finishes R1 cleanly, then immediately apply R2
+        release.notify_waiters();
+        let _guard = engine.ddl_mutex.lock().await;
+        drop(_guard);
+
+        // Now submit R2 (immediately release)
+        let release2 = release.clone();
+        tokio::spawn(async move {
+            entered.notified().await;
+            release2.notify_one();
+        });
+        coord
+            .execute_catalog_ddl("CREATE OR REPLACE VIEW v_lock AS SELECT 2 AS ver")
+            .await
+            .unwrap();
+
+        let conn = engine.open_dedicated_connection().unwrap();
+        let ver: i32 = conn
+            .query_row("SELECT ver FROM v_lock", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2, "Local DuckDB must hold R2 (ver=2) without R1 overwrite!");
     }
 }

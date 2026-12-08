@@ -12,7 +12,9 @@ use crate::error::FlightSqlError;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MAX_INLINE_SQL_BYTES: usize = 512 * 1024;
-const MAGIC_V3: &[u8; 4] = b"FSQ3";
+/// Wire format v4 (R3-P1-01): carries 128-bit `Option<[u8; 16]>` `bind_id`.
+/// Bumped from `FSQ3` so rolling upgrades fail closed cleanly instead of mis-decoding old layout.
+const MAGIC_V4: &[u8; 4] = b"FSQ4";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
@@ -132,7 +134,7 @@ impl TicketSigner {
         let sig = hmac_sign(&payload_bytes, &self.current_key);
 
         let mut out = Vec::with_capacity(4 + 4 + payload_bytes.len() + 32);
-        out.extend_from_slice(MAGIC_V3);
+        out.extend_from_slice(MAGIC_V4);
         out.extend_from_slice(&(payload_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&payload_bytes);
         out.extend_from_slice(&sig);
@@ -140,7 +142,18 @@ impl TicketSigner {
     }
 
     pub fn verify_handle(&self, bytes: &[u8]) -> Result<SignedHandlePayload, FlightSqlError> {
-        if bytes.len() < 4 + 4 + 32 || &bytes[..4] != MAGIC_V3 {
+        if bytes.len() < 4 + 4 + 32 {
+            return Err(FlightSqlError::TicketInvalid(
+                "Malformed or unsigned handle".to_string(),
+            ));
+        }
+        if &bytes[..4] != MAGIC_V4 {
+            if &bytes[..4] == b"FSQ3" {
+                return Err(FlightSqlError::TicketInvalid(
+                    "Handle uses legacy FSQ3 wire layout (server requires FSQ4); please re-prepare statement"
+                        .to_string(),
+                ));
+            }
             return Err(FlightSqlError::TicketInvalid(
                 "Malformed or unsigned handle".to_string(),
             ));
@@ -230,8 +243,14 @@ mod tests {
             .unwrap();
 
         let s2 = TicketSigner::new(key2, Some(key1));
+        assert_eq!(&raw[..4], b"FSQ4");
         let p = s2.verify_handle(&raw).unwrap();
         assert_eq!(p.id, id);
+        // Legacy FSQ3 handle rejected cleanly with upgrade hint (R3-P1-01)
+        let mut legacy = raw.clone();
+        legacy[..4].copy_from_slice(b"FSQ3");
+        let legacy_err = s2.verify_handle(&legacy).unwrap_err().to_string();
+        assert!(legacy_err.contains("FSQ3") && legacy_err.contains("FSQ4"));
         assert_eq!(
             p.decode_sql().unwrap().as_deref(),
             Some("SELECT '四川' WHERE ? = 1")

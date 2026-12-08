@@ -220,13 +220,16 @@ impl TransactionManager {
             tracing::info!(txn_id = %hex_encode(&tid_owned), action = %sql_owned, "Ending transaction");
 
             let sql_exec = sql_owned.clone();
-            let res = tokio::task::spawn_blocking(move || guard.conn.execute_batch(&sql_exec))
-                .await
-                .map_err(|e| Status::internal(format!("End transaction join error: {e}")))?;
+            let join_res = tokio::task::spawn_blocking(move || guard.conn.execute_batch(&sql_exec))
+                .await;
 
+            // P1-10: ALWAYS reclaim map entry & active gauge even if blocking task join failed!
             if txns_map.remove(&tid_owned).is_some() {
                 metrics.transactions_active.dec();
             }
+
+            let res = join_res
+                .map_err(|e| Status::internal(format!("End transaction join error: {e}")))?;
 
             res.map_err(|e| Status::internal(format!("{sql_owned} failed: {e}")))
         });

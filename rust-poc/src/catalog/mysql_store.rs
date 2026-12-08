@@ -557,7 +557,8 @@ impl CatalogStore for MysqlCatalogStore {
         // Deterministic sorted view lock order prevents cross-rename deadlocks (P1-01).
         let target_names: Vec<String> = mutations
             .iter()
-            .map(|m| m.view_name().to_string())
+            .flat_map(|m| m.affected_view_names())
+            .map(|s| s.to_string())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -990,25 +991,231 @@ impl CatalogStore for MysqlCatalogStore {
                         .await
                         .map_err(|e| classify_precommit_err("Delete col comments failed", e))?;
 
+                        // P1-07: Guard ON DUPLICATE KEY UPDATE strictly by `VALUES(revision) > revision`
+                        // and verify stored revision equals `rev` even on dual-miss concurrent race.
                         tx.exec_drop(
                             "INSERT INTO engine_catalog_views \
                                 (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
                              VALUES (?, '', NULL, '[]', 1, ?, ?) \
                              ON DUPLICATE KEY UPDATE \
-                                deleted = 1, \
-                                view_comment = NULL, \
-                                depends_on_json = '[]', \
-                                updated_by = VALUES(updated_by), \
-                                revision = VALUES(revision)",
+                                view_sql = IF(VALUES(revision) > revision, '', view_sql), \
+                                deleted = IF(VALUES(revision) > revision, 1, deleted), \
+                                view_comment = IF(VALUES(revision) > revision, NULL, view_comment), \
+                                depends_on_json = IF(VALUES(revision) > revision, '[]', depends_on_json), \
+                                updated_by = IF(VALUES(revision) > revision, VALUES(updated_by), updated_by), \
+                                revision = GREATEST(revision, VALUES(revision))",
                             (view_name, rev, updated_by),
                         )
                         .await
                         .map_err(|e| classify_precommit_err("Mark view deleted failed", e))?;
 
+                        let stored_rev: Option<i64> = tx
+                            .exec_first(
+                                "SELECT revision FROM engine_catalog_views WHERE view_name = ?",
+                                (view_name,),
+                            )
+                            .await
+                            .map_err(|e| classify_precommit_err("Verify delete revision failed", e))?;
+                        if stored_rev != Some(rev) {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                format!(
+                                    "Non-monotonic catalog revision conflict on delete '{view_name}': allocated {rev}, stored {stored_rev:?}"
+                                ),
+                            )));
+                        }
+
                         state_map.insert(view_name.clone(), (rev, true));
                         out.push(AppliedMutationResult {
                             view_name: view_name.clone(),
                             revision: rev,
+                            applied: true,
+                        });
+                    }
+
+                    CatalogMutation::RenameView {
+                        old_name,
+                        new_name,
+                        new_view_sql,
+                        depends_on,
+                        expected_base_rev,
+                    } => {
+                        let Some(&(old_prev_rev, old_deleted)) = state_map.get(old_name) else {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
+                                format!("Catalog Error: View \"{old_name}\" does not exist"),
+                            )));
+                        };
+                        if old_deleted {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
+                                format!("Catalog Error: View \"{old_name}\" was deleted"),
+                            )));
+                        }
+                        if let Some(&(_, false)) = state_map.get(new_name) {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
+                                format!("Catalog Error: View with name \"{new_name}\" already exists!"),
+                            )));
+                        }
+                        // P0-04 / P1-02: Verify writer's base revision for `old_name` so a stale pod
+                        // refreshes to D2 before renaming AND cannot drop D2 or its comments!
+                        if let Some(exp) = expected_base_rev {
+                            let base_rev = initial_revs.get(old_name).copied().unwrap_or(old_prev_rev);
+                            if base_rev != *exp {
+                                return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                    format!(
+                                        "STALE_BASE_REV: view '{old_name}' expected rev {exp}, authoritative rev {base_rev}"
+                                    ),
+                                )));
+                            }
+                        }
+
+                        // Read authoritative source comment & column comments inside this FOR UPDATE tx
+                        let src_row: Option<(Option<String>,)> = tx
+                            .exec_first(
+                                "SELECT view_comment \
+                                 FROM engine_catalog_views \
+                                 WHERE view_name = ? AND deleted = 0",
+                                (old_name,),
+                            )
+                            .await
+                            .map_err(|e| classify_precommit_err("Read rename source view failed", e))?;
+                        let Some((auth_comment,)) = src_row else {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
+                                format!("Catalog Error: View \"{old_name}\" does not exist"),
+                            )));
+                        };
+                        let auth_deps_json =
+                            serde_json::to_string(depends_on).unwrap_or_else(|_| "[]".to_string());
+                        let auth_col_comments: Vec<(String, String)> = tx
+                            .exec(
+                                "SELECT column_name, comment_text \
+                                 FROM engine_catalog_column_comments \
+                                 WHERE view_name = ? AND comment_text IS NOT NULL \
+                                 ORDER BY column_name",
+                                (old_name,),
+                            )
+                            .await
+                            .map_err(|e| classify_precommit_err("Read rename source col comments failed", e))?;
+
+                        let rev_new = Self::next_revision(&mut tx).await?;
+                        let new_existing = state_map.get(new_name).copied();
+                        if let Some((new_prev_rev, _)) = new_existing {
+                            if rev_new <= new_prev_rev {
+                                return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                    format!(
+                                        "Non-monotonic catalog revision for '{new_name}': allocated {rev_new} <= existing {new_prev_rev}"
+                                    ),
+                                )));
+                            }
+                        }
+
+                        match new_existing {
+                            None => {
+                                if let Err(e) = tx
+                                    .exec_drop(
+                                        "INSERT INTO engine_catalog_views \
+                                            (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
+                                         VALUES (?, ?, ?, ?, 0, ?, ?)",
+                                        (
+                                            new_name,
+                                            new_view_sql,
+                                            auth_comment.as_deref(),
+                                            &auth_deps_json,
+                                            rev_new,
+                                            updated_by,
+                                        ),
+                                    )
+                                    .await
+                                {
+                                    let emsg = e.to_string();
+                                    if emsg.contains("1062") || emsg.contains("Duplicate entry") {
+                                        return Err(TxAttemptError::Fatal(
+                                            FlightSqlError::InvalidArgument(format!(
+                                                "Catalog Error: View with name \"{new_name}\" already exists!"
+                                            )),
+                                        ));
+                                    }
+                                    return Err(classify_precommit_err("Insert rename target failed", e));
+                                }
+                            }
+                            Some((new_prev_rev, true)) => {
+                                tx.exec_drop(
+                                    "UPDATE engine_catalog_views \
+                                     SET view_sql = ?, view_comment = ?, depends_on_json = ?, deleted = 0, revision = ?, updated_by = ? \
+                                     WHERE view_name = ? AND deleted = 1 AND revision = ?",
+                                    (
+                                        new_view_sql,
+                                        auth_comment.as_deref(),
+                                        &auth_deps_json,
+                                        rev_new,
+                                        updated_by,
+                                        new_name,
+                                        new_prev_rev,
+                                    ),
+                                )
+                                .await
+                                .map_err(|e| classify_precommit_err("Revive rename target failed", e))?;
+                                if tx.affected_rows() != 1 {
+                                    return Err(TxAttemptError::Fatal(
+                                        FlightSqlError::InvalidArgument(format!(
+                                            "Catalog Error: View with name \"{new_name}\" already exists!"
+                                        )),
+                                    ));
+                                }
+                            }
+                            Some((_, false)) => unreachable!(),
+                        }
+
+                        // Move authoritative column comments to `new_name`
+                        tx.exec_drop(
+                            "DELETE FROM engine_catalog_column_comments WHERE view_name = ?",
+                            (new_name,),
+                        )
+                        .await
+                        .map_err(|e| classify_precommit_err("Clear rename target col comments failed", e))?;
+                        for (col_name, ctext) in &auth_col_comments {
+                            tx.exec_drop(
+                                "INSERT INTO engine_catalog_column_comments \
+                                    (view_name, column_name, comment_text, revision) \
+                                 VALUES (?, ?, ?, ?)",
+                                (new_name, col_name, ctext, rev_new),
+                            )
+                            .await
+                            .map_err(|e| classify_precommit_err("Copy rename col comment failed", e))?;
+                        }
+
+                        // Tombstone `old_name` atomically in the SAME transaction
+                        let rev_old = Self::next_revision(&mut tx).await?;
+                        if rev_old <= old_prev_rev {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                format!(
+                                    "Non-monotonic catalog revision for '{old_name}': allocated {rev_old} <= existing {old_prev_rev}"
+                                ),
+                            )));
+                        }
+                        tx.exec_drop(
+                            "DELETE FROM engine_catalog_column_comments WHERE view_name = ?",
+                            (old_name,),
+                        )
+                        .await
+                        .map_err(|e| classify_precommit_err("Delete renamed source col comments failed", e))?;
+                        tx.exec_drop(
+                            "UPDATE engine_catalog_views \
+                             SET view_sql = '', view_comment = NULL, depends_on_json = '[]', deleted = 1, revision = ?, updated_by = ? \
+                             WHERE view_name = ? AND deleted = 0",
+                            (rev_old, updated_by, old_name),
+                        )
+                        .await
+                        .map_err(|e| classify_precommit_err("Tombstone renamed source failed", e))?;
+
+                        state_map.insert(new_name.clone(), (rev_new, false));
+                        state_map.insert(old_name.clone(), (rev_old, true));
+                        out.push(AppliedMutationResult {
+                            view_name: new_name.clone(),
+                            revision: rev_new,
+                            applied: true,
+                        });
+                        out.push(AppliedMutationResult {
+                            view_name: old_name.clone(),
+                            revision: rev_old,
                             applied: true,
                         });
                     }

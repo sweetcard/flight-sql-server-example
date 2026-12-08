@@ -20,6 +20,7 @@ pub struct LocalViewSnapshot {
 pub struct ReconcileReport {
     pub applied_views: usize,
     pub dropped_views: usize,
+    pub failed_drops: usize,
     pub broken_views: usize,
 }
 
@@ -91,7 +92,103 @@ pub fn snapshot_local_views(conn: &Connection) -> Result<HashMap<String, LocalVi
     Ok(views)
 }
 
-/// Extract referenced view names from a view's SQL using DuckDB's native `json_serialize_sql`.
+/// Strip the leading `CREATE [OR REPLACE] [TEMP|TEMPORARY] VIEW <name> [(cols)] AS` header
+/// (respecting comments, quotes, and parentheses) so DuckDB's `json_serialize_sql` receives the
+/// pure SELECT/WITH/VALUES query body (closes P1-04).
+pub fn extract_view_query_body(view_sql: &str) -> Option<&str> {
+    let bytes = view_sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut saw_view = false;
+
+    while i < len {
+        match bytes[i] {
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < len && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        if i + 1 < len && bytes[i + 1] == b'"' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if paren_depth == 0 {
+                    let word = &view_sql[start..i];
+                    if !saw_view && word.eq_ignore_ascii_case("VIEW") {
+                        saw_view = true;
+                    } else if saw_view && word.eq_ignore_ascii_case("AS") {
+                        let body = view_sql[i..].trim().trim_end_matches(';').trim();
+                        if !body.is_empty() {
+                            return Some(body);
+                        }
+                        return None;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Extract referenced view names from a view's SQL using DuckDB's native `json_serialize_sql`
+/// on the extracted query body (P1-04: verifies `error != true` and filters CTE shadows).
 pub fn extract_view_dependencies(
     conn: &Connection,
     view_name: &str,
@@ -99,16 +196,36 @@ pub fn extract_view_dependencies(
     known_views: &HashSet<String>,
 ) -> Vec<String> {
     let mut deps: HashSet<String> = HashSet::new();
+    let mut cte_names: HashSet<String> = HashSet::new();
+    let query_body = extract_view_query_body(view_sql).unwrap_or(view_sql);
 
+    let mut serialized_ok = false;
     if let Ok(json_str) =
-        conn.query_row::<String, _, _>("SELECT json_serialize_sql(?)", [view_sql], |r| r.get(0))
+        conn.query_row::<String, _, _>("SELECT json_serialize_sql(?)", [query_body], |r| r.get(0))
     {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
-            collect_table_refs(&val, &mut deps);
+            if val.get("error").and_then(|v| v.as_bool()) == Some(true) {
+                tracing::debug!(
+                    view = %view_name,
+                    error = ?val.get("error_message"),
+                    "json_serialize_sql returned error for view query body; falling back"
+                );
+            } else {
+                collect_cte_names(&val, &mut cte_names);
+                collect_table_refs(&val, &mut deps);
+                serialized_ok = true;
+            }
         }
     }
 
-    // Filter to known views (case-insensitive) and exclude self
+    if !serialized_ok {
+        tracing::debug!(
+            view = %view_name,
+            "Dependency extraction could not serialize view query AST"
+        );
+    }
+
+    // Filter to known views (case-insensitive), exclude self and CTE names that shadow views
     let lower_map: HashMap<String, String> = known_views
         .iter()
         .map(|k| (k.to_lowercase(), k.clone()))
@@ -119,7 +236,7 @@ pub fn extract_view_dependencies(
         .into_iter()
         .filter_map(|d| {
             let dl = d.to_lowercase();
-            if dl == self_lower {
+            if dl == self_lower || cte_names.contains(&dl) {
                 None
             } else {
                 lower_map.get(&dl).cloned()
@@ -131,12 +248,45 @@ pub fn extract_view_dependencies(
     resolved
 }
 
+fn collect_cte_names(val: &serde_json::Value, out: &mut HashSet<String>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::Object(cte_map)) = map.get("cte_map") {
+                if let Some(serde_json::Value::Array(entries)) = cte_map.get("map") {
+                    for entry in entries {
+                        if let Some(k) = entry.get("key").and_then(|v| v.as_str()) {
+                            out.insert(k.to_lowercase());
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_cte_names(v, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_cte_names(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_table_refs(val: &serde_json::Value, out: &mut HashSet<String>) {
     match val {
         serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::String(tname)) = map.get("table_name") {
-                if !tname.is_empty() {
-                    out.insert(tname.clone());
+            // Only collect actual BASE_TABLE relation nodes (avoid matching column refs/aliases)
+            let is_base_table = map
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(|t| t == "BASE_TABLE")
+                .unwrap_or(false);
+            if is_base_table {
+                if let Some(serde_json::Value::String(tname)) = map.get("table_name") {
+                    if !tname.is_empty() {
+                        out.insert(tname.clone());
+                    }
                 }
             }
             for v in map.values() {
@@ -239,10 +389,11 @@ pub fn topological_sort_views(records: &[ViewRecord]) -> Vec<ViewRecord> {
 /// Apply a batch of `ViewRecord`s (full snapshot or incremental delta) to the local DuckDB instance.
 ///
 /// Guarantees:
-/// 1. Dependencies are created before dependents (topological sort + multi-pass fallback).
-/// 2. `CREATE OR REPLACE VIEW` is immediately followed by `COMMENT ON VIEW` & `COMMENT ON COLUMN`.
-/// 3. Per-view poison-pill quarantine: a broken view is recorded in `state.broken_views`, logged at
-///    `ERROR` level, and NEVER aborts reconciliation or marks `/ready` down.
+/// 1. Stale-record guard (P2-07): skips any record whose revision <= local confirmed `applied_view_revs`.
+/// 2. Progress-driven multi-pass loop (P1-04): resolves arbitrary-depth view dependency chains.
+/// 3. Strict local confirmation (P0-04): ONLY confirms `(view_name, rev)` in `state.applied_view_revs`
+///    after `CREATE OR REPLACE VIEW` + `COMMENT ON VIEW` + all `COMMENT ON COLUMN` (or `DROP VIEW`)
+///    succeed locally; failed views are quarantined (and NOT marked applied), failed drops stay unconfirmed.
 pub fn reconcile_records(
     conn: &Connection,
     records: &[ViewRecord],
@@ -253,6 +404,15 @@ pub fn reconcile_records(
     let mut active: Vec<ViewRecord> = Vec::new();
     let mut deleted: Vec<ViewRecord> = Vec::new();
     for rec in records {
+        // P2-07: Never regress a view if this replica already applied an equal or newer revision
+        let cur_applied = state
+            .applied_view_revs
+            .get(&rec.view_name)
+            .map(|v| *v)
+            .unwrap_or(0);
+        if rec.revision <= cur_applied {
+            continue;
+        }
         if rec.deleted {
             deleted.push(rec.clone());
         } else {
@@ -260,11 +420,12 @@ pub fn reconcile_records(
         }
     }
 
-    // 1. Apply active views in topological order with up to 3 passes for implicit dependency chains
+    // 1. Apply active views in topological order with progress-driven multi-pass loop (P1-04)
     let mut pending = topological_sort_views(&active);
     let mut last_errors: HashMap<String, String> = HashMap::new();
+    let max_passes = pending.len().max(4);
 
-    for pass in 0..3 {
+    for _pass in 0..max_passes {
         if pending.is_empty() {
             break;
         }
@@ -274,7 +435,7 @@ pub fn reconcile_records(
         for rec in pending {
             match apply_single_view(conn, &rec) {
                 Ok(()) => {
-                    state.broken_views.remove(&rec.view_name);
+                    state.confirm_applied(&rec.view_name, rec.revision);
                     last_errors.remove(&rec.view_name);
                     report.applied_views += 1;
                     progress += 1;
@@ -287,12 +448,12 @@ pub fn reconcile_records(
         }
 
         pending = next_pending;
-        if progress == 0 && pass > 0 {
+        if progress == 0 {
             break;
         }
     }
 
-    // Quarantine any views that still failed (poison-pill isolation)
+    // Quarantine any views that still failed WITHOUT marking them in applied_view_revs (P0-04)
     for rec in pending {
         let err = last_errors
             .remove(&rec.view_name)
@@ -301,25 +462,27 @@ pub fn reconcile_records(
             view = %rec.view_name,
             revision = rec.revision,
             error = %err,
-            "Quarantining broken view during catalog reconcile (cluster stays healthy)"
+            "Quarantining broken view during catalog reconcile (cluster stays healthy; will retry)"
         );
-        state.broken_views.insert(rec.view_name.clone(), err);
+        state.mark_quarantined(&rec.view_name, rec.revision, err);
     }
 
-    // 2. Drop deleted views in reverse order
+    // 2. Drop deleted views in reverse order; only confirm in applied_view_revs on Ok (P0-04)
     deleted.reverse();
     for rec in deleted {
         let drop_sql = format!("DROP VIEW IF EXISTS {}", quote_ident(&rec.view_name));
         match conn.execute_batch(&drop_sql) {
             Ok(()) => {
-                state.broken_views.remove(&rec.view_name);
+                state.confirm_applied(&rec.view_name, rec.revision);
                 report.dropped_views += 1;
             }
             Err(e) => {
-                tracing::warn!(
+                report.failed_drops += 1;
+                tracing::error!(
                     view = %rec.view_name,
+                    revision = rec.revision,
                     error = %e,
-                    "Failed to drop deleted view during reconcile"
+                    "Failed to drop deleted view during reconcile (left unconfirmed for retry)"
                 );
             }
         }
@@ -329,7 +492,8 @@ pub fn reconcile_records(
     report
 }
 
-/// Apply one view definition + its view comment + all column comments atomically.
+/// Apply one view definition + its view comment + all column comments strictly.
+/// Propagates comment failures so local confirmation never masks missing metadata (P0-04).
 fn apply_single_view(conn: &Connection, rec: &ViewRecord) -> Result<(), String> {
     let create_sql = ensure_create_or_replace_view(&rec.view_sql);
     conn.execute_batch(&create_sql)
@@ -339,27 +503,20 @@ fn apply_single_view(conn: &Connection, rec: &ViewRecord) -> Result<(), String> 
     if let Some(ref comment) = rec.view_comment {
         let escaped = escape_sql_literal(comment);
         let sql = format!("COMMENT ON VIEW {v_ident} IS '{escaped}'");
-        if let Err(e) = conn.execute_batch(&sql) {
-            tracing::warn!(
-                view = %rec.view_name,
-                error = %e,
-                "Failed to replay COMMENT ON VIEW"
-            );
-        }
+        conn.execute_batch(&sql)
+            .map_err(|e| format!("COMMENT ON VIEW '{}' failed: {e}", rec.view_name))?;
     }
 
     for (col_name, comment) in &rec.column_comments {
         let c_ident = quote_ident(col_name);
         let escaped = escape_sql_literal(comment);
         let sql = format!("COMMENT ON COLUMN {v_ident}.{c_ident} IS '{escaped}'");
-        if let Err(e) = conn.execute_batch(&sql) {
-            tracing::warn!(
-                view = %rec.view_name,
-                column = %col_name,
-                error = %e,
-                "Failed to replay COMMENT ON COLUMN"
-            );
-        }
+        conn.execute_batch(&sql).map_err(|e| {
+            format!(
+                "COMMENT ON COLUMN '{}'.'{}' failed: {e}",
+                rec.view_name, col_name
+            )
+        })?;
     }
 
     Ok(())
@@ -371,8 +528,82 @@ mod tests {
     use crate::engine::{Engine, EngineConfig};
 
     #[test]
+    fn test_p1_04_extract_dependencies_and_deep_reverse_chain() {
+        let engine = Engine::open(EngineConfig::default()).unwrap();
+        let conn = engine.open_dedicated_connection().unwrap();
+
+        let known: HashSet<String> = ["v_base", "v_cte_shadow", "v_mid"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // Real CREATE VIEW with CTE shadowing `v_cte_shadow` and real dependency on `v_base`
+        let ddl = "CREATE VIEW \"v_mid\" AS WITH v_cte_shadow AS (SELECT 1 AS x) SELECT a.id, c.x FROM v_base a, v_cte_shadow c";
+        let deps = extract_view_dependencies(&conn, "v_mid", ddl, &known);
+        assert_eq!(deps, vec!["v_base".to_string()]);
+
+        // 5-layer chain in REVERSE revision order (v5 rev=1 .. v1 rev=5) with empty depends_on
+        // must STILL succeed in a single reconcile via progress-driven multi-pass loop (P1-04)!
+        let chain = vec![
+            ViewRecord {
+                view_name: "v5".into(),
+                view_sql: "CREATE VIEW v5 AS SELECT * FROM v4".into(),
+                view_comment: None,
+                column_comments: BTreeMap::new(),
+                depends_on: vec![],
+                deleted: false,
+                revision: 1,
+            },
+            ViewRecord {
+                view_name: "v4".into(),
+                view_sql: "CREATE VIEW v4 AS SELECT * FROM v3".into(),
+                view_comment: None,
+                column_comments: BTreeMap::new(),
+                depends_on: vec![],
+                deleted: false,
+                revision: 2,
+            },
+            ViewRecord {
+                view_name: "v3".into(),
+                view_sql: "CREATE VIEW v3 AS SELECT * FROM v2".into(),
+                view_comment: None,
+                column_comments: BTreeMap::new(),
+                depends_on: vec![],
+                deleted: false,
+                revision: 3,
+            },
+            ViewRecord {
+                view_name: "v2".into(),
+                view_sql: "CREATE VIEW v2 AS SELECT * FROM v1".into(),
+                view_comment: None,
+                column_comments: BTreeMap::new(),
+                depends_on: vec![],
+                deleted: false,
+                revision: 4,
+            },
+            ViewRecord {
+                view_name: "v1".into(),
+                view_sql: "CREATE VIEW v1 AS SELECT 42 AS answer".into(),
+                view_comment: None,
+                column_comments: BTreeMap::new(),
+                depends_on: vec![],
+                deleted: false,
+                revision: 5,
+            },
+        ];
+
+        let state = CatalogState::new();
+        let report = reconcile_records(&conn, &chain, &state);
+        assert_eq!(report.applied_views, 5);
+        assert_eq!(report.broken_views, 0);
+        let ans: i32 = conn
+            .query_row("SELECT answer FROM v5", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ans, 42);
+    }
+
+    #[test]
     fn test_topological_sort_business_after_technical_view() {
-        // Chinese business view depends on ds_tech_view, even though alphabetically it would fail if reversed
         let biz = ViewRecord {
             view_name: "保单汇总视图".into(),
             view_sql: "CREATE VIEW \"保单汇总视图\" AS SELECT * FROM ds_tech_view".into(),
@@ -380,7 +611,7 @@ mod tests {
             column_comments: BTreeMap::from([("id".into(), "编号".into())]),
             depends_on: vec!["ds_tech_view".into()],
             deleted: false,
-            revision: 1, // deliberately earlier rev to test dep sorting
+            revision: 1,
         };
         let tech = ViewRecord {
             view_name: "ds_tech_view".into(),
@@ -409,8 +640,9 @@ mod tests {
         assert_eq!(report.applied_views, 2);
         assert_eq!(report.broken_views, 1);
         assert!(state.broken_views.contains_key("broken_view"));
+        // Quarantined view MUST NOT be in applied_view_revs (P0-04)
+        assert!(!state.applied_view_revs.contains_key("broken_view"));
 
-        // Verify business view works and comments survived
         let v: i32 = conn
             .query_row("SELECT id FROM \"保单汇总视图\"", [], |r| r.get(0))
             .unwrap();

@@ -11,8 +11,8 @@ use crate::error::FlightSqlError;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const MAX_INLINE_SQL_BYTES: usize = 64 * 1024;
-const MAGIC_V2: &[u8; 4] = b"FSQ2";
+pub const MAX_INLINE_SQL_BYTES: usize = 512 * 1024;
+const MAGIC_V3: &[u8; 4] = b"FSQ3";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
@@ -34,6 +34,9 @@ pub struct SignedHandlePayload {
     /// True if the prepared statement declares bind parameters (`?` / `$1`), so cross-pod
     /// stateless fallback returns retryable `UNAVAILABLE` instead of executing with 0 params.
     pub has_params: bool,
+    /// Monotonic parameter binding generation (incremented on every `DoPutPreparedStatementQuery`
+    /// so cross-pod A->B->A rebinds detect stale local params instead of executing old bindings).
+    pub param_gen: u64,
     pub sub: String,
     pub role: String,
     pub exp: u64,
@@ -44,11 +47,20 @@ impl SignedHandlePayload {
         let Some(ref gz) = self.sql_gz else {
             return Ok(None);
         };
-        let mut decoder = GzDecoder::new(gz.as_slice());
-        let mut sql = String::new();
-        decoder
-            .read_to_string(&mut sql)
+        // P2-13: Bound decompressed output to prevent gzip-bomb OOM
+        let decoder = GzDecoder::new(gz.as_slice());
+        let mut limited = decoder.take((MAX_INLINE_SQL_BYTES + 1) as u64);
+        let mut buf = Vec::new();
+        limited
+            .read_to_end(&mut buf)
             .map_err(|e| FlightSqlError::TicketInvalid(format!("Decompress SQL failed: {e}")))?;
+        if buf.len() > MAX_INLINE_SQL_BYTES {
+            return Err(FlightSqlError::TicketInvalid(format!(
+                "Decompressed SQL exceeds maximum size ({MAX_INLINE_SQL_BYTES} bytes)"
+            )));
+        }
+        let sql = String::from_utf8(buf)
+            .map_err(|e| FlightSqlError::TicketInvalid(format!("Invalid UTF-8 in SQL: {e}")))?;
         Ok(Some(sql))
     }
 }
@@ -77,12 +89,20 @@ impl TicketSigner {
         spool_key: Option<Vec<u8>>,
         txn_id: Option<Vec<u8>>,
         has_params: bool,
+        param_gen: u64,
         sub: &str,
         role: &str,
         ttl_secs: u64,
     ) -> Result<Vec<u8>, FlightSqlError> {
         let sql_gz = match sql {
-            Some(s) if s.len() <= MAX_INLINE_SQL_BYTES => {
+            Some(s) if s.len() > MAX_INLINE_SQL_BYTES => {
+                // P1-11: Fail fast instead of issuing an unconsumable handle without SQL payload
+                return Err(FlightSqlError::InvalidArgument(format!(
+                    "SQL statement length ({} bytes) exceeds maximum handle inline limit ({MAX_INLINE_SQL_BYTES} bytes)",
+                    s.len()
+                )));
+            }
+            Some(s) => {
                 let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
                 enc.write_all(s.as_bytes()).map_err(|e| {
                     FlightSqlError::Internal(format!("Compress SQL for ticket failed: {e}"))
@@ -91,7 +111,7 @@ impl TicketSigner {
                     FlightSqlError::Internal(format!("Finish gzip for ticket failed: {e}"))
                 })?)
             }
-            _ => None,
+            None => None,
         };
 
         let payload = SignedHandlePayload {
@@ -101,6 +121,7 @@ impl TicketSigner {
             spool_key,
             txn_id,
             has_params,
+            param_gen,
             sub: sub.to_string(),
             role: role.to_string(),
             exp: now_secs().saturating_add(ttl_secs.max(1)),
@@ -111,7 +132,7 @@ impl TicketSigner {
         let sig = hmac_sign(&payload_bytes, &self.current_key);
 
         let mut out = Vec::with_capacity(4 + 4 + payload_bytes.len() + 32);
-        out.extend_from_slice(MAGIC_V2);
+        out.extend_from_slice(MAGIC_V3);
         out.extend_from_slice(&(payload_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&payload_bytes);
         out.extend_from_slice(&sig);
@@ -119,7 +140,7 @@ impl TicketSigner {
     }
 
     pub fn verify_handle(&self, bytes: &[u8]) -> Result<SignedHandlePayload, FlightSqlError> {
-        if bytes.len() < 4 + 4 + 32 || &bytes[..4] != MAGIC_V2 {
+        if bytes.len() < 4 + 4 + 32 || &bytes[..4] != MAGIC_V3 {
             return Err(FlightSqlError::TicketInvalid(
                 "Malformed or unsigned handle".to_string(),
             ));
@@ -200,6 +221,7 @@ mod tests {
                 None,
                 None,
                 true,
+                2,
                 "root",
                 "admin",
                 60,
@@ -214,7 +236,25 @@ mod tests {
             Some("SELECT '四川' WHERE ? = 1")
         );
         assert!(p.has_params);
+        assert_eq!(p.param_gen, 2);
         assert_eq!(p.role, "admin");
+
+        // Oversized SQL rejected up front (P1-11)
+        let huge = "A".repeat(MAX_INLINE_SQL_BYTES + 1);
+        assert!(s1
+            .sign_handle(
+                id,
+                HandleKind::Statement,
+                Some(&huge),
+                None,
+                None,
+                false,
+                0,
+                "root",
+                "admin",
+                60
+            )
+            .is_err());
 
         // Tampering rejected
         let mut bad = raw.clone();

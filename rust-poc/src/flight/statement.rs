@@ -25,20 +25,25 @@ use tonic::{Request, Response, Status};
 use crate::engine::executor::{parse_grpc_timeout, ConnTarget, Executor};
 use crate::error::FlightSqlError;
 use crate::flight::metadata::DoGetStream;
-use crate::flight::ticket::{HandleKind, TicketSigner};
+use crate::flight::ticket::{HandleKind, SignedHandlePayload, TicketSigner};
 use crate::flight::transaction::TransactionManager;
 use crate::middleware::auth::AuthResult;
 use crate::middleware::metrics::ServerMetrics;
 use crate::run_mode::RunMode;
 
 const MAX_PREPARED_STATEMENTS: usize = 10_000;
+/// Maximum total memory for inbound bound parameter batches on a single RPC (P1-09).
+const MAX_PARAM_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct PreparedEntry {
     pub sql: String,
     pub dataset_schema: Arc<Schema>,
     pub bound_params: Option<Vec<RecordBatch>>,
+    pub param_gen: u64,
     pub transaction_id: Option<Vec<u8>>,
     pub spooled_key: Option<Vec<u8>>,
+    pub owner_sub: String,
+    pub owner_role: String,
     pub last_used: Instant,
 }
 
@@ -114,6 +119,26 @@ pub fn extract_auth<T>(req: &Request<T>) -> (String, String) {
     }
 }
 
+/// Centralized P0-02 authorization check for every signed handle / ticket.
+/// Verifies handle kind, caller subject (`sub`), and caller `role` BEFORE any local store,
+/// spool, transaction, or SQL execution access. Never elevates caller privileges from ticket payload.
+fn authorize_handle(
+    payload: &SignedHandlePayload,
+    req_sub: &str,
+    req_role: &str,
+    expected_kind: HandleKind,
+) -> Result<(), Status> {
+    if payload.kind != expected_kind {
+        return Err(Status::invalid_argument("Invalid handle kind for RPC"));
+    }
+    if payload.sub != req_sub || payload.role != req_role {
+        return Err(Status::permission_denied(
+            "Handle does not belong to current authenticated caller",
+        ));
+    }
+    Ok(())
+}
+
 pub fn schema_to_ipc_bytes(schema: &Schema) -> Result<bytes::Bytes, Status> {
     let options = IpcWriteOptions::default();
     let IpcMessage(bytes) = SchemaAsIpc::new(schema, &options)
@@ -153,11 +178,18 @@ async fn collect_flight_data_batches(
         stream.map_err(|e| FlightError::Tonic(Box::new(e))),
     );
     let mut batches = Vec::new();
+    let mut total_bytes: usize = 0;
     while let Some(batch) = decoder
         .try_next()
         .await
         .map_err(|e| Status::internal(format!("Decode parameter batch: {e}")))?
     {
+        total_bytes = total_bytes.saturating_add(batch.get_array_memory_size().max(64));
+        if total_bytes > MAX_PARAM_BATCH_BYTES {
+            return Err(Status::resource_exhausted(format!(
+                "Bound parameter payload exceeded limit ({MAX_PARAM_BATCH_BYTES} bytes)"
+            )));
+        }
         batches.push(batch);
     }
     Ok(batches)
@@ -166,9 +198,11 @@ async fn collect_flight_data_batches(
 fn resolve_target(
     txns: &TransactionManager,
     txn_id: Option<&[u8]>,
+    req_sub: &str,
+    req_role: &str,
 ) -> Result<ConnTarget, Status> {
     match txn_id {
-        Some(tid) if !tid.is_empty() => Ok(ConnTarget::Txn(txns.get(tid)?)),
+        Some(tid) if !tid.is_empty() => Ok(ConnTarget::Txn(txns.get(tid, req_sub, req_role)?)),
         _ => Ok(ConnTarget::Pooled),
     }
 }
@@ -185,10 +219,10 @@ pub async fn get_flight_info_statement(
     let (sub, role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
     let txn_id = query.transaction_id.as_ref().map(|b| b.to_vec());
-    let target = resolve_target(txns, txn_id.as_deref())?;
+    let target = resolve_target(txns, txn_id.as_deref(), &sub, &role)?;
 
     let prep = executor
-        .prepare_statement(&query.query, target, &role, client_timeout)
+        .prepare_statement(&query.query, target, &sub, &role, client_timeout)
         .await?;
 
     let handle_id = *uuid::Uuid::new_v4().as_bytes();
@@ -200,6 +234,7 @@ pub async fn get_flight_info_statement(
             prep.spooled_key,
             txn_id,
             false,
+            0,
             &sub,
             &role,
             3600,
@@ -231,19 +266,21 @@ pub async fn do_get_statement(
     ticket: TicketStatementQuery,
     request: Request<Ticket>,
 ) -> Result<Response<DoGetStream>, Status> {
-    let (_, req_role) = extract_auth(&request);
+    let (req_sub, req_role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
     let payload = signer
         .verify_handle(&ticket.statement_handle)
         .map_err(Status::from)?;
 
-    if payload.kind != HandleKind::Statement {
-        return Err(Status::invalid_argument("Invalid statement ticket kind"));
-    }
+    authorize_handle(&payload, &req_sub, &req_role, HandleKind::Statement)?;
 
     // Serve from bounded spool if prepared query was unpreparable (e.g. PIVOT)
     if let Some(ref sp_key) = payload.spool_key {
-        if let Some((schema, batches)) = executor.engine.spool.take(sp_key) {
+        if let Some((schema, batches)) = executor
+            .engine
+            .spool
+            .take_authorized(sp_key, &req_sub, &req_role)
+        {
             executor
                 .metrics
                 .spool_bytes
@@ -257,15 +294,10 @@ pub async fn do_get_statement(
         .map_err(Status::from)?
         .ok_or_else(|| Status::invalid_argument("Statement ticket missing SQL payload"))?;
 
-    let target = resolve_target(txns, payload.txn_id.as_deref())?;
-    let role = if req_role != "user" {
-        req_role
-    } else {
-        payload.role
-    };
+    let target = resolve_target(txns, payload.txn_id.as_deref(), &req_sub, &req_role)?;
 
     let (schema, batch_stream) = executor
-        .execute_stream(&sql, target, &[], &role, client_timeout)
+        .execute_stream(&sql, target, &[], &req_role, client_timeout)
         .await?;
 
     Ok(Response::new(encode_result_stream(schema, batch_stream)))
@@ -277,10 +309,10 @@ pub async fn do_put_statement_update(
     ticket: CommandStatementUpdate,
     request: Request<PeekableFlightDataStream>,
 ) -> Result<i64, Status> {
-    let (_, role) = extract_auth(&request);
+    let (sub, role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
     let txn_id = ticket.transaction_id.as_ref().map(|b| b.to_vec());
-    let target = resolve_target(txns, txn_id.as_deref())?;
+    let target = resolve_target(txns, txn_id.as_deref(), &sub, &role)?;
 
     executor
         .execute_update(&ticket.query, target, &[], &role, client_timeout)
@@ -306,18 +338,15 @@ pub async fn do_action_create_prepared_statement(
     let (sub, role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
     let txn_id = query.transaction_id.as_ref().map(|b| b.to_vec());
-    let target = resolve_target(txns, txn_id.as_deref())?;
+    let target = resolve_target(txns, txn_id.as_deref(), &sub, &role)?;
 
     // ZERO side effects: DDL/COMMENT/COPY/DML return empty dataset_schema and NEVER execute here!
     let prep = executor
-        .prepare_statement(&query.query, target, &role, client_timeout)
+        .prepare_statement(&query.query, target, &sub, &role, client_timeout)
         .await?;
 
     let id = *uuid::Uuid::new_v4().as_bytes();
     let has_params = !prep.parameter_schema.fields().is_empty();
-    // Idle TTL is enforced by PreparedStore (`last_used` refreshed on every access);
-    // HMAC handle signature carries a generous max lifetime (at least 24h) so actively-used
-    // prepared statements never fail with TicketExpired while still preventing indefinite replay.
     let handle_max_lifetime = prepared_store.ttl_secs().max(86_400);
     let signed_handle = signer
         .sign_handle(
@@ -327,6 +356,7 @@ pub async fn do_action_create_prepared_statement(
             prep.spooled_key.clone(),
             txn_id.clone(),
             has_params,
+            0,
             &sub,
             &role,
             handle_max_lifetime,
@@ -342,8 +372,11 @@ pub async fn do_action_create_prepared_statement(
             sql: query.query,
             dataset_schema: prep.dataset_schema,
             bound_params: None,
+            param_gen: 0,
             transaction_id: txn_id,
             spooled_key: prep.spooled_key,
+            owner_sub: sub,
+            owner_role: role,
             last_used: Instant::now(),
         },
     );
@@ -360,16 +393,25 @@ pub async fn do_action_close_prepared_statement(
     prepared_store: &PreparedStore,
     signer: &TicketSigner,
     query: ActionClosePreparedStatementRequest,
+    request: Request<Action>,
 ) -> Result<(), Status> {
-    if let Ok(payload) = signer.verify_handle(&query.prepared_statement_handle) {
-        if let Some(entry) = prepared_store.remove(&payload.id) {
-            if let Some(sp_key) = entry.spooled_key {
-                let _ = executor.engine.spool.take(&sp_key);
-                executor
-                    .metrics
-                    .spool_bytes
-                    .set(executor.engine.spool.total_bytes() as i64);
-            }
+    let (req_sub, req_role) = extract_auth(&request);
+    let payload = match signer.verify_handle(&query.prepared_statement_handle) {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
+    };
+    authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
+
+    if let Some(entry) = prepared_store.remove(&payload.id) {
+        if let Some(sp_key) = entry.spooled_key {
+            let _ = executor
+                .engine
+                .spool
+                .remove_authorized(&sp_key, &req_sub, &req_role);
+            executor
+                .metrics
+                .spool_bytes
+                .set(executor.engine.spool.total_bytes() as i64);
         }
     }
     Ok(())
@@ -383,20 +425,59 @@ pub async fn do_put_prepared_statement_query(
     query: CommandPreparedStatementQuery,
     request: Request<PeekableFlightDataStream>,
 ) -> Result<DoPutPreparedStatementResult, Status> {
-    let (_, role) = extract_auth(&request);
+    let (req_sub, req_role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
     let payload = signer
         .verify_handle(&query.prepared_statement_handle)
         .map_err(Status::from)?;
 
+    authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
+
     let batches = collect_flight_data_batches(request).await?;
+    let next_gen = payload.param_gen.saturating_add(1).max(1);
+    let sql_for_resign: String;
+    let txn_for_resign: Option<Vec<u8>>;
 
     if let Some(mut entry) = prepared_store.get_mut(&payload.id) {
+        if entry.owner_sub != req_sub || entry.owner_role != req_role {
+            return Err(Status::permission_denied(
+                "Prepared statement does not belong to current caller",
+            ));
+        }
         entry.bound_params = Some(batches);
+        entry.param_gen = entry.param_gen.max(payload.param_gen).saturating_add(1);
+        let assigned_gen = entry.param_gen;
+        sql_for_resign = entry.sql.clone();
+        txn_for_resign = entry.transaction_id.clone();
         // If user re-binds parameters on a previously spooled query, discard old spool
         if let Some(sp_key) = entry.spooled_key.take() {
-            let _ = executor.engine.spool.take(&sp_key);
+            let _ = executor
+                .engine
+                .spool
+                .remove_authorized(&sp_key, &req_sub, &req_role);
+            executor
+                .metrics
+                .spool_bytes
+                .set(executor.engine.spool.total_bytes() as i64);
         }
+        let handle_max_lifetime = prepared_store.ttl_secs().max(86_400);
+        let updated_handle = signer
+            .sign_handle(
+                payload.id,
+                HandleKind::Prepared,
+                Some(&sql_for_resign),
+                None,
+                txn_for_resign,
+                true,
+                assigned_gen,
+                &req_sub,
+                &req_role,
+                handle_max_lifetime,
+            )
+            .map_err(Status::from)?;
+        return Ok(DoPutPreparedStatementResult {
+            prepared_statement_handle: Some(updated_handle.into()),
+        });
     } else if executor.engine.config.run_mode == RunMode::MultiInstance
         && payload.txn_id.is_none()
     {
@@ -405,28 +486,46 @@ pub async fn do_put_prepared_statement_query(
             .decode_sql()
             .map_err(Status::from)?
             .ok_or_else(|| Status::not_found("Prepared statement not found on this replica"))?;
-        let target = resolve_target(txns, None)?;
+        let target = resolve_target(txns, None, &req_sub, &req_role)?;
         let prep = executor
-            .prepare_statement(&sql, target, &role, client_timeout)
+            .prepare_statement(&sql, target, &req_sub, &req_role, client_timeout)
             .await?;
+        sql_for_resign = sql.clone();
         prepared_store.insert(
             payload.id,
             PreparedEntry {
                 sql,
                 dataset_schema: prep.dataset_schema,
                 bound_params: Some(batches),
+                param_gen: next_gen,
                 transaction_id: None,
                 spooled_key: None,
+                owner_sub: req_sub.clone(),
+                owner_role: req_role.clone(),
                 last_used: Instant::now(),
             },
         );
+        let handle_max_lifetime = prepared_store.ttl_secs().max(86_400);
+        let updated_handle = signer
+            .sign_handle(
+                payload.id,
+                HandleKind::Prepared,
+                Some(&sql_for_resign),
+                None,
+                None,
+                true,
+                next_gen,
+                &req_sub,
+                &req_role,
+                handle_max_lifetime,
+            )
+            .map_err(Status::from)?;
+        return Ok(DoPutPreparedStatementResult {
+            prepared_statement_handle: Some(updated_handle.into()),
+        });
     } else {
         return Err(Status::not_found("Prepared statement not found or expired"));
     }
-
-    Ok(DoPutPreparedStatementResult {
-        prepared_statement_handle: None,
-    })
 }
 
 pub async fn get_flight_info_prepared_statement(
@@ -437,13 +536,25 @@ pub async fn get_flight_info_prepared_statement(
     query: CommandPreparedStatementQuery,
     request: Request<FlightDescriptor>,
 ) -> Result<Response<FlightInfo>, Status> {
-    let (_, role) = extract_auth(&request);
+    let (req_sub, req_role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
     let payload = signer
         .verify_handle(&query.prepared_statement_handle)
         .map_err(Status::from)?;
 
+    authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
+
     let schema = if let Some(entry) = prepared_store.get_mut(&payload.id) {
+        if entry.owner_sub != req_sub || entry.owner_role != req_role {
+            return Err(Status::permission_denied(
+                "Prepared statement does not belong to current caller",
+            ));
+        }
+        if payload.param_gen > 0 && entry.param_gen != payload.param_gen {
+            return Err(Status::unavailable(
+                "Prepared statement parameters were rebound on another replica; please re-bind and retry",
+            ));
+        }
         entry.dataset_schema.clone()
     } else if executor.engine.config.run_mode == RunMode::MultiInstance
         && payload.txn_id.is_none()
@@ -457,9 +568,9 @@ pub async fn get_flight_info_prepared_statement(
             .decode_sql()
             .map_err(Status::from)?
             .ok_or_else(|| Status::not_found("Prepared statement not found on this replica"))?;
-        let target = resolve_target(txns, None)?;
+        let target = resolve_target(txns, None, &req_sub, &req_role)?;
         let prep = executor
-            .prepare_statement(&sql, target, &role, client_timeout)
+            .prepare_statement(&sql, target, &req_sub, &req_role, client_timeout)
             .await?;
         let schema = prep.dataset_schema.clone();
         prepared_store.insert(
@@ -468,8 +579,11 @@ pub async fn get_flight_info_prepared_statement(
                 sql,
                 dataset_schema: prep.dataset_schema,
                 bound_params: None,
+                param_gen: payload.param_gen,
                 transaction_id: None,
                 spooled_key: prep.spooled_key,
+                owner_sub: req_sub.clone(),
+                owner_role: req_role.clone(),
                 last_used: Instant::now(),
             },
         );
@@ -504,15 +618,27 @@ pub async fn do_get_prepared_statement(
     query: CommandPreparedStatementQuery,
     request: Request<Ticket>,
 ) -> Result<Response<DoGetStream>, Status> {
-    let (_, req_role) = extract_auth(&request);
+    let (req_sub, req_role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
     let payload = signer
         .verify_handle(&query.prepared_statement_handle)
         .map_err(Status::from)?;
 
+    authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
+
     let (sql, params, txn_id, spooled_key) = if let Some(mut entry) =
         prepared_store.get_mut(&payload.id)
     {
+        if entry.owner_sub != req_sub || entry.owner_role != req_role {
+            return Err(Status::permission_denied(
+                "Prepared statement does not belong to current caller",
+            ));
+        }
+        if payload.param_gen > 0 && entry.param_gen != payload.param_gen {
+            return Err(Status::unavailable(
+                "Prepared statement parameters were rebound on another replica; please re-bind and retry",
+            ));
+        }
         (
             entry.sql.clone(),
             entry.bound_params.clone().unwrap_or_default(),
@@ -537,7 +663,11 @@ pub async fn do_get_prepared_statement(
     };
 
     if let Some(ref sp_key) = spooled_key {
-        if let Some((schema, batches)) = executor.engine.spool.take(sp_key) {
+        if let Some((schema, batches)) = executor
+            .engine
+            .spool
+            .take_authorized(sp_key, &req_sub, &req_role)
+        {
             executor
                 .metrics
                 .spool_bytes
@@ -546,15 +676,10 @@ pub async fn do_get_prepared_statement(
         }
     }
 
-    let target = resolve_target(txns, txn_id.as_deref())?;
-    let role = if req_role != "user" {
-        req_role
-    } else {
-        payload.role
-    };
+    let target = resolve_target(txns, txn_id.as_deref(), &req_sub, &req_role)?;
 
     let (schema, batch_stream) = executor
-        .execute_stream(&sql, target, &params, &role, client_timeout)
+        .execute_stream(&sql, target, &params, &req_role, client_timeout)
         .await?;
 
     Ok(Response::new(encode_result_stream(schema, batch_stream)))
@@ -568,15 +693,27 @@ pub async fn do_put_prepared_statement_update(
     query: CommandPreparedStatementUpdate,
     request: Request<PeekableFlightDataStream>,
 ) -> Result<i64, Status> {
-    let (_, req_role) = extract_auth(&request);
+    let (req_sub, req_role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
     let payload = signer
         .verify_handle(&query.prepared_statement_handle)
         .map_err(Status::from)?;
 
+    authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
+
     let batches = collect_flight_data_batches(request).await?;
 
     let (sql, txn_id, params) = if let Some(entry) = prepared_store.get_mut(&payload.id) {
+        if entry.owner_sub != req_sub || entry.owner_role != req_role {
+            return Err(Status::permission_denied(
+                "Prepared statement does not belong to current caller",
+            ));
+        }
+        if batches.is_empty() && payload.param_gen > 0 && entry.param_gen != payload.param_gen {
+            return Err(Status::unavailable(
+                "Prepared statement parameters were rebound on another replica; please re-bind and retry",
+            ));
+        }
         let p = if batches.is_empty() {
             entry.bound_params.clone().unwrap_or_default()
         } else {
@@ -600,17 +737,59 @@ pub async fn do_put_prepared_statement_update(
         return Err(Status::not_found("Prepared statement not found or expired"));
     };
 
-    let target = resolve_target(txns, txn_id.as_deref())?;
-    let role = if req_role != "user" {
-        req_role
-    } else {
-        payload.role
-    };
+    let target = resolve_target(txns, txn_id.as_deref(), &req_sub, &req_role)?;
 
     executor
-        .execute_update(&sql, target, &params, &role, client_timeout)
+        .execute_update(&sql, target, &params, &req_role, client_timeout)
         .await
 }
 
 #[allow(dead_code)]
 fn _keep(_: Option<Duration>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_p0_02_authorize_handle_blocks_cross_user_and_role_escalation() {
+        let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+        let id = *uuid::Uuid::new_v4().as_bytes();
+        let admin_handle = signer
+            .sign_handle(
+                id,
+                HandleKind::Statement,
+                Some("CREATE VIEW v AS SELECT 1"),
+                None,
+                None,
+                false,
+                0,
+                "admin_user",
+                "admin",
+                60,
+            )
+            .unwrap();
+        let payload = signer.verify_handle(&admin_handle).unwrap();
+
+        // Owner with matching role + kind succeeds
+        assert!(authorize_handle(&payload, "admin_user", "admin", HandleKind::Statement).is_ok());
+
+        // Normal user replaying admin handle MUST fail with PERMISSION_DENIED
+        let err = authorize_handle(&payload, "normal_user", "user", HandleKind::Statement)
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // Same subject with downgraded role MUST fail with PERMISSION_DENIED
+        let err = authorize_handle(&payload, "admin_user", "user", HandleKind::Statement)
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // Wrong handle kind MUST fail with INVALID_ARGUMENT
+        let err = authorize_handle(&payload, "admin_user", "admin", HandleKind::Prepared)
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+}

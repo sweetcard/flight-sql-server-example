@@ -6,7 +6,9 @@ use std::sync::Arc;
 use arrow::ffi::FFI_ArrowSchema;
 use arrow_schema::{DataType, Field, Schema};
 
-use crate::engine::classify::{c_stmt_type_is_query, SqlClassification, StatementKind};
+use crate::engine::classify::{
+    c_stmt_type_is_query, c_stmt_type_is_strictly_readonly, SqlClassification, StatementKind,
+};
 use crate::engine::{quote_ident, RawConn};
 
 /// Result of zero-side-effect C API statement introspection.
@@ -64,6 +66,7 @@ pub fn introspect_prepared_schemas(
     raw_conn: &RawConn,
     sql: &str,
     cls: &SqlClassification,
+    enforce_readonly_native: bool,
 ) -> Result<IntrospectedSchema, String> {
     let c_sql = CString::new(sql).map_err(|e| format!("SQL contains NUL byte: {e}"))?;
 
@@ -84,6 +87,36 @@ pub fn introspect_prepared_schemas(
             }
         };
         return Err(err_msg);
+    }
+
+    // P0-01 defense-in-depth: When read-only/non-admin native enforcement is active,
+    // verify statements 1..stmt_count here (statement 0 is prepared once in Step 2 because
+    // DuckDB's `duckdb_prepare_extracted_statement` moves the AST out of `extracted_ptr[idx]`).
+    if enforce_readonly_native && stmt_count > 1 {
+        for idx in 1..stmt_count {
+            let mut chk_prep: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
+            let st = unsafe {
+                libduckdb_sys::duckdb_prepare_extracted_statement(
+                    raw_conn.as_ptr(),
+                    extracted_ptr,
+                    idx,
+                    &mut chk_prep,
+                )
+            };
+            let _chk_guard = PreparedGuard(chk_prep);
+            if st == libduckdb_sys::DuckDBSuccess && !chk_prep.is_null() {
+                let c_type = unsafe { libduckdb_sys::duckdb_prepared_statement_type(chk_prep) };
+                let is_safe_pragma = c_type
+                    == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_PRAGMA
+                    && cls.statements.get(idx as usize) == Some(&StatementKind::Query);
+                if !c_stmt_type_is_strictly_readonly(c_type) && !is_safe_pragma {
+                    return Err(
+                        "PERMISSION_DENIED: Non-read-only SQL statement rejected by native parser"
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
 
     // For DDL / COMMENT / COPY TO / SECRET / SET / TRANSACTION, never rely on dataset_schema
@@ -142,6 +175,19 @@ pub fn introspect_prepared_schemas(
     }
 
     let c_stmt_type = unsafe { libduckdb_sys::duckdb_prepared_statement_type(prepared_ptr) };
+
+    // P0-01 defense-in-depth for statement 0 using the already-prepared handle
+    if enforce_readonly_native {
+        let is_safe_pragma = c_stmt_type
+            == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_PRAGMA
+            && cls.statements.first() == Some(&StatementKind::Query);
+        if !c_stmt_type_is_strictly_readonly(c_stmt_type) && !is_safe_pragma {
+            return Err(
+                "PERMISSION_DENIED: Non-read-only SQL statement rejected by native parser"
+                    .to_string(),
+            );
+        }
+    }
 
     // Obtain DuckDB's connection Arrow options (includes TimeZone & arrow_output_version='1.0')
     let mut arrow_opts_ptr: libduckdb_sys::duckdb_arrow_options = ptr::null_mut();
@@ -316,7 +362,7 @@ pub fn introspect_table_schema(
 
     let sql = format!("SELECT * FROM {qualified} LIMIT 0");
     let cls = crate::engine::classify::classify_sql(&sql);
-    let info = introspect_prepared_schemas(raw_conn, &sql, &cls)?;
+    let info = introspect_prepared_schemas(raw_conn, &sql, &cls, true)?;
     Ok(info.dataset_schema)
 }
 
@@ -336,7 +382,7 @@ mod tests {
 
         let sql = "SELECT CURRENT_TIMESTAMP::TIMESTAMPTZ AS ts, [1,2,3] AS arr, {'a': 1, 'b': 'x'} AS st, MAP {'k': 10} AS mp, 12.34::DECIMAL(10,2) AS dec_v";
         let cls = classify_sql(sql);
-        let res = introspect_prepared_schemas(&raw, sql, &cls).unwrap();
+        let res = introspect_prepared_schemas(&raw, sql, &cls, true).unwrap();
 
         assert_eq!(res.dataset_schema.fields().len(), 5);
         // Must match DuckDB's actual Arrow output (Asia/Shanghai or UTC matching session setting, NOT hardcoded mismatch)
@@ -354,7 +400,7 @@ mod tests {
 
         let sql = "CREATE TABLE should_not_exist (id INT)";
         let cls = classify_sql(sql);
-        let res = introspect_prepared_schemas(&raw, sql, &cls).unwrap();
+        let res = introspect_prepared_schemas(&raw, sql, &cls, false).unwrap();
         assert!(res.dataset_schema.fields().is_empty());
 
         let conn = engine.open_dedicated_connection().unwrap();
@@ -368,7 +414,18 @@ mod tests {
 
         let sql = "SELECT 42::VARIANT AS v";
         let cls = classify_sql(sql);
-        let err = introspect_prepared_schemas(&raw, sql, &cls).err().unwrap();
+        let err = introspect_prepared_schemas(&raw, sql, &cls, true).err().unwrap();
         assert!(err.contains("VARIANT") && err.contains("CAST"));
+    }
+
+    #[test]
+    fn test_p0_01_native_readonly_blocks_multi_statement_smuggle() {
+        let engine = Engine::open(EngineConfig::default()).unwrap();
+        let raw = engine.open_raw_connection().unwrap();
+
+        let sql = "SELECT 1; CREATE VIEW smuggled AS SELECT 1";
+        let cls = classify_sql(sql);
+        let err = introspect_prepared_schemas(&raw, sql, &cls, true).err().unwrap();
+        assert!(err.contains("PERMISSION_DENIED"), "unexpected error: {err}");
     }
 }

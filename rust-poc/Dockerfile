@@ -7,17 +7,17 @@ FROM rust:bookworm AS builder
 
 WORKDIR /app
 
-# Cache dependency compilation: copy only Cargo.toml first
-COPY rust-poc/Cargo.toml ./
+# Cache dependency compilation: copy Cargo.toml + Cargo.lock first (P1-14)
+COPY rust-poc/Cargo.toml rust-poc/Cargo.lock ./
 RUN mkdir -p src && \
     echo 'fn main() {}' > src/main.rs && \
-    cargo build --release --bin flight_sql_server 2>/dev/null || true && \
+    cargo build --locked --release --bin flight_sql_server 2>/dev/null || true && \
     rm -rf src
 
-# Copy actual source and build (remove stale binary from dep cache)
+# Copy actual source and build with --locked (remove stale binary from dep cache)
 COPY rust-poc/src/ src/
 RUN rm -f target/release/flight_sql_server target/release/deps/flight_sql_* && \
-    cargo build --release --bin flight_sql_server
+    cargo build --locked --release --bin flight_sql_server
 
 # ---- Stage 2: Runtime ----
 FROM debian:bookworm-slim
@@ -73,4 +73,4 @@ USER flight
 RUN /usr/local/bin/flight_sql_server --self-test --duckdb-sandbox=true
 
 ENTRYPOINT ["/opt/flight_sql/docker-entrypoint.sh"]
-CMD ["-D", ""]
+CMD []

@@ -60,7 +60,10 @@ impl DuckDBFlightSqlServer {
 
         let txns = Arc::new(TransactionManager::new(txn_ttl, metrics.clone()));
         let prepared = Arc::new(PreparedStore::new(ps_ttl, metrics.clone()));
-        let sql_info = build_sql_info(executor.engine.config.readonly);
+        let sql_info = build_sql_info(
+            executor.engine.config.readonly,
+            executor.engine.config.run_mode,
+        );
 
         // Background TTL cleanup loop for idle transactions, prepared statements, and result spool
         {
@@ -310,10 +313,16 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_action_close_prepared_statement(
         &self,
         query: ActionClosePreparedStatementRequest,
-        _request: Request<Action>,
+        request: Request<Action>,
     ) -> Result<(), Status> {
-        statement::do_action_close_prepared_statement(&self.executor, &self.prepared, &self.signer, query)
-            .await
+        statement::do_action_close_prepared_statement(
+            &self.executor,
+            &self.prepared,
+            &self.signer,
+            query,
+            request,
+        )
+        .await
     }
 
     async fn get_flight_info_prepared_statement(
@@ -385,9 +394,13 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_action_begin_transaction(
         &self,
         _query: ActionBeginTransactionRequest,
-        _request: Request<Action>,
+        request: Request<Action>,
     ) -> Result<ActionBeginTransactionResult, Status> {
-        let txn_id = self.txns.begin(self.executor.engine.clone()).await?;
+        let (sub, role) = statement::extract_auth(&request);
+        let txn_id = self
+            .txns
+            .begin(self.executor.engine.clone(), &sub, &role)
+            .await?;
         Ok(ActionBeginTransactionResult {
             transaction_id: txn_id.into(),
         })
@@ -396,15 +409,18 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_action_end_transaction(
         &self,
         query: ActionEndTransactionRequest,
-        _request: Request<Action>,
+        request: Request<Action>,
     ) -> Result<(), Status> {
+        let (sub, role) = statement::extract_auth(&request);
         let action = EndTransaction::try_from(query.action).unwrap_or(EndTransaction::Unspecified);
         let commit = match action {
             EndTransaction::Commit => true,
             EndTransaction::Rollback => false,
             _ => return Err(Status::invalid_argument("Unknown transaction action")),
         };
-        self.txns.end(&query.transaction_id, commit).await
+        self.txns
+            .end(&query.transaction_id, commit, &sub, &role)
+            .await
     }
 
     async fn do_action_fallback(

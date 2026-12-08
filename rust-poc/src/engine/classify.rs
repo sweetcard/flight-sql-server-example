@@ -1,10 +1,10 @@
 use crate::error::FlightSqlError;
 use crate::run_mode::RunMode;
 
-/// High-level semantic category of a SQL statement.
+/// High-level semantic category of a single SQL statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatementKind {
-    /// Read-only query returning a result set (SELECT, WITH, VALUES, TABLE, FROM, PIVOT, UNPIVOT, EXPLAIN, DESCRIBE, SHOW, SUMMARIZE, PRAGMA, CALL).
+    /// Proven read-only query returning a result set (SELECT, read-only WITH, VALUES, TABLE, FROM, PIVOT, UNPIVOT, EXPLAIN, DESCRIBE, SHOW, SUMMARIZE, safe metadata PRAGMA).
     Query,
     /// Shared catalog metadata DDL synchronized across cluster replicas:
     /// CREATE/DROP/ALTER VIEW, COMMENT ON VIEW, COMMENT ON COLUMN.
@@ -13,7 +13,7 @@ pub enum StatementKind {
     TempDdl,
     /// Local physical table / schema / macro / attach DDL (forbidden in multi-instance stateless mode).
     PhysicalTableDdl,
-    /// DML statements (INSERT, UPDATE, DELETE, MERGE).
+    /// DML statements (INSERT, UPDATE, DELETE, MERGE, writable WITH ... INSERT/UPDATE/DELETE).
     Dml,
     /// COPY ... TO ... export (e.g. DataEase COPY TO s3://).
     CopyTo,
@@ -21,15 +21,20 @@ pub enum StatementKind {
     SecretDdl,
     /// Session settings (SET, RESET, USE).
     SessionSet,
-    /// Explicit transaction control (BEGIN, COMMIT, ROLLBACK).
+    /// Explicit SQL transaction control (BEGIN, COMMIT, ROLLBACK, START TRANSACTION).
     Transaction,
-    /// Other statements (CHECKPOINT, VACUUM, LOAD, etc.).
+    /// Potentially side-effecting PRAGMA or CALL procedures.
+    PragmaOrCall,
+    /// Unknown / other statements (CHECKPOINT, VACUUM, LOAD, INSTALL, EXPORT/IMPORT DATABASE, etc.) — default-deny for restricted callers.
     Other,
 }
 
 #[derive(Debug, Clone)]
 pub struct SqlClassification {
+    /// Classification of the leading statement (drives primary routing).
     pub kind: StatementKind,
+    /// Per-statement classifications across ALL statements in the batch (closes P0-01 multi-statement bypass).
+    pub statements: Vec<StatementKind>,
     pub statement_count: usize,
     pub is_write: bool,
     pub is_dirty_session: bool,
@@ -38,23 +43,57 @@ pub struct SqlClassification {
     pub is_read_only_unpreparable_candidate: bool,
 }
 
-/// Classify a SQL string using a comment/literal-aware lexical scanner (never rejects valid DuckDB SQL).
-pub fn classify_sql(sql: &str) -> SqlClassification {
-    let statements = split_sql_statements(sql);
-    let statement_count = statements.len().max(1);
-    let first = statements.first().map(|s| s.as_str()).unwrap_or(sql);
-    let tokens = leading_keywords(first, 6);
-    let has_returning = contains_top_level_keyword(first, "RETURNING");
+/// Read-only metadata PRAGMAs safe to allow as `Query` even in readonly / non-admin mode.
+const SAFE_READONLY_PRAGMAS: &[&str] = &[
+    "VERSION",
+    "TABLE_INFO",
+    "DATABASE_LIST",
+    "SHOW_TABLES",
+    "SHOW_TABLES_EXPANDED",
+    "DATABASE_SIZE",
+    "STORAGE_INFO",
+    "COLLATIONS",
+    "FUNCTIONS",
+    "METADATA_INFO",
+    "PLATFORM",
+    "USER_AGENT",
+];
+
+fn classify_single_statement(stmt: &str) -> (StatementKind, bool, bool) {
+    let tokens = leading_keywords(stmt, 6);
+    let has_returning = contains_top_level_keyword(stmt, "RETURNING");
 
     let t0 = tokens.first().map(|s| s.as_str()).unwrap_or("");
     let t1 = tokens.get(1).map(|s| s.as_str()).unwrap_or("");
     let t2 = tokens.get(2).map(|s| s.as_str()).unwrap_or("");
-    let t3 = tokens.get(3).map(|s| s.as_str()).unwrap_or("");
-    let t4 = tokens.get(4).map(|s| s.as_str()).unwrap_or("");
 
     let kind = match t0 {
-        "SELECT" | "WITH" | "VALUES" | "TABLE" | "FROM" | "EXPLAIN" | "DESCRIBE" | "DESC"
-        | "SHOW" | "SUMMARIZE" | "PIVOT" | "UNPIVOT" | "PRAGMA" | "CALL" => StatementKind::Query,
+        "SELECT" | "VALUES" | "TABLE" | "FROM" | "EXPLAIN" | "DESCRIBE" | "DESC" | "SHOW"
+        | "SUMMARIZE" | "PIVOT" | "UNPIVOT" => StatementKind::Query,
+
+        // Writable CTEs (e.g. `WITH cte AS (...) INSERT/UPDATE/DELETE/MERGE ...`) MUST be classified as Dml!
+        "WITH" => {
+            if contains_top_level_keyword(stmt, "INSERT")
+                || contains_top_level_keyword(stmt, "UPDATE")
+                || contains_top_level_keyword(stmt, "DELETE")
+                || contains_top_level_keyword(stmt, "MERGE")
+                || contains_top_level_keyword(stmt, "COPY")
+            {
+                StatementKind::Dml
+            } else {
+                StatementKind::Query
+            }
+        }
+
+        "PRAGMA" => {
+            if SAFE_READONLY_PRAGMAS.contains(&t1) && !stmt.contains('=') {
+                StatementKind::Query
+            } else {
+                StatementKind::PragmaOrCall
+            }
+        }
+
+        "CALL" => StatementKind::PragmaOrCall,
 
         "COMMENT" if t1 == "ON" => {
             if t2 == "VIEW" || t2 == "COLUMN" {
@@ -71,17 +110,14 @@ pub fn classify_sql(sql: &str) -> SqlClassification {
                 idx = 3;
             }
             let mut is_temp = false;
-            let mut is_persistent = false;
             if let Some(tok) = tokens.get(idx).map(|s| s.as_str()) {
                 if tok == "TEMP" || tok == "TEMPORARY" {
                     is_temp = true;
                     idx += 1;
                 } else if tok == "PERSISTENT" {
-                    is_persistent = true;
                     idx += 1;
                 }
             }
-            let _ = is_persistent;
             match tokens.get(idx).map(|s| s.as_str()).unwrap_or("") {
                 "VIEW" => {
                     if is_temp {
@@ -98,12 +134,21 @@ pub fn classify_sql(sql: &str) -> SqlClassification {
 
         "DROP" => {
             let mut idx = 1;
+            let mut is_temp = false;
             if t1 == "TEMP" || t1 == "TEMPORARY" {
+                is_temp = true;
                 idx = 2;
             }
             match tokens.get(idx).map(|s| s.as_str()).unwrap_or("") {
-                "VIEW" => StatementKind::CatalogDdl,
+                "VIEW" => {
+                    if is_temp {
+                        StatementKind::TempDdl
+                    } else {
+                        StatementKind::CatalogDdl
+                    }
+                }
                 "SECRET" => StatementKind::SecretDdl,
+                "TABLE" if is_temp => StatementKind::TempDdl,
                 _ => StatementKind::PhysicalTableDdl,
             }
         }
@@ -118,10 +163,9 @@ pub fn classify_sql(sql: &str) -> SqlClassification {
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" => StatementKind::Dml,
 
         "COPY" => {
-            if contains_top_level_keyword(first, "TO") && !contains_top_level_keyword(first, "FROM")
-            {
+            if contains_top_level_keyword(stmt, "TO") && !contains_top_level_keyword(stmt, "FROM") {
                 StatementKind::CopyTo
-            } else if t1 == "(" || contains_top_level_keyword(first, "TO") {
+            } else if t1 == "(" || contains_top_level_keyword(stmt, "TO") {
                 StatementKind::CopyTo
             } else {
                 StatementKind::Dml
@@ -133,37 +177,71 @@ pub fn classify_sql(sql: &str) -> SqlClassification {
         "BEGIN" | "COMMIT" | "ROLLBACK" | "ABORT" => StatementKind::Transaction,
         "START" if t1 == "TRANSACTION" => StatementKind::Transaction,
 
-        _ => {
-            let _ = (t3, t4);
-            StatementKind::Other
-        }
+        _ => StatementKind::Other,
     };
 
-    let is_write = matches!(
-        kind,
-        StatementKind::CatalogDdl
-            | StatementKind::TempDdl
-            | StatementKind::PhysicalTableDdl
-            | StatementKind::Dml
-            | StatementKind::CopyTo
-            | StatementKind::SecretDdl
-    );
-
-    let is_dirty_session = matches!(kind, StatementKind::SessionSet | StatementKind::TempDdl);
-    let is_copy_to = kind == StatementKind::CopyTo;
     let is_read_only_unpreparable_candidate = matches!(
         t0,
-        "PIVOT" | "UNPIVOT" | "SUMMARIZE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "CALL" | "PRAGMA"
-    );
+        "PIVOT" | "UNPIVOT" | "SUMMARIZE" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN"
+    ) && kind == StatementKind::Query;
+
+    (kind, has_returning, is_read_only_unpreparable_candidate)
+}
+
+fn kind_is_write(kind: StatementKind) -> bool {
+    !matches!(kind, StatementKind::Query)
+}
+
+/// Classify a SQL string across ALL statements (comment/literal-aware lexical scanner).
+pub fn classify_sql(sql: &str) -> SqlClassification {
+    let raw_stmts = split_sql_statements(sql);
+    let stmts: Vec<&str> = if raw_stmts.is_empty() {
+        vec![sql]
+    } else {
+        raw_stmts.iter().map(|s| s.as_str()).collect()
+    };
+
+    let mut kinds = Vec::with_capacity(stmts.len());
+    let mut any_write = false;
+    let mut any_dirty_session = false;
+    let mut first_has_returning = false;
+    let mut first_unprep = false;
+
+    for (i, seg) in stmts.iter().enumerate() {
+        let (k, has_ret, unprep) = classify_single_statement(seg);
+        if i == 0 {
+            first_has_returning = has_ret;
+            first_unprep = unprep;
+        }
+        if kind_is_write(k) {
+            any_write = true;
+        }
+        if matches!(
+            k,
+            StatementKind::SessionSet
+                | StatementKind::TempDdl
+                | StatementKind::Transaction
+                | StatementKind::PragmaOrCall
+                | StatementKind::Other
+        ) {
+            any_dirty_session = true;
+        }
+        kinds.push(k);
+    }
+
+    let first_kind = kinds.first().copied().unwrap_or(StatementKind::Other);
+    let statement_count = kinds.len();
+    let is_copy_to = kinds.contains(&StatementKind::CopyTo);
 
     SqlClassification {
-        kind,
+        kind: first_kind,
+        statements: kinds,
         statement_count,
-        is_write,
-        is_dirty_session,
-        has_returning,
+        is_write: any_write,
+        is_dirty_session: any_dirty_session,
+        has_returning: first_has_returning,
         is_copy_to,
-        is_read_only_unpreparable_candidate,
+        is_read_only_unpreparable_candidate: first_unprep && statement_count == 1,
     }
 }
 
@@ -182,7 +260,20 @@ pub fn c_stmt_type_is_query(stmt_type: libduckdb_sys::duckdb_statement_type) -> 
     )
 }
 
-/// Enforce runtime access policies (readonly, admin role separation, multi-instance guardrails).
+/// Strict DuckDB C API read-only query check (excludes side-effecting PRAGMA/CALL/MULTI/DML/DDL/SET).
+#[allow(non_upper_case_globals)]
+pub fn c_stmt_type_is_strictly_readonly(stmt_type: libduckdb_sys::duckdb_statement_type) -> bool {
+    use libduckdb_sys::*;
+    matches!(
+        stmt_type,
+        duckdb_statement_type_DUCKDB_STATEMENT_TYPE_SELECT
+            | duckdb_statement_type_DUCKDB_STATEMENT_TYPE_EXPLAIN
+            | duckdb_statement_type_DUCKDB_STATEMENT_TYPE_RELATION
+            | duckdb_statement_type_DUCKDB_STATEMENT_TYPE_LOGICAL_PLAN
+    )
+}
+
+/// Enforce runtime access policies across EVERY statement in the batch (closes P0-01 & P0-06).
 pub fn check_policy(
     cls: &SqlClassification,
     readonly: bool,
@@ -191,43 +282,57 @@ pub fn check_policy(
     has_admin_password: bool,
     in_txn: bool,
 ) -> Result<(), FlightSqlError> {
-    if readonly && cls.is_write {
-        return Err(FlightSqlError::PermissionDenied(
-            "Server is in read-only mode: write operations are not permitted".to_string(),
+    let any_catalog_ddl = cls.statements.contains(&StatementKind::CatalogDdl);
+
+    for &stmt_kind in &cls.statements {
+        // P0-06: Forbid ad-hoc SQL transaction control on pooled connections (must use Flight Transaction API)
+        if !in_txn && stmt_kind == StatementKind::Transaction {
+            return Err(FlightSqlError::InvalidArgument(
+                "Explicit SQL transaction control (BEGIN/COMMIT/ROLLBACK) is not allowed on pooled connections; use Flight SQL BeginTransaction/EndTransaction API".to_string(),
+            ));
+        }
+
+        // P0-01: Read-only mode permits ONLY proven read-only queries (blocks writes, PRAGMA/CALL, SET, Other)
+        if readonly && stmt_kind != StatementKind::Query {
+            return Err(FlightSqlError::PermissionDenied(
+                "Server is in read-only mode: non-query operations are not permitted".to_string(),
+            ));
+        }
+
+        // P0-01: Admin role separation applies to EVERY statement in the batch (default-deny for unknown/PRAGMA/CALL)
+        if has_admin_password && role != "admin" {
+            if !matches!(stmt_kind, StatementKind::Query | StatementKind::TempDdl) {
+                return Err(FlightSqlError::PermissionDenied(
+                    "Admin privileges required for DDL/DML/COPY/SECRET/PRAGMA/SET operations"
+                        .to_string(),
+                ));
+            }
+        }
+
+        // P0-01: Stateless multi-instance guardrails apply to EVERY statement in the batch
+        if run_mode == RunMode::MultiInstance {
+            if matches!(
+                stmt_kind,
+                StatementKind::PhysicalTableDdl | StatementKind::Other
+            ) {
+                return Err(FlightSqlError::PermissionDenied(
+                    "Local physical tables and unsupported admin statements are disabled in stateless multi-instance mode; use CREATE VIEW on external storage or CREATE TEMP TABLE".to_string(),
+                ));
+            }
+            if stmt_kind == StatementKind::CatalogDdl && in_txn {
+                return Err(FlightSqlError::InvalidArgument(
+                    "Catalog view/comment DDL cannot run inside an explicit transaction in multi-instance mode".to_string(),
+                ));
+            }
+        }
+    }
+
+    // P0-01: In multi-instance mode, disallow multi-statement batches that contain ANY CatalogDdl
+    // or mix writes with queries (prevents `SELECT 1; CREATE VIEW ...` bypassing CatalogCoordinator).
+    if run_mode == RunMode::MultiInstance && cls.statement_count > 1 && (any_catalog_ddl || cls.is_write) {
+        return Err(FlightSqlError::InvalidArgument(
+            "Multi-statement DDL/write batches are not supported in multi-instance mode; submit one statement per request".to_string(),
         ));
-    }
-
-    if has_admin_password && role != "admin" {
-        if matches!(
-            cls.kind,
-            StatementKind::CatalogDdl
-                | StatementKind::PhysicalTableDdl
-                | StatementKind::Dml
-                | StatementKind::CopyTo
-                | StatementKind::SecretDdl
-        ) {
-            return Err(FlightSqlError::PermissionDenied(
-                "Admin privileges required for DDL/DML/COPY/SECRET operations".to_string(),
-            ));
-        }
-    }
-
-    if run_mode == RunMode::MultiInstance {
-        if cls.kind == StatementKind::PhysicalTableDdl {
-            return Err(FlightSqlError::PermissionDenied(
-                "Local physical tables are disabled in stateless multi-instance mode; use CREATE VIEW on external storage or CREATE TEMP TABLE".to_string(),
-            ));
-        }
-        if cls.kind == StatementKind::CatalogDdl && in_txn {
-            return Err(FlightSqlError::InvalidArgument(
-                "Catalog view/comment DDL cannot run inside an explicit transaction in multi-instance mode".to_string(),
-            ));
-        }
-        if cls.statement_count > 1 && cls.kind == StatementKind::CatalogDdl {
-            return Err(FlightSqlError::InvalidArgument(
-                "Multi-statement Catalog DDL batches are not supported in multi-instance mode; submit one DDL statement per request".to_string(),
-            ));
-        }
     }
 
     Ok(())
@@ -357,14 +462,12 @@ pub fn leading_keywords(sql: &str, max_tokens: usize) -> Vec<String> {
     let mut tokens = Vec::with_capacity(max_tokens);
 
     while i < len && tokens.len() < max_tokens {
-        // Skip whitespace
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= len {
             break;
         }
-        // Skip -- comments
         if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             i += 2;
             while i < len && bytes[i] != b'\n' {
@@ -372,7 +475,6 @@ pub fn leading_keywords(sql: &str, max_tokens: usize) -> Vec<String> {
             }
             continue;
         }
-        // Skip /* */ comments
         if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
             let mut depth = 1usize;
@@ -389,7 +491,6 @@ pub fn leading_keywords(sql: &str, max_tokens: usize) -> Vec<String> {
             }
             continue;
         }
-        // Word token
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -416,7 +517,6 @@ pub fn leading_keywords(sql: &str, max_tokens: usize) -> Vec<String> {
             }
             tokens.push(sql[start..i].to_string());
         } else {
-            // Any other punctuation (e.g. number, dot)
             tokens.push((bytes[i] as char).to_string());
             i += 1;
         }
@@ -540,6 +640,56 @@ mod tests {
 
         let c = classify_sql("CREATE TABLE phys (id INT)");
         assert_eq!(c.kind, StatementKind::PhysicalTableDdl);
+    }
+
+    #[test]
+    fn test_p0_01_multi_statement_and_writable_cte_blocked() {
+        // Multi-statement smuggling write after SELECT 1 MUST be blocked
+        let smuggle_drop = classify_sql("SELECT 1; DROP VIEW important_view");
+        assert!(smuggle_drop.is_write);
+        assert!(check_policy(&smuggle_drop, true, RunMode::SingleNode, "user", false, false).is_err());
+        assert!(check_policy(&smuggle_drop, false, RunMode::SingleNode, "user", true, false).is_err());
+        assert!(check_policy(&smuggle_drop, false, RunMode::MultiInstance, "admin", true, false).is_err());
+
+        let smuggle_tbl = classify_sql("SELECT 1; CREATE TABLE illegal_local (a INT)");
+        assert!(check_policy(&smuggle_tbl, false, RunMode::MultiInstance, "admin", true, false).is_err());
+
+        // Writable CTE MUST be classified as Dml and blocked in readonly / non-admin
+        let wcte = classify_sql("WITH x AS (SELECT 1 AS a) INSERT INTO t SELECT * FROM x");
+        assert_eq!(wcte.kind, StatementKind::Dml);
+        assert!(check_policy(&wcte, true, RunMode::SingleNode, "user", false, false).is_err());
+        assert!(check_policy(&wcte, false, RunMode::SingleNode, "user", true, false).is_err());
+
+        // Side-effecting PRAGMA / CALL / Unknown statements blocked in readonly & non-admin
+        let pragma_set = classify_sql("PRAGMA threads=1");
+        assert_eq!(pragma_set.kind, StatementKind::PragmaOrCall);
+        assert!(check_policy(&pragma_set, true, RunMode::SingleNode, "user", false, false).is_err());
+        assert!(check_policy(&pragma_set, false, RunMode::SingleNode, "user", true, false).is_err());
+
+        let call_proc = classify_sql("CALL duckdb_checkpoint()");
+        assert_eq!(call_proc.kind, StatementKind::PragmaOrCall);
+        assert!(check_policy(&call_proc, true, RunMode::SingleNode, "user", false, false).is_err());
+
+        let unknown = classify_sql("CHECKPOINT");
+        assert_eq!(unknown.kind, StatementKind::Other);
+        assert!(check_policy(&unknown, true, RunMode::SingleNode, "user", false, false).is_err());
+        assert!(check_policy(&unknown, false, RunMode::MultiInstance, "admin", true, false).is_err());
+
+        // Safe readonly PRAGMA allowed
+        let safe_pragma = classify_sql("PRAGMA version");
+        assert_eq!(safe_pragma.kind, StatementKind::Query);
+        assert!(check_policy(&safe_pragma, true, RunMode::MultiInstance, "user", true, false).is_ok());
+    }
+
+    #[test]
+    fn test_p0_06_pooled_sql_transaction_rejected() {
+        let begin = classify_sql("BEGIN TRANSACTION");
+        assert_eq!(begin.kind, StatementKind::Transaction);
+        // Rejected on pooled connection (!in_txn)
+        assert!(check_policy(&begin, false, RunMode::SingleNode, "admin", false, false).is_err());
+        assert!(check_policy(&begin, false, RunMode::MultiInstance, "admin", false, false).is_err());
+        // Allowed only inside explicit Flight transaction
+        assert!(check_policy(&begin, false, RunMode::SingleNode, "admin", false, true).is_ok());
     }
 
     #[test]

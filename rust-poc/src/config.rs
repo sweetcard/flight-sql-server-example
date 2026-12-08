@@ -1,6 +1,8 @@
 use clap::Parser;
 use std::path::PathBuf;
 
+use crate::run_mode::RunMode;
+
 #[derive(Parser, Debug, Clone)]
 #[command(name = "flight_sql_server", version, about = "Arrow Flight SQL Server (Rust / DuckDB 2.0 LTS)")]
 pub struct ServerConfig {
@@ -289,17 +291,27 @@ pub fn expand_env_vars(input: &str) -> String {
 /// 2. `SET ... SECRET/PASSWORD/TOKEN/KEY/CREDENTIAL = ...` assignments
 /// 3. Inline `KEY_ID '...'`, `SECRET '...'`, `PASSWORD '...'`, `SESSION_TOKEN '...'`
 pub fn redact_sql(sql: &str) -> String {
-    let upper = sql.to_uppercase();
-    // If the SQL contains CREATE ... SECRET, redact everything inside parentheses or entire statement
+    let upper = sql.to_ascii_uppercase();
+    // If the SQL contains CREATE ... SECRET, redact everything inside parentheses (quote-aware, P1-20)
     if upper.contains("SECRET") && upper.contains("CREATE") {
         let mut out = String::with_capacity(sql.len());
         let mut depth = 0usize;
         let mut in_single = false;
         let mut chars = sql.chars().peekable();
         while let Some(c) = chars.next() {
-            if c == '\'' && depth == 0 {
+            if c == '\'' {
+                if in_single && chars.peek() == Some(&'\'') {
+                    chars.next();
+                    if depth == 0 {
+                        out.push('\'');
+                        out.push('\'');
+                    }
+                    continue;
+                }
                 in_single = !in_single;
-                out.push(c);
+                if depth == 0 {
+                    out.push(c);
+                }
             } else if !in_single && c == '(' {
                 if depth == 0 {
                     out.push_str("(***REDACTED***)");
@@ -318,11 +330,11 @@ pub fn redact_sql(sql: &str) -> String {
 
 fn redact_kv_patterns(sql: &str) -> String {
     let mut redacted = sql.to_string();
-    // Redact `KEY_ID '...'`, `SECRET '...'`, `PASSWORD '...'`, `SESSION_TOKEN '...'`, `s3_secret_access_key = '...'`
+    // P1-20: Use ASCII-only uppercase (`to_ascii_uppercase`) so UTF-8 byte offsets are guaranteed 1:1 identical!
     for keyword in &["SECRET", "PASSWORD", "TOKEN", "KEY_ID", "ACCESS_KEY", "CREDENTIAL", "KEY"] {
         let mut search_from = 0;
         while search_from < redacted.len() {
-            let upper = redacted[search_from..].to_uppercase();
+            let upper = redacted[search_from..].to_ascii_uppercase();
             let Some(rel_pos) = upper.find(keyword) else {
                 break;
             };
@@ -392,16 +404,21 @@ fn find_sql_value_end(s: &str) -> usize {
 }
 
 /// Build the user init SQL string (expanded with whitelisted env vars).
-/// Resource limits (memory_limit, threads) are applied directly by Engine::open.
-pub fn load_user_init_sql(config: &ServerConfig) -> String {
+/// Returns an explicit error if `INIT_SQL_COMMANDS_FILE` is set but unreadable (P2-05).
+pub fn load_user_init_sql(config: &ServerConfig) -> Result<String, String> {
     let mut user_sql = config.init_sql_commands.clone();
     if user_sql.is_empty() && !config.init_sql_commands_file.is_empty() {
-        user_sql = std::fs::read_to_string(&config.init_sql_commands_file).unwrap_or_default();
+        user_sql = std::fs::read_to_string(&config.init_sql_commands_file).map_err(|e| {
+            format!(
+                "Failed to read INIT_SQL_COMMANDS_FILE '{}': {e}",
+                config.init_sql_commands_file
+            )
+        })?;
     }
     if user_sql.is_empty() {
-        String::new()
+        Ok(String::new())
     } else {
-        expand_env_vars(&user_sql)
+        Ok(expand_env_vars(&user_sql))
     }
 }
 
@@ -417,24 +434,21 @@ impl ServerConfig {
         }
     }
 
-    pub fn effective_run_mode(&self) -> String {
-        let mode = self.run_mode.to_lowercase();
-        match mode.as_str() {
-            "primary" | "replica" => "multi-instance".to_string(),
-            "standalone" | "" => {
-                if !self.catalog_mysql_url.trim().is_empty() {
-                    "multi-instance".to_string()
-                } else {
-                    "standalone".to_string()
-                }
+    /// Single authoritative RunMode resolution (P1-13: all aliases like `multiinstance` behave identically).
+    pub fn effective_run_mode_enum(&self) -> Result<RunMode, String> {
+        let parsed = RunMode::from_str(&self.run_mode)?;
+        if parsed == RunMode::SingleNode && !self.catalog_mysql_url.trim().is_empty() {
+            let lower = self.run_mode.trim().to_ascii_lowercase();
+            if lower.is_empty() || lower == "standalone" {
+                return Ok(RunMode::MultiInstance);
             }
-            other => other.to_string(),
         }
+        Ok(parsed)
     }
 
     pub fn effective_catalog_sync_interval_ms(&self) -> u64 {
         if self.catalog_sync_interval > 0 {
-            self.catalog_sync_interval * 1000
+            self.catalog_sync_interval.saturating_mul(1000)
         } else {
             self.catalog_sync_interval_ms.max(100)
         }
@@ -446,7 +460,7 @@ impl ServerConfig {
         }
         let is_memory = self.database_filename.trim().is_empty()
             || self.database_filename.trim() == ":memory:";
-        if is_memory && self.effective_run_mode() == "multi-instance" {
+        if is_memory && self.effective_run_mode_enum() == Ok(RunMode::MultiInstance) {
             Some("doris".to_string())
         } else {
             None
@@ -457,7 +471,7 @@ impl ServerConfig {
         if let Some(explicit) = self.duckdb_sandbox {
             return explicit;
         }
-        self.effective_run_mode() == "multi-instance"
+        self.effective_run_mode_enum() == Ok(RunMode::MultiInstance)
     }
 
     pub fn effective_secret(&self) -> String {
@@ -468,10 +482,10 @@ impl ServerConfig {
         }
     }
 
-    pub fn listen_addr(&self) -> std::net::SocketAddr {
-        format!("{}:{}", self.hostname, self.port)
-            .parse()
-            .expect("Invalid listen address")
+    pub fn listen_addr(&self) -> Result<std::net::SocketAddr, String> {
+        let raw = format!("{}:{}", self.hostname, self.port);
+        raw.parse()
+            .map_err(|e| format!("Invalid listen address '{raw}': {e}"))
     }
 
     pub fn tls_config(
@@ -549,24 +563,60 @@ impl ServerConfig {
             ));
         }
 
-        let effective_mode = self.effective_run_mode();
-        if effective_mode == "multi-instance" {
-            if self.catalog_mysql_url.trim().is_empty() {
-                errors.push(
-                    "CATALOG_MYSQL_URL is required when RUN_MODE is multi-instance".to_string(),
-                );
+        // P2-05: Validate listen address & init SQL file readability up front
+        if let Err(e) = self.listen_addr() {
+            errors.push(e);
+        }
+        if self.init_sql_commands.is_empty() && !self.init_sql_commands_file.is_empty() {
+            if let Err(e) = std::fs::metadata(&self.init_sql_commands_file) {
+                errors.push(format!(
+                    "INIT_SQL_COMMANDS_FILE '{}' is not readable: {e}",
+                    self.init_sql_commands_file
+                ));
             }
-            if self.secret_key.len() < 32 {
+        }
+
+        // P1-19: Reject mTLS CA cert configured without TLS cert+key pair (never silently fall back to plaintext!)
+        if self.mtls_ca_cert_filename.is_some() {
+            let has_tls_pair = self.tls.as_ref().map(|v| v.len() == 2).unwrap_or(false);
+            if !has_tls_pair {
                 errors.push(
-                    "SECRET_KEY must be explicitly set and >= 32 bytes in multi-instance mode"
+                    "mtls_ca_cert_filename (-M) requires --tls (-T <CERT> <KEY>) to be configured"
                         .to_string(),
                 );
             }
-        } else if self.secret_key.is_empty() && !self.self_test {
-            warnings.push(
-                "SECRET_KEY is empty in standalone mode; an ephemeral random key will be generated"
-                    .to_string(),
-            );
+        }
+
+        match self.effective_run_mode_enum() {
+            Ok(RunMode::MultiInstance) => {
+                if self.catalog_mysql_url.trim().is_empty() {
+                    errors.push(
+                        "CATALOG_MYSQL_URL is required when RUN_MODE is multi-instance".to_string(),
+                    );
+                }
+                if self.secret_key.len() < 32 {
+                    errors.push(
+                        "SECRET_KEY must be explicitly set and >= 32 bytes in multi-instance mode"
+                            .to_string(),
+                    );
+                }
+                // P1-23: Stateless multi-instance mode requires :memory: (file DB can hold stale local objects)
+                let db = self.database_filename.trim();
+                if !db.is_empty() && db != ":memory:" {
+                    errors.push(format!(
+                        "DATABASE_FILENAME ('{db}') must be empty or ':memory:' in stateless multi-instance mode"
+                    ));
+                }
+            }
+            Ok(RunMode::SingleNode) => {
+                if self.secret_key.is_empty() && !self.self_test {
+                    warnings.push(
+                        "SECRET_KEY is empty in standalone mode; an ephemeral random key will be generated"
+                            .to_string(),
+                    );
+                }
+            }
+            Err(e) => errors.push(e),
         }
 
         if !errors.is_empty() {
@@ -661,6 +711,41 @@ mod tests {
 
         cfg.secret_key = "a".repeat(32);
         assert!(cfg.validate().is_ok());
+
+        // P1-13: alias `multiinstance` MUST derive identical sandbox, default_catalog, and secret checks
+        cfg.run_mode = "multiinstance".to_string();
+        assert_eq!(cfg.effective_run_mode_enum(), Ok(RunMode::MultiInstance));
+        assert!(cfg.effective_sandbox());
+        assert_eq!(cfg.effective_default_catalog().as_deref(), Some("doris"));
+        cfg.secret_key = "short".to_string();
+        assert!(cfg.validate().is_err());
+        cfg.secret_key = "a".repeat(32);
+
+        // P1-23: file DB rejected in multi-instance mode
+        cfg.database_filename = "/data/legacy.db".to_string();
+        assert!(cfg.validate().is_err());
+        cfg.database_filename = String::new();
+
+        // P1-19: mTLS CA without TLS cert+key rejected
+        cfg.mtls_ca_cert_filename = Some(PathBuf::from("/tls/ca.pem"));
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn test_p1_20_redact_unicode_and_quoted_parens() {
+        // Unicode `ß` / `İ` change byte length under Unicode to_uppercase(), must NOT panic or miss redaction
+        let sql = "SELECT 'ßİ中文' AS u; SET s3_secret_access_key = 'TOP_SECRET_999';";
+        let r = redact_sql(sql);
+        assert!(!r.contains("TOP_SECRET_999"));
+        assert!(r.contains("ßİ中文"));
+
+        // Quoted closing paren inside CREATE SECRET must not leak remaining secret fields
+        let secret_sql =
+            "CREATE SECRET s (TYPE S3, KEY_ID 'ak)bad', SECRET 'MUST_NOT_LEAK_XYZ', ENDPOINT 'minio:9000')";
+        let r2 = redact_sql(secret_sql);
+        assert!(!r2.contains("ak)bad"));
+        assert!(!r2.contains("MUST_NOT_LEAK_XYZ"));
+        assert!(!r2.contains("minio:9000"));
     }
 
     #[test]

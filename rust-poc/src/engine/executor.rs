@@ -7,7 +7,7 @@ use arrow::array::RecordBatch;
 use arrow_schema::Schema;
 use duckdb::{Connection, InterruptHandle};
 use futures::Stream;
-use tokio::sync::{mpsc, oneshot, OwnedMutexGuard, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, oneshot, OwnedMutexGuard};
 use tonic::Status;
 
 use crate::catalog::coordinator::CatalogCoordinator;
@@ -19,8 +19,9 @@ use crate::engine::pool::ExecSlot;
 use crate::engine::schema::introspect_prepared_schemas;
 use crate::engine::Engine;
 use crate::error::FlightSqlError;
+use crate::flight::transaction::TxnLease;
 use crate::middleware::metrics::ServerMetrics;
-use crate::middleware::query_gate::QueryGate;
+use crate::middleware::query_gate::{QueryGate, QueryPermit};
 use crate::run_mode::RunMode;
 
 /// Per-transaction DuckDB connection paired with interrupt safety slot.
@@ -41,10 +42,10 @@ impl TxnConn {
     }
 }
 
-/// Target connection for execution: either autocommit pool or an explicit transaction.
+/// Target connection for execution: either autocommit pool or an explicit transaction lease.
 pub enum ConnTarget {
     Pooled,
-    Txn(Arc<tokio::sync::Mutex<TxnConn>>),
+    Txn(TxnLease),
 }
 
 /// Output of zero-side-effect statement preparation.
@@ -71,9 +72,29 @@ impl Drop for ExecActiveDrop {
     }
 }
 
-/// Stream wrapper that interrupts ONLY the matching execution epoch if the gRPC client disconnects early.
+/// RAII guard that decrements `pool_active_connections` even on early error or panic (P2-04).
+struct PoolActiveGuard {
+    metrics: ServerMetrics,
+}
+
+impl PoolActiveGuard {
+    fn new(metrics: ServerMetrics) -> Self {
+        metrics.pool_active_connections.inc();
+        Self { metrics }
+    }
+}
+
+impl Drop for PoolActiveGuard {
+    fn drop(&mut self) {
+        self.metrics.pool_active_connections.dec();
+    }
+}
+
+/// Stream wrapper that interrupts ONLY the matching execution epoch if the gRPC client disconnects early,
+/// and surfaces any producer-side terminal error instead of silently ending with OK EOF (P0-05).
 pub struct InterruptibleBatchStream {
     rx: mpsc::Receiver<Result<RecordBatch, Status>>,
+    terminal_err: Arc<Mutex<Option<Status>>>,
     slot: Arc<Mutex<ExecSlot>>,
     interrupt_handle: Arc<InterruptHandle>,
     epoch: u64,
@@ -84,12 +105,31 @@ impl Stream for InterruptibleBatchStream {
     type Item = Result<RecordBatch, Status>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
         match self.rx.poll_recv(cx) {
             Poll::Ready(None) => {
                 self.finished = true;
+                if let Some(err) = self
+                    .terminal_err
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                {
+                    return Poll::Ready(Some(Err(err)));
+                }
                 Poll::Ready(None)
             }
-            Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+            Poll::Ready(Some(item)) => {
+                if item.is_err() {
+                    self.finished = true;
+                    if let Ok(mut g) = self.terminal_err.lock() {
+                        *g = None;
+                    }
+                }
+                Poll::Ready(Some(item))
+            }
             Poll::Pending => Poll::Pending,
         }
     }
@@ -166,6 +206,7 @@ impl Executor {
         &self,
         sql: &str,
         target: ConnTarget,
+        sub: &str,
         role: &str,
         client_timeout: Option<Duration>,
     ) -> Result<PreparedSchemaResult, Status> {
@@ -185,7 +226,48 @@ impl Executor {
             tracing::info!("[Prepare] {}", redact_sql(sql));
         }
 
-        // First attempt: C API introspect (ZERO side effects)
+        let enforce_readonly_native = self.engine.config.readonly
+            || (self.engine.config.has_admin_password
+                && role != "admin"
+                && cls.statements.iter().all(|k| *k == StatementKind::Query));
+
+        // P1-22: Inside an explicit transaction, probe the transaction connection FIRST for
+        // non-parameterized queries so uncommitted / shadowing TEMP tables report the exact txn schema.
+        if let ConnTarget::Txn(ref txn_lease) = target {
+            if cls.kind == StatementKind::Query
+                && cls.statement_count == 1
+                && !sql.contains('?')
+                && !sql.contains('$')
+            {
+                let mut txn_attempt = 0u8;
+                loop {
+                    match self.probe_schema_on_txn(sql, txn_lease.clone()).await {
+                        Ok(schema) => {
+                            return Ok(PreparedSchemaResult {
+                                dataset_schema: schema,
+                                parameter_schema: Arc::new(Schema::empty()),
+                                spooled_key: None,
+                            });
+                        }
+                        Err(err_msg) => {
+                            if txn_attempt == 0
+                                && is_catalog_missing_error(&err_msg)
+                                && self.syncer.is_some()
+                            {
+                                txn_attempt += 1;
+                                if let Some(ref syncer) = self.syncer {
+                                    let _ = syncer.sync_now().await;
+                                }
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Standard path: C API introspect (ZERO side effects)
         let mut attempt = 0u8;
         loop {
             let engine = self.engine.clone();
@@ -193,7 +275,7 @@ impl Executor {
             let cls_clone = cls.clone();
             let introspect_res = tokio::task::spawn_blocking(move || {
                 let raw = engine.open_raw_connection()?;
-                introspect_prepared_schemas(&raw, &sql_owned, &cls_clone)
+                introspect_prepared_schemas(&raw, &sql_owned, &cls_clone, enforce_readonly_native)
             })
             .await
             .map_err(|e| Status::internal(format!("Prepare task join error: {e}")))?;
@@ -207,6 +289,9 @@ impl Executor {
                     });
                 }
                 Err(err_msg) => {
+                    if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
+                        return Err(Status::permission_denied(msg.trim()));
+                    }
                     // Explicit VARIANT rejection: return immediately as INVALID_ARGUMENT
                     if err_msg.contains("VARIANT column") {
                         return Err(Status::invalid_argument(err_msg));
@@ -225,7 +310,7 @@ impl Executor {
                     }
 
                     // Fallback A: Transaction referencing a session TEMP TABLE (not visible to fresh C API conn)
-                    if let ConnTarget::Txn(ref txn_arc) = target {
+                    if let ConnTarget::Txn(ref txn_lease) = target {
                         if cls.kind == StatementKind::Dml && !cls.has_returning {
                             return Ok(PreparedSchemaResult {
                                 dataset_schema: Arc::new(Schema::empty()),
@@ -235,7 +320,14 @@ impl Executor {
                         }
                         if cls.kind == StatementKind::Query && cls.statement_count == 1 {
                             return self
-                                .fallback_introspect_on_txn(sql, txn_arc.clone(), &cls, client_timeout)
+                                .fallback_introspect_on_txn(
+                                    sql,
+                                    txn_lease.clone(),
+                                    &cls,
+                                    sub,
+                                    role,
+                                    client_timeout,
+                                )
                                 .await;
                         }
                     }
@@ -246,7 +338,14 @@ impl Executor {
                         && cls.statement_count == 1
                     {
                         return self
-                            .fallback_spool_unpreparable_query(sql, target, &cls, client_timeout)
+                            .fallback_spool_unpreparable_query(
+                                sql,
+                                target,
+                                &cls,
+                                sub,
+                                role,
+                                client_timeout,
+                            )
                             .await;
                     }
 
@@ -256,26 +355,35 @@ impl Executor {
         }
     }
 
-    async fn fallback_introspect_on_txn(
+    async fn probe_schema_on_txn(
         &self,
         sql: &str,
-        txn_arc: Arc<tokio::sync::Mutex<TxnConn>>,
-        cls: &SqlClassification,
-        client_timeout: Option<Duration>,
-    ) -> Result<PreparedSchemaResult, Status> {
+        txn_lease: TxnLease,
+    ) -> Result<Arc<Schema>, String> {
         let trimmed = sql.trim().trim_end_matches(';');
         let probe_sql = format!("SELECT * FROM ({trimmed}) AS __probe LIMIT 0");
-        let guard = txn_arc.clone().lock_owned().await;
+        let guard = txn_lease.conn().clone().lock_owned().await;
 
-        let probe_res = tokio::task::spawn_blocking(move || -> Result<Arc<Schema>, String> {
+        tokio::task::spawn_blocking(move || -> Result<Arc<Schema>, String> {
+            let _txn_lease = txn_lease;
             let mut stmt = guard.conn.prepare(&probe_sql).map_err(|e| e.to_string())?;
             let stream = stmt.stream_arrow([]).map_err(|e| e.to_string())?;
             Ok(stream.get_schema())
         })
         .await
-        .map_err(|e| Status::internal(format!("Txn probe join error: {e}")))?;
+        .map_err(|e| format!("Txn probe join error: {e}"))?
+    }
 
-        match probe_res {
+    async fn fallback_introspect_on_txn(
+        &self,
+        sql: &str,
+        txn_lease: TxnLease,
+        cls: &SqlClassification,
+        sub: &str,
+        role: &str,
+        client_timeout: Option<Duration>,
+    ) -> Result<PreparedSchemaResult, Status> {
+        match self.probe_schema_on_txn(sql, txn_lease.clone()).await {
             Ok(schema) => Ok(PreparedSchemaResult {
                 dataset_schema: schema,
                 parameter_schema: Arc::new(Schema::empty()),
@@ -284,8 +392,10 @@ impl Executor {
             Err(_) => {
                 self.fallback_spool_unpreparable_query(
                     sql,
-                    ConnTarget::Txn(txn_arc),
+                    ConnTarget::Txn(txn_lease),
                     cls,
+                    sub,
+                    role,
                     client_timeout,
                 )
                 .await
@@ -298,13 +408,24 @@ impl Executor {
         sql: &str,
         target: ConnTarget,
         cls: &SqlClassification,
+        sub: &str,
+        role: &str,
         client_timeout: Option<Duration>,
     ) -> Result<PreparedSchemaResult, Status> {
-        let (schema, batches) = self.execute_collect_batches(sql, target, &[], cls, client_timeout).await?;
+        let max_bytes = self.engine.spool.max_bytes();
+        let (schema, batches) = self
+            .execute_collect_batches(sql, target, &[], cls, client_timeout, Some(max_bytes))
+            .await?;
         let key = uuid::Uuid::new_v4().as_bytes().to_vec();
         self.engine
             .spool
-            .insert(key.clone(), schema.clone(), batches)
+            .insert(
+                key.clone(),
+                schema.clone(),
+                batches,
+                sub.to_string(),
+                role.to_string(),
+            )
             .map_err(Status::resource_exhausted)?;
         self.metrics
             .spool_bytes
@@ -405,7 +526,7 @@ impl Executor {
     async fn execute_stream_once(
         &self,
         sql: &str,
-        txn_arc: Option<Arc<tokio::sync::Mutex<TxnConn>>>,
+        txn_lease: Option<TxnLease>,
         param_rows: Vec<Vec<duckdb::types::Value>>,
         mark_dirty: bool,
         timeout: Option<Duration>,
@@ -418,22 +539,24 @@ impl Executor {
         let (schema_tx, schema_rx) = oneshot::channel::<Result<Arc<Schema>, Status>>();
         let (batch_tx, batch_rx) = mpsc::channel::<Result<RecordBatch, Status>>(8);
         let (done_tx, done_rx) = oneshot::channel::<()>();
+        let terminal_err: Arc<Mutex<Option<Status>>> = Arc::new(Mutex::new(None));
 
         let deadline = timeout.map(|d| Instant::now() + d);
         let sql_owned = sql.to_string();
         let rt_handle = tokio::runtime::Handle::current();
 
+        #[allow(dead_code)]
         enum Lease {
-            Pooled(deadpool::managed::Object<crate::engine::pool::DuckDbManager>),
-            Txn(OwnedMutexGuard<TxnConn>),
+            Pooled(deadpool::managed::Object<crate::engine::pool::DuckDbManager>, PoolActiveGuard),
+            Txn(OwnedMutexGuard<TxnConn>, TxnLease),
         }
 
-        let (lease, slot, interrupt_handle) = match txn_arc {
-            Some(arc) => {
-                let guard = arc.lock_owned().await;
+        let (lease, slot, interrupt_handle) = match txn_lease {
+            Some(tl) => {
+                let guard = tl.conn().clone().lock_owned().await;
                 let slot = guard.exec_slot.clone();
                 let ih = guard.interrupt_handle.clone();
-                (Lease::Txn(guard), slot, ih)
+                (Lease::Txn(guard, tl), slot, ih)
             }
             None => {
                 self.metrics.pool_borrows_total.inc();
@@ -441,10 +564,10 @@ impl Executor {
                     self.metrics.pool_borrow_errors_total.inc();
                     Status::internal(format!("Pool acquire error: {e}"))
                 })?;
-                self.metrics.pool_active_connections.inc();
+                let active_guard = PoolActiveGuard::new(self.metrics.clone());
                 let slot = obj.exec_slot();
                 let ih = obj.interrupt_handle();
-                (Lease::Pooled(obj), slot, ih)
+                (Lease::Pooled(obj, active_guard), slot, ih)
             }
         };
 
@@ -476,78 +599,108 @@ impl Executor {
             });
         }
 
-        let metrics_drop = self.metrics.clone();
         let worker_slot = slot.clone();
+        let worker_terminal_err = terminal_err.clone();
         tokio::task::spawn_blocking(move || {
-            let _permit: OwnedSemaphorePermit = permit;
+            let _permit: QueryPermit = permit;
             let _active_guard = ExecActiveDrop {
                 slot: worker_slot,
                 epoch,
             };
-            let is_pooled = matches!(lease, Lease::Pooled(_));
             let mut lease = lease;
 
             let mut schema_tx = Some(schema_tx);
             let result: Result<(), Status> = (|| {
                 let conn: &Connection = match &mut lease {
-                    Lease::Pooled(p) => {
+                    Lease::Pooled(p, _) => {
                         if mark_dirty {
                             p.mark_dirty();
                         }
                         p.conn()
                     }
-                    Lease::Txn(t) => &t.conn,
+                    Lease::Txn(t, _) => &t.conn,
                 };
 
                 let mut stmt = conn
                     .prepare(&sql_owned)
                     .map_err(|e| map_duckdb_err(e, deadline))?;
 
-                let first_params = param_rows.first().map(|r| r.as_slice()).unwrap_or(&[]);
-                let refs: Vec<&dyn duckdb::ToSql> =
-                    first_params.iter().map(|v| v as &dyn duckdb::ToSql).collect();
+                // P1-08: Execute EVERY bound parameter row (or a single empty-param execution).
+                let empty_row: Vec<duckdb::types::Value> = Vec::new();
+                let exec_rows: Vec<&[duckdb::types::Value]> = if param_rows.is_empty() {
+                    vec![empty_row.as_slice()]
+                } else {
+                    param_rows.iter().map(|r| r.as_slice()).collect()
+                };
 
-                let mut stream = stmt
-                    .stream_arrow(refs.as_slice())
-                    .map_err(|e| map_duckdb_err(e, deadline))?;
-
-                let schema = stream.get_schema();
-                if let Some(tx) = schema_tx.take() {
-                    if tx.send(Ok(schema)).is_err() {
-                        return Ok(());
-                    }
-                }
-
-                // Stream batches with explicit mid-stream error propagation & bounded send timeout
-                for batch_res in &mut stream {
-                    match batch_res {
-                        Ok(batch) => {
-                            let send_wait = deadline
-                                .map(|dl| dl.saturating_duration_since(Instant::now()))
-                                .unwrap_or(Duration::from_secs(300));
-                            if send_wait.is_zero() {
-                                let _ = batch_tx.try_send(Err(Status::deadline_exceeded(
-                                    "Query streaming deadline exceeded",
-                                )));
-                                break;
-                            }
-                            match rt_handle.block_on(batch_tx.send_timeout(Ok(batch), send_wait)) {
-                                Ok(()) => {}
-                                Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => {
-                                    tracing::warn!("Slow Flight consumer timed out; terminating stream");
-                                    break;
-                                }
-                                Err(tokio::sync::mpsc::error::SendTimeoutError::Closed(_)) => {
-                                    break;
-                                }
-                            }
+                'rows: for row in exec_rows {
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            return Err(Status::deadline_exceeded(
+                                "Query streaming deadline exceeded",
+                            ));
                         }
-                        Err(e) => {
-                            let st = map_duckdb_err(e, deadline);
-                            let _ = rt_handle.block_on(
-                                batch_tx.send_timeout(Err(st), Duration::from_secs(5)),
-                            );
-                            break;
+                    }
+                    let refs: Vec<&dyn duckdb::ToSql> =
+                        row.iter().map(|v| v as &dyn duckdb::ToSql).collect();
+
+                    let mut stream = stmt
+                        .stream_arrow(refs.as_slice())
+                        .map_err(|e| map_duckdb_err(e, deadline))?;
+
+                    let schema = stream.get_schema();
+                    if let Some(tx) = schema_tx.take() {
+                        if tx.send(Ok(schema)).is_err() {
+                            return Ok(());
+                        }
+                    }
+
+                    // Stream batches with explicit mid-stream error propagation & guaranteed non-OK on truncation (P0-05)
+                    for batch_res in &mut stream {
+                        match batch_res {
+                            Ok(batch) => {
+                                let send_wait = deadline
+                                    .map(|dl| dl.saturating_duration_since(Instant::now()))
+                                    .unwrap_or(Duration::from_secs(300));
+                                if send_wait.is_zero() {
+                                    let st = Status::deadline_exceeded(
+                                        "Query streaming deadline exceeded",
+                                    );
+                                    if let Ok(mut g) = worker_terminal_err.lock() {
+                                        *g = Some(st.clone());
+                                    }
+                                    let _ = batch_tx.try_send(Err(st));
+                                    break 'rows;
+                                }
+                                match rt_handle.block_on(batch_tx.send_timeout(Ok(batch), send_wait)) {
+                                    Ok(()) => {}
+                                    Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => {
+                                        tracing::warn!(
+                                            "Slow Flight consumer timed out; terminating stream with DEADLINE_EXCEEDED"
+                                        );
+                                        let st = Status::deadline_exceeded(
+                                            "Slow Flight consumer timed out while draining query results",
+                                        );
+                                        if let Ok(mut g) = worker_terminal_err.lock() {
+                                            *g = Some(st);
+                                        }
+                                        break 'rows;
+                                    }
+                                    Err(tokio::sync::mpsc::error::SendTimeoutError::Closed(_)) => {
+                                        break 'rows;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let st = map_duckdb_err(e, deadline);
+                                if let Ok(mut g) = worker_terminal_err.lock() {
+                                    *g = Some(st.clone());
+                                }
+                                let _ = rt_handle.block_on(
+                                    batch_tx.send_timeout(Err(st), Duration::from_secs(5)),
+                                );
+                                break 'rows;
+                            }
                         }
                     }
                 }
@@ -557,14 +710,24 @@ impl Executor {
             if let Err(st) = result {
                 if let Some(tx) = schema_tx.take() {
                     let _ = tx.send(Err(st));
+                } else {
+                    // P0-05: Error occurred after schema was sent (e.g., on param row 2+)
+                    if let Ok(mut g) = worker_terminal_err.lock() {
+                        *g = Some(st.clone());
+                    }
+                    let _ = rt_handle.block_on(batch_tx.send_timeout(Err(st), Duration::from_secs(5)));
+                }
+            }
+
+            // P0-06 defense-in-depth: never return a pooled connection with an open transaction
+            if let Lease::Pooled(ref mut p, _) = lease {
+                if p.is_dirty() && p.conn().execute_batch("ROLLBACK").is_ok() {
+                    tracing::warn!("Rolled back unexpected open transaction on dirty pooled connection");
                 }
             }
 
             let _ = done_tx.send(());
             drop(lease);
-            if is_pooled {
-                metrics_drop.pool_active_connections.dec();
-            }
         });
 
         let schema = schema_rx
@@ -573,6 +736,7 @@ impl Executor {
 
         let stream = InterruptibleBatchStream {
             rx: batch_rx,
+            terminal_err,
             slot,
             interrupt_handle,
             epoch,
@@ -589,6 +753,7 @@ impl Executor {
         params: &[RecordBatch],
         cls: &SqlClassification,
         client_timeout: Option<Duration>,
+        max_bytes: Option<usize>,
     ) -> Result<(Arc<Schema>, Vec<RecordBatch>), Status> {
         use futures::StreamExt;
         let timeout = self.effective_timeout(cls, client_timeout);
@@ -603,8 +768,18 @@ impl Executor {
             .await?;
 
         let mut batches = Vec::new();
+        let mut total_bytes: usize = 0;
         while let Some(item) = stream.next().await {
-            batches.push(item?);
+            let batch = item?;
+            if let Some(cap) = max_bytes {
+                total_bytes = total_bytes.saturating_add(batch.get_array_memory_size().max(64));
+                if total_bytes > cap {
+                    return Err(Status::resource_exhausted(format!(
+                        "Query result exceeded spool memory limit ({cap} bytes)"
+                    )));
+                }
+            }
+            batches.push(batch);
         }
         Ok((schema, batches))
     }
@@ -620,11 +795,11 @@ impl Executor {
             Status::internal(format!("Pool acquire error: {e}"))
         })?;
         self.metrics.pool_borrows_total.inc();
-        self.metrics.pool_active_connections.inc();
+        let active_guard = PoolActiveGuard::new(self.metrics.clone());
 
         let sql_owned = sql.to_string();
-        let metrics = self.metrics.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<(Arc<Schema>, Vec<RecordBatch>), String> {
+            let _active_guard = active_guard;
             let mut stmt = conn.conn().prepare(&sql_owned).map_err(|e| e.to_string())?;
             let refs: Vec<&dyn duckdb::ToSql> =
                 params.iter().map(|v| v as &dyn duckdb::ToSql).collect();
@@ -634,8 +809,6 @@ impl Executor {
             for item in stream {
                 batches.push(item.map_err(|e| e.to_string())?);
             }
-            drop(conn);
-            metrics.pool_active_connections.dec();
             Ok((schema, batches))
         })
         .await
@@ -702,17 +875,18 @@ impl Executor {
         let mark_dirty = cls.is_dirty_session;
         let sql_owned = sql.to_string();
 
+        #[allow(dead_code)]
         enum Lease {
-            Pooled(deadpool::managed::Object<crate::engine::pool::DuckDbManager>),
-            Txn(OwnedMutexGuard<TxnConn>),
+            Pooled(deadpool::managed::Object<crate::engine::pool::DuckDbManager>, PoolActiveGuard),
+            Txn(OwnedMutexGuard<TxnConn>, TxnLease),
         }
 
         let (lease, slot, interrupt_handle) = match target {
-            ConnTarget::Txn(arc) => {
-                let guard = arc.lock_owned().await;
+            ConnTarget::Txn(tl) => {
+                let guard = tl.conn().clone().lock_owned().await;
                 let slot = guard.exec_slot.clone();
                 let ih = guard.interrupt_handle.clone();
-                (Lease::Txn(guard), slot, ih)
+                (Lease::Txn(guard, tl), slot, ih)
             }
             ConnTarget::Pooled => {
                 self.metrics.pool_borrows_total.inc();
@@ -720,10 +894,10 @@ impl Executor {
                     self.metrics.pool_borrow_errors_total.inc();
                     Status::internal(format!("Pool acquire error: {e}"))
                 })?;
-                self.metrics.pool_active_connections.inc();
+                let active_guard = PoolActiveGuard::new(self.metrics.clone());
                 let slot = obj.exec_slot();
                 let ih = obj.interrupt_handle();
-                (Lease::Pooled(obj), slot, ih)
+                (Lease::Pooled(obj, active_guard), slot, ih)
             }
         };
 
@@ -754,27 +928,25 @@ impl Executor {
             });
         }
 
-        let metrics_drop = self.metrics.clone();
         let worker_slot = slot.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<i64, Status> {
-            let _permit = permit;
+            let _permit: QueryPermit = permit;
             let _ddl_guard = ddl_guard;
             let _active_guard = ExecActiveDrop {
                 slot: worker_slot,
                 epoch,
             };
-            let is_pooled = matches!(lease, Lease::Pooled(_));
             let mut lease = lease;
 
             let out = (|| -> Result<i64, Status> {
                 let conn: &Connection = match &mut lease {
-                    Lease::Pooled(p) => {
+                    Lease::Pooled(p, _) => {
                         if mark_dirty {
                             p.mark_dirty();
                         }
                         p.conn()
                     }
-                    Lease::Txn(t) => &t.conn,
+                    Lease::Txn(t, _) => &t.conn,
                 };
 
                 if !param_rows.is_empty() {
@@ -811,11 +983,16 @@ impl Executor {
                 }
             })();
 
+            // P0-06 defense-in-depth: never return a pooled connection with an open transaction
+            if let Lease::Pooled(ref mut p, _) = lease {
+                if (p.is_dirty() || out.is_err()) && p.conn().execute_batch("ROLLBACK").is_ok() {
+                    tracing::warn!("Rolled back unexpected open transaction on pooled connection");
+                    p.mark_dirty();
+                }
+            }
+
             let _ = done_tx.send(());
             drop(lease);
-            if is_pooled {
-                metrics_drop.pool_active_connections.dec();
-            }
             out
         })
         .await

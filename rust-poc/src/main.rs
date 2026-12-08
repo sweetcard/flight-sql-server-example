@@ -29,7 +29,6 @@ use middleware::metrics::MetricsState;
 use middleware::metrics_layer::MetricsLayer;
 use middleware::query_gate::QueryGate;
 use middleware::shutdown::shutdown_token;
-use run_mode::RunMode;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     rustls::crypto::ring::default_provider()
@@ -82,10 +81,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let effective_mode = cfg.effective_run_mode();
-    let run_mode = RunMode::from_str(&effective_mode)
+    let run_mode = cfg
+        .effective_run_mode_enum()
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-    let user_init_sql = config::load_user_init_sql(&cfg);
+    let user_init_sql = config::load_user_init_sql(&cfg)
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     if !user_init_sql.is_empty() {
         tracing::info!("Init SQL: {}", config::redact_sql(&user_init_sql));
     }
@@ -231,7 +231,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown.clone(),
     );
 
-    let addr = cfg.listen_addr();
+    let addr = cfg
+        .listen_addr()
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     tracing::info!("Flight SQL Server v2 (Rust / DuckDB 2.0 LTS) starting");
     tracing::info!("  Listening on {}", addr);
     tracing::info!(
@@ -292,11 +294,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .add_service(flight_svc);
 
-    // Bind TCP listener BEFORE marking /ready = true
+    // Bind TCP listener BEFORE marking /ready = true (and never flip ready=true if shutdown already began, P2-03)
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    health_state.set_ready(true);
-    tracing::info!("Server ready on {}", addr);
+    if !shutdown.is_cancelled() {
+        health_state.set_ready(true);
+        tracing::info!("Server ready on {}", addr);
+    }
 
     // Periodic glibc heap trim on Linux to return freed multi-thread arena pages back to OS
     spawn_memory_trim_task(shutdown.clone());

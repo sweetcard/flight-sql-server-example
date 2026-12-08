@@ -48,7 +48,8 @@ where
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let method = req.uri().path().to_string();
-        let mut svc = self.inner.clone();
+        let clone = self.inner.clone();
+        let mut svc = std::mem::replace(&mut self.inner, clone);
         let span = tracing::info_span!(
             "request",
             request_id = %request_id,

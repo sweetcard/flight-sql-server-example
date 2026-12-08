@@ -1,69 +1,83 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dashmap::DashMap;
 use mysql_async::prelude::*;
-use mysql_async::{Opts, Pool, PoolConstraints, PoolOpts, TxOpts};
+use mysql_async::{IsolationLevel, Opts, Pool, PoolConstraints, PoolOpts, TxOpts};
 
-use crate::catalog::{CatalogStore, ViewRecord};
+use crate::catalog::{CatalogDelta, CatalogFingerprint, CatalogMutation, CatalogStore, ViewRecord};
 use crate::error::FlightSqlError;
 
-/// Maximum retry attempts for transient OceanBase / MySQL write errors
+/// Maximum retry attempts for deterministic pre-commit OceanBase / MySQL contention errors
 /// (lock wait timeout 1205, deadlock 1213, OB statement timeout 4012, OB clog disk hang 6325).
 const MAX_TX_RETRIES: u32 = 4;
 
 /// Production default `CatalogStore` backed by OceanBase (MySQL mode) or MySQL 8.0.
 ///
-/// Uses a lockless `AUTO_INCREMENT` allocator (`engine_catalog_rev_alloc`) paired with two
-/// normalized tables:
-/// - `engine_catalog_views` (1 row per view, indexed by `revision` and `updated_at`)
-/// - `engine_catalog_column_comments` (1 row per `(view_name, column_name)`)
-///
-/// Eliminates BOTH S3 single-file CAS storms AND OceanBase single-row `engine_catalog_seq`
-/// lock contention (`ERROR 4012` / `ERROR 1205`), while guaranteeing gap-free incremental
-/// polling under out-of-order concurrent commits via a `(MAX(revision), SUM(revision))`
-/// fingerprint and per-view `seen_view_revs` watermark.
+/// Key consistency guarantees:
+/// - **Pure-read snapshot polling** (`load_all` / `load_delta`): runs inside a single consistent
+///   read snapshot (`START TRANSACTION WITH CONSISTENT SNAPSHOT`), NEVER pre-acknowledges rows
+///   inside the store, and diffs `(view_name, revision)` directly against the caller's confirmed
+///   `applied_revs` whenever the `(MAX(revision), SUM(revision))` fingerprint changes (closes
+///   P0-03, P0-04, P2-07).
+/// - **Atomic multi-mutation commit** (`apply_mutations`): locks all target views in sorted order
+///   within one transaction, validates pre-state (`require_absent`, active parent for comments),
+///   verifies strict revision monotonicity (`new_rev > existing_rev`), and NEVER retries ambiguous
+///   `tx.commit()` ACK-loss errors (closes P1-01, P1-02, P1-03, P1-07).
 pub struct MysqlCatalogStore {
     pool: Pool,
-    /// Last observed `(max_rev, sum_rev_decimal)` from `engine_catalog_views`.
-    last_fingerprint: Mutex<Option<(i64, String)>>,
-    /// Per-view highest revision already delivered by `load_all` / `load_since`.
-    seen_view_revs: DashMap<String, i64>,
+    /// Last revision threshold at which background `rev_alloc` pruning was scheduled (P2-01).
+    last_pruned_rev: AtomicI64,
 }
 
-fn is_retryable_db_error(msg: &str) -> bool {
+enum TxAttemptError {
+    /// Deterministic pre-commit contention error (transaction guaranteed rolled back -> safe to retry).
+    PreCommitRetryable(FlightSqlError),
+    /// Non-retryable error or ambiguous `COMMIT` ACK-loss error (NEVER blindly re-execute, P1-03).
+    Fatal(FlightSqlError),
+}
+
+/// Only pre-commit lock/deadlock/timeout contention errors are safe to retry automatically.
+/// Connection-loss errors (`2006`, `2013`, `Lost connection`, `gone away`) during/after commit
+/// are intentionally excluded so an ACK-lost commit cannot re-execute and clobber a newer write (P1-03).
+fn is_precommit_retryable_db_error(msg: &str) -> bool {
     msg.contains("1205")
         || msg.contains("1213")
         || msg.contains("4012")
         || msg.contains("4013")
         || msg.contains("4030")
         || msg.contains("6325")
-        || msg.contains("2013")
-        || msg.contains("2006")
         || msg.contains("Lock wait timeout")
         || msg.contains("Deadlock")
         || msg.contains("Statement timeout")
         || msg.contains("ob clog disk hang")
-        || msg.contains("Lost connection")
-        || msg.contains("gone away")
+}
+
+fn classify_precommit_err(context: &str, err: mysql_async::Error) -> TxAttemptError {
+    let msg = format!("{context}: {err}");
+    let fs_err = FlightSqlError::CatalogStore(msg.clone());
+    if is_precommit_retryable_db_error(&msg) {
+        TxAttemptError::PreCommitRetryable(fs_err)
+    } else {
+        TxAttemptError::Fatal(fs_err)
+    }
 }
 
 async fn retry_catalog_tx<F, Fut, T>(op_name: &str, mut f: F) -> Result<T, FlightSqlError>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, FlightSqlError>>,
+    Fut: Future<Output = Result<T, TxAttemptError>>,
 {
     let mut attempt = 0u32;
     loop {
         match f().await {
             Ok(v) => return Ok(v),
-            Err(e) => {
+            Err(TxAttemptError::Fatal(e)) => return Err(e),
+            Err(TxAttemptError::PreCommitRetryable(e)) => {
                 attempt += 1;
-                let msg = e.to_string();
-                if attempt >= MAX_TX_RETRIES || !is_retryable_db_error(&msg) {
+                if attempt >= MAX_TX_RETRIES {
                     return Err(e);
                 }
                 let delay_ms = 25u64 * (1u64 << (attempt - 1)); // 25ms, 50ms, 100ms
@@ -71,8 +85,8 @@ where
                     op = op_name,
                     attempt,
                     delay_ms,
-                    error = %msg,
-                    "Transient CatalogStore write error, retrying"
+                    error = %e,
+                    "Pre-commit CatalogStore contention error, retrying"
                 );
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
@@ -91,49 +105,64 @@ impl MysqlCatalogStore {
         let pool = Pool::new(builder);
         Ok(Self {
             pool,
-            last_fingerprint: Mutex::new(None),
-            seen_view_revs: DashMap::new(),
+            last_pruned_rev: AtomicI64::new(0),
         })
     }
 
-    /// Lockless monotonic revision allocation via InnoDB/OceanBase `AUTO_INCREMENT`.
-    /// Unlike `UPDATE engine_catalog_seq SET rev = rev + 1 WHERE id = 1`, concurrent writers
-    /// operating on different views hold zero shared row locks.
-    async fn next_revision(tx: &mut mysql_async::Transaction<'_>) -> Result<i64, FlightSqlError> {
+    /// Lockless revision allocation via InnoDB/OceanBase `AUTO_INCREMENT`.
+    async fn next_revision(tx: &mut mysql_async::Transaction<'_>) -> Result<i64, TxAttemptError> {
         tx.exec_drop("INSERT INTO engine_catalog_rev_alloc () VALUES ()", ())
             .await
-            .map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Allocate catalog rev failed: {e}"))
-            })?;
+            .map_err(|e| classify_precommit_err("Allocate catalog rev failed", e))?;
 
         let rev = tx.last_insert_id().ok_or_else(|| {
-            FlightSqlError::CatalogStore(
+            TxAttemptError::Fatal(FlightSqlError::CatalogStore(
                 "engine_catalog_rev_alloc did not return last_insert_id".into(),
-            )
+            ))
         })? as i64;
 
         Ok(rev)
     }
 
-    /// Periodically prune old rows from `engine_catalog_rev_alloc` in the background,
-    /// keeping the latest 200 rows so AUTO_INCREMENT monotonicity survives restarts while
-    /// bounding table size to ~1,200 rows (~32 KB).
+    /// Stride-based background pruning of `engine_catalog_rev_alloc` (P2-01):
+    /// fires once every >= 1000 revisions regardless of OceanBase step/jump size,
+    /// keeping the latest 200 rows so AUTO_INCREMENT monotonicity survives restarts.
     fn maybe_prune_rev_alloc(&self, rev: i64) {
-        if rev > 1000 && rev % 1000 == 0 {
-            let pool = self.pool.clone();
-            let cutoff = rev - 200;
-            tokio::spawn(async move {
-                if let Ok(mut conn) = pool.get_conn().await {
-                    let _ = conn
-                        .exec_drop("DELETE FROM engine_catalog_rev_alloc WHERE rev < ?", (cutoff,))
-                        .await;
-                }
-            });
+        let prev = self.last_pruned_rev.load(Ordering::Relaxed);
+        if rev >= prev.saturating_add(1000) && rev > 200 {
+            if self
+                .last_pruned_rev
+                .compare_exchange(prev, rev, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let pool = self.pool.clone();
+                let cutoff = rev - 200;
+                tokio::spawn(async move {
+                    match pool.get_conn().await {
+                        Ok(mut conn) => {
+                            if let Err(e) = conn
+                                .exec_drop(
+                                    "DELETE FROM engine_catalog_rev_alloc WHERE rev < ?",
+                                    (cutoff,),
+                                )
+                                .await
+                            {
+                                tracing::warn!(cutoff, error = %e, "Background rev_alloc prune failed");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(cutoff, error = %e, "Background rev_alloc prune connect failed");
+                        }
+                    }
+                });
+            }
         }
     }
 
-    async fn read_fingerprint(conn: &mut mysql_async::Conn) -> Result<(i64, String), FlightSqlError> {
-        let row: Option<(i64, String)> = conn
+    async fn read_fingerprint_tx(
+        tx: &mut mysql_async::Transaction<'_>,
+    ) -> Result<CatalogFingerprint, FlightSqlError> {
+        let row: Option<(i64, String)> = tx
             .query_first(
                 "SELECT COALESCE(MAX(revision), 0), CAST(COALESCE(SUM(revision), 0) AS CHAR) \
                  FROM engine_catalog_views",
@@ -145,8 +174,8 @@ impl MysqlCatalogStore {
         Ok(row.unwrap_or_else(|| (0, "0".to_string())))
     }
 
-    async fn fetch_column_comments_for(
-        conn: &mut mysql_async::Conn,
+    async fn fetch_column_comments_tx(
+        tx: &mut mysql_async::Transaction<'_>,
         view_names: &[String],
     ) -> Result<HashMap<String, BTreeMap<String, String>>, FlightSqlError> {
         if view_names.is_empty() {
@@ -154,7 +183,6 @@ impl MysqlCatalogStore {
         }
 
         let mut map: HashMap<String, BTreeMap<String, String>> = HashMap::new();
-        // Batch IN clauses to stay well below max_allowed_packet
         for chunk in view_names.chunks(200) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
@@ -167,7 +195,7 @@ impl MysqlCatalogStore {
                 .iter()
                 .map(|s| mysql_async::Value::from(s.as_str()))
                 .collect();
-            let rows: Vec<(String, String, String)> = conn
+            let rows: Vec<(String, String, String)> = tx
                 .exec(&sql, mysql_async::Params::Positional(params))
                 .await
                 .map_err(|e| {
@@ -180,8 +208,8 @@ impl MysqlCatalogStore {
         Ok(map)
     }
 
-    async fn fetch_views_by_names(
-        conn: &mut mysql_async::Conn,
+    async fn fetch_views_by_names_tx(
+        tx: &mut mysql_async::Transaction<'_>,
         view_names: &[String],
     ) -> Result<Vec<(String, String, Option<String>, String, i8, i64)>, FlightSqlError> {
         let mut out = Vec::new();
@@ -197,7 +225,7 @@ impl MysqlCatalogStore {
                 .iter()
                 .map(|s| mysql_async::Value::from(s.as_str()))
                 .collect();
-            let mut rows: Vec<(String, String, Option<String>, String, i8, i64)> = conn
+            let mut rows: Vec<(String, String, Option<String>, String, i8, i64)> = tx
                 .exec(&sql, mysql_async::Params::Positional(params))
                 .await
                 .map_err(|e| {
@@ -205,6 +233,7 @@ impl MysqlCatalogStore {
                 })?;
             out.append(&mut rows);
         }
+        out.sort_by_key(|r| r.5);
         Ok(out)
     }
 }
@@ -218,7 +247,6 @@ impl CatalogStore for MysqlCatalogStore {
             .await
             .map_err(|e| FlightSqlError::CatalogStore(format!("MySQL connect failed: {e}")))?;
 
-        // Lockless AUTO_INCREMENT revision allocator table (replaces single-row engine_catalog_seq)
         conn.query_drop(
             "CREATE TABLE IF NOT EXISTS engine_catalog_rev_alloc ( \
                 rev BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY \
@@ -244,7 +272,6 @@ impl CatalogStore for MysqlCatalogStore {
         .await
         .map_err(|e| FlightSqlError::CatalogStore(format!("Create views table failed: {e}")))?;
 
-        // Idempotent index migration for pre-existing tables created without idx_views_updated_at
         if let Err(e) = conn
             .query_drop(
                 "ALTER TABLE engine_catalog_views ADD INDEX idx_views_updated_at (updated_at)",
@@ -280,12 +307,22 @@ impl CatalogStore for MysqlCatalogStore {
             .await
             .map_err(|e| FlightSqlError::CatalogStore(format!("Read max view rev failed: {e}")))?
             .unwrap_or(0);
-        let legacy_seq_rev: i64 = conn
-            .query_first("SELECT rev FROM engine_catalog_seq WHERE id = 1")
+        let legacy_seq_rev: i64 = match conn
+            .query_first::<i64, _>("SELECT rev FROM engine_catalog_seq WHERE id = 1")
             .await
-            .ok()
-            .flatten()
-            .unwrap_or(0);
+        {
+            Ok(v) => v.unwrap_or(0),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("1146") || msg.contains("doesn't exist") {
+                    0
+                } else {
+                    return Err(FlightSqlError::CatalogStore(format!(
+                        "Read legacy engine_catalog_seq failed: {e}"
+                    )));
+                }
+            }
+        };
         let current_alloc_rev: i64 = conn
             .query_first("SELECT COALESCE(MAX(rev), 0) FROM engine_catalog_rev_alloc")
             .await
@@ -303,21 +340,29 @@ impl CatalogStore for MysqlCatalogStore {
                 FlightSqlError::CatalogStore(format!("Seed rev_alloc table failed: {e}"))
             })?;
         }
+        self.last_pruned_rev
+            .store(current_alloc_rev.max(seed), Ordering::Relaxed);
 
         Ok(())
     }
 
-    async fn load_all(&self) -> Result<(i64, Vec<ViewRecord>), FlightSqlError> {
-        let mut conn = self
+    async fn load_all(&self) -> Result<CatalogDelta, FlightSqlError> {
+        // Single consistent snapshot read (P2-07): fingerprint, view defs, tombstones & col comments
+        // all come from the exact same MVCC read view!
+        let mut tx_opts = TxOpts::default();
+        tx_opts
+            .with_isolation_level(IsolationLevel::RepeatableRead)
+            .with_consistent_snapshot(true);
+        let mut tx = self
             .pool
-            .get_conn()
+            .start_transaction(tx_opts)
             .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("MySQL connect failed: {e}")))?;
+            .map_err(|e| {
+                FlightSqlError::CatalogStore(format!("Start snapshot TX for load_all failed: {e}"))
+            })?;
 
-        let (fp_rev, fp_sum) = Self::read_fingerprint(&mut conn).await?;
-
-        // Load all rows (active + tombstones) so `seen_view_revs` tracks tombstones too
-        let rows: Vec<(String, String, Option<String>, String, i8, i64)> = conn
+        let fp = Self::read_fingerprint_tx(&mut tx).await?;
+        let rows: Vec<(String, String, Option<String>, String, i8, i64)> = tx
             .query(
                 "SELECT view_name, view_sql, view_comment, depends_on_json, deleted, revision \
                  FROM engine_catalog_views \
@@ -331,357 +376,435 @@ impl CatalogStore for MysqlCatalogStore {
             .filter(|r| r.4 == 0)
             .map(|r| r.0.clone())
             .collect();
-        let mut col_map = Self::fetch_column_comments_for(&mut conn, &active_names).await?;
+        let mut col_map = Self::fetch_column_comments_tx(&mut tx, &active_names).await?;
 
-        self.seen_view_revs.clear();
-        let mut records = Vec::with_capacity(active_names.len());
-        let mut highest = fp_rev;
+        tx.commit().await.map_err(|e| {
+            FlightSqlError::CatalogStore(format!("Commit load_all snapshot failed: {e}"))
+        })?;
+
+        let mut records = Vec::with_capacity(rows.len());
+        let mut highest = fp.0;
         for (view_name, view_sql, view_comment, deps_json, deleted, revision) in rows {
             if revision > highest {
                 highest = revision;
             }
-            self.seen_view_revs.insert(view_name.clone(), revision);
-            if deleted != 0 {
-                continue;
-            }
-            let depends_on: Vec<String> = serde_json::from_str(&deps_json).unwrap_or_default();
-            let column_comments = col_map.remove(&view_name).unwrap_or_default();
+            let is_deleted = deleted != 0;
+            let depends_on: Vec<String> = if is_deleted {
+                Vec::new()
+            } else {
+                serde_json::from_str(&deps_json).unwrap_or_default()
+            };
+            let column_comments = if is_deleted {
+                BTreeMap::new()
+            } else {
+                col_map.remove(&view_name).unwrap_or_default()
+            };
             records.push(ViewRecord {
                 view_name,
                 view_sql,
                 view_comment,
                 column_comments,
                 depends_on,
-                deleted: false,
+                deleted: is_deleted,
                 revision,
             });
         }
 
-        *self.last_fingerprint.lock().unwrap() = Some((fp_rev, fp_sum));
-        Ok((highest, records))
+        Ok(CatalogDelta {
+            head_rev: highest,
+            fingerprint: fp,
+            records,
+        })
     }
 
-    async fn load_since(&self, since_rev: i64) -> Result<(i64, Vec<ViewRecord>), FlightSqlError> {
-        let mut conn = self
-            .pool
-            .get_conn()
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("MySQL connect failed: {e}")))?;
-
-        // Fast path: index-only fingerprint check `(MAX(revision), SUM(revision))`.
-        // Because every committed DDL strictly increases `SUM(revision)`, out-of-order concurrent
-        // commits (e.g. T1 rev=100 committing after T2 rev=101) always mutate the fingerprint.
-        let (head_rev, sum_rev) = Self::read_fingerprint(&mut conn).await?;
-        let prev_fp = self.last_fingerprint.lock().unwrap().clone();
-        if prev_fp.as_ref() == Some(&(head_rev, sum_rev.clone())) && head_rev <= since_rev {
-            return Ok((since_rev, Vec::new()));
-        }
-
-        // Pull rows newer than `since_rev` PLUS a 30s server-clock sliding window to catch
-        // any out-of-order concurrent commit whose `revision <= since_rev`.
-        let candidate_rows: Vec<(String, String, Option<String>, String, i8, i64)> = conn
-            .exec(
-                "SELECT view_name, view_sql, view_comment, depends_on_json, deleted, revision \
-                 FROM engine_catalog_views \
-                 WHERE revision > ? OR updated_at >= DATE_SUB(NOW(), INTERVAL 30 SECOND) \
-                 ORDER BY revision ASC",
-                (since_rev,),
-            )
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("load_since views failed: {e}")))?;
-
-        let mut unseen_rows: Vec<(String, String, Option<String>, String, i8, i64)> = candidate_rows
-            .into_iter()
-            .filter(|r| {
-                let seen = self
-                    .seen_view_revs
-                    .get(&r.0)
-                    .map(|v| *v)
-                    .unwrap_or(0);
-                r.5 > seen
-            })
-            .collect();
-
-        // Safety net: if fingerprint changed (out-of-order TX open > 30s) but sliding window
-        // missed it, scan lightweight `(view_name, revision)` pairs to find the exact delta.
-        if unseen_rows.is_empty() && prev_fp.as_ref() != Some(&(head_rev, sum_rev.clone())) {
-            let all_revs: Vec<(String, i64)> = conn
-                .query("SELECT view_name, revision FROM engine_catalog_views")
+    async fn load_delta(
+        &self,
+        applied_revs: &HashMap<String, i64>,
+        last_applied_fp: Option<&CatalogFingerprint>,
+    ) -> Result<CatalogDelta, FlightSqlError> {
+        // Ultra-lightweight 1-RTT fast path: single atomic SELECT without opening a transaction
+        // when the catalog fingerprint matches the caller's last confirmed applied fingerprint.
+        if let Some(expected_fp) = last_applied_fp {
+            let mut conn = self.pool.get_conn().await.map_err(|e| {
+                FlightSqlError::CatalogStore(format!("MySQL connect for fast-path poll failed: {e}"))
+            })?;
+            let row: Option<(i64, String)> = conn
+                .query_first(
+                    "SELECT COALESCE(MAX(revision), 0), CAST(COALESCE(SUM(revision), 0) AS CHAR) \
+                     FROM engine_catalog_views",
+                )
                 .await
                 .map_err(|e| {
-                    FlightSqlError::CatalogStore(format!("Fallback rev scan failed: {e}"))
+                    FlightSqlError::CatalogStore(format!("Read catalog fingerprint failed: {e}"))
                 })?;
-            let missing_names: Vec<String> = all_revs
-                .into_iter()
-                .filter(|(name, rev)| {
-                    let seen = self.seen_view_revs.get(name).map(|v| *v).unwrap_or(0);
-                    *rev > seen
-                })
-                .map(|(name, _)| name)
-                .collect();
-            if !missing_names.is_empty() {
-                unseen_rows = Self::fetch_views_by_names(&mut conn, &missing_names).await?;
+            let fast_fp = row.unwrap_or_else(|| (0, "0".to_string()));
+            if &fast_fp == expected_fp {
+                return Ok(CatalogDelta {
+                    head_rev: fast_fp.0,
+                    fingerprint: fast_fp,
+                    records: Vec::new(),
+                });
             }
         }
+
+        // Pure-read consistent MVCC snapshot (REPEATABLE READ + WITH CONSISTENT SNAPSHOT)
+        // whenever a change is detected or no confirmed fingerprint exists yet (closes P0-03, P0-04, P2-07).
+        let mut tx_opts = TxOpts::default();
+        tx_opts
+            .with_isolation_level(IsolationLevel::RepeatableRead)
+            .with_consistent_snapshot(true);
+        let mut tx = self
+            .pool
+            .start_transaction(tx_opts)
+            .await
+            .map_err(|e| {
+                FlightSqlError::CatalogStore(format!(
+                    "Start snapshot TX for load_delta failed: {e}"
+                ))
+            })?;
+
+        let fp = Self::read_fingerprint_tx(&mut tx).await?;
+        if last_applied_fp == Some(&fp) {
+            let _ = tx.commit().await;
+            return Ok(CatalogDelta {
+                head_rev: fp.0,
+                fingerprint: fp,
+                records: Vec::new(),
+            });
+        }
+
+        // Exact per-view diff inside the SAME consistent read snapshot (no 30s window fragility!).
+        // Even if late-committing A=100 (updated_at > 30s ago) becomes visible in the same poll
+        // as C=102, comparing EVERY `(view_name, revision)` against confirmed `applied_revs`
+        // mathematically guarantees BOTH A and C are returned!
+        let all_revs: Vec<(String, i64)> = tx
+            .query("SELECT view_name, revision FROM engine_catalog_views")
+            .await
+            .map_err(|e| {
+                FlightSqlError::CatalogStore(format!("Snapshot per-view revision scan failed: {e}"))
+            })?;
+
+        let missing_names: Vec<String> = all_revs
+            .into_iter()
+            .filter(|(name, rev)| *rev > applied_revs.get(name).copied().unwrap_or(0))
+            .map(|(name, _)| name)
+            .collect();
+
+        let unseen_rows = if missing_names.is_empty() {
+            Vec::new()
+        } else {
+            Self::fetch_views_by_names_tx(&mut tx, &missing_names).await?
+        };
 
         let active_names: Vec<String> = unseen_rows
             .iter()
             .filter(|r| r.4 == 0)
             .map(|r| r.0.clone())
             .collect();
-        let mut col_map = Self::fetch_column_comments_for(&mut conn, &active_names).await?;
+        let mut col_map = Self::fetch_column_comments_tx(&mut tx, &active_names).await?;
+
+        tx.commit().await.map_err(|e| {
+            FlightSqlError::CatalogStore(format!("Commit load_delta snapshot failed: {e}"))
+        })?;
 
         let mut records = Vec::with_capacity(unseen_rows.len());
-        let mut highest = head_rev.max(since_rev);
+        let mut highest = fp.0;
         for (view_name, view_sql, view_comment, deps_json, deleted, revision) in unseen_rows {
             if revision > highest {
                 highest = revision;
             }
-            self.seen_view_revs
-                .entry(view_name.clone())
-                .and_modify(|v| {
-                    if revision > *v {
-                        *v = revision;
-                    }
-                })
-                .or_insert(revision);
-            let depends_on: Vec<String> = serde_json::from_str(&deps_json).unwrap_or_default();
-            let column_comments = col_map.remove(&view_name).unwrap_or_default();
+            let is_deleted = deleted != 0;
+            let depends_on: Vec<String> = if is_deleted {
+                Vec::new()
+            } else {
+                serde_json::from_str(&deps_json).unwrap_or_default()
+            };
+            let column_comments = if is_deleted {
+                BTreeMap::new()
+            } else {
+                col_map.remove(&view_name).unwrap_or_default()
+            };
             records.push(ViewRecord {
                 view_name,
                 view_sql,
                 view_comment,
                 column_comments,
                 depends_on,
-                deleted: deleted != 0,
+                deleted: is_deleted,
                 revision,
             });
         }
 
-        *self.last_fingerprint.lock().unwrap() = Some((head_rev, sum_rev));
-        Ok((highest, records))
+        Ok(CatalogDelta {
+            head_rev: highest,
+            fingerprint: fp,
+            records,
+        })
     }
 
-    async fn upsert_view(
+    async fn apply_mutations(
         &self,
-        view_name: &str,
-        view_sql: &str,
-        view_comment: Option<&str>,
-        depends_on: &[String],
+        mutations: &[CatalogMutation],
         updated_by: &str,
-    ) -> Result<i64, FlightSqlError> {
-        let deps_json = serde_json::to_string(depends_on).unwrap_or_else(|_| "[]".to_string());
-        let rev = retry_catalog_tx("upsert_view", || async {
+    ) -> Result<Vec<(String, i64)>, FlightSqlError> {
+        if mutations.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Deterministic sorted view lock order prevents cross-rename deadlocks (P1-01).
+        let target_names: Vec<String> = mutations
+            .iter()
+            .map(|m| m.view_name().to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let assigned = retry_catalog_tx("apply_mutations", || async {
             let mut tx = self
                 .pool
                 .start_transaction(TxOpts::default())
                 .await
-                .map_err(|e| FlightSqlError::CatalogStore(format!("Start TX failed: {e}")))?;
+                .map_err(|e| classify_precommit_err("Start TX failed", e))?;
 
-            // Serialize concurrent writers targeting the SAME view_name only (other views run lock-free)
-            let _: Option<i64> = tx
-                .exec_first(
-                    "SELECT revision FROM engine_catalog_views WHERE view_name = ? FOR UPDATE",
-                    (view_name,),
-                )
+            // Lock all target view rows in deterministic alphabetical order
+            let placeholders = vec!["?"; target_names.len()].join(",");
+            let lock_sql = format!(
+                "SELECT view_name, revision, deleted \
+                 FROM engine_catalog_views \
+                 WHERE view_name IN ({placeholders}) \
+                 ORDER BY view_name ASC \
+                 FOR UPDATE"
+            );
+            let lock_params: Vec<mysql_async::Value> = target_names
+                .iter()
+                .map(|s| mysql_async::Value::from(s.as_str()))
+                .collect();
+            let locked_rows: Vec<(String, i64, i8)> = tx
+                .exec(&lock_sql, mysql_async::Params::Positional(lock_params))
                 .await
-                .map_err(|e| FlightSqlError::CatalogStore(format!("Lock view row failed: {e}")))?;
+                .map_err(|e| classify_precommit_err("Lock view rows failed", e))?;
 
-            let rev = Self::next_revision(&mut tx).await?;
+            let mut state_map: HashMap<String, (i64, bool)> = locked_rows
+                .into_iter()
+                .map(|(n, rev, del)| (n, (rev, del != 0)))
+                .collect();
 
-            // DuckDB `CREATE OR REPLACE VIEW` resets previous column comments on the view
-            tx.exec_drop(
-                "DELETE FROM engine_catalog_column_comments WHERE view_name = ?",
-                (view_name,),
-            )
-            .await
-            .map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Clear old column comments failed: {e}"))
-            })?;
+            let mut out: Vec<(String, i64)> = Vec::with_capacity(mutations.len());
 
-            tx.exec_drop(
-                "INSERT INTO engine_catalog_views \
-                    (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
-                 VALUES (?, ?, ?, ?, 0, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                    view_sql = IF(VALUES(revision) >= revision, VALUES(view_sql), view_sql), \
-                    view_comment = IF(VALUES(revision) >= revision, VALUES(view_comment), view_comment), \
-                    depends_on_json = IF(VALUES(revision) >= revision, VALUES(depends_on_json), depends_on_json), \
-                    deleted = IF(VALUES(revision) >= revision, 0, deleted), \
-                    updated_by = IF(VALUES(revision) >= revision, VALUES(updated_by), updated_by), \
-                    revision = GREATEST(revision, VALUES(revision))",
-                (view_name, view_sql, view_comment, &deps_json, rev, updated_by),
-            )
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Upsert view failed: {e}")))?;
+            for m in mutations {
+                match m {
+                    CatalogMutation::UpsertView {
+                        view_name,
+                        view_sql,
+                        view_comment,
+                        depends_on,
+                        require_absent,
+                    } => {
+                        // P1-02: Enforce non-existence for plain `CREATE VIEW`
+                        if *require_absent {
+                            if let Some(&(_, is_deleted)) = state_map.get(view_name) {
+                                if !is_deleted {
+                                    return Err(TxAttemptError::Fatal(
+                                        FlightSqlError::InvalidArgument(format!(
+                                            "Catalog Error: View with name \"{view_name}\" already exists!"
+                                        )),
+                                    ));
+                                }
+                            }
+                        }
 
+                        let rev = Self::next_revision(&mut tx).await?;
+                        // P1-07: Enforce strict per-view revision monotonicity after FOR UPDATE
+                        if let Some(&(prev_rev, _)) = state_map.get(view_name) {
+                            if rev <= prev_rev {
+                                return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                    format!(
+                                        "Non-monotonic catalog revision for '{view_name}': allocated {rev} <= existing {prev_rev}"
+                                    ),
+                                )));
+                            }
+                        }
+
+                        let deps_json =
+                            serde_json::to_string(depends_on).unwrap_or_else(|_| "[]".to_string());
+
+                        tx.exec_drop(
+                            "DELETE FROM engine_catalog_column_comments WHERE view_name = ?",
+                            (view_name,),
+                        )
+                        .await
+                        .map_err(|e| {
+                            classify_precommit_err("Clear old column comments failed", e)
+                        })?;
+
+                        tx.exec_drop(
+                            "INSERT INTO engine_catalog_views \
+                                (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
+                             VALUES (?, ?, ?, ?, 0, ?, ?) \
+                             ON DUPLICATE KEY UPDATE \
+                                view_sql = VALUES(view_sql), \
+                                view_comment = VALUES(view_comment), \
+                                depends_on_json = VALUES(depends_on_json), \
+                                deleted = 0, \
+                                updated_by = VALUES(updated_by), \
+                                revision = VALUES(revision)",
+                            (
+                                view_name,
+                                view_sql,
+                                view_comment.as_deref(),
+                                &deps_json,
+                                rev,
+                                updated_by,
+                            ),
+                        )
+                        .await
+                        .map_err(|e| classify_precommit_err("Upsert view failed", e))?;
+
+                        state_map.insert(view_name.clone(), (rev, false));
+                        out.push((view_name.clone(), rev));
+                    }
+
+                    CatalogMutation::UpdateViewComment { view_name, comment } => {
+                        // P1-02: Parent view MUST exist and be active (deleted = 0)
+                        let Some(&(prev_rev, is_deleted)) = state_map.get(view_name) else {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
+                                format!("Catalog Error: View \"{view_name}\" does not exist"),
+                            )));
+                        };
+                        if is_deleted {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
+                                format!("Catalog Error: View \"{view_name}\" was deleted"),
+                            )));
+                        }
+
+                        let rev = Self::next_revision(&mut tx).await?;
+                        if rev <= prev_rev {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                format!(
+                                    "Non-monotonic catalog revision for '{view_name}': allocated {rev} <= existing {prev_rev}"
+                                ),
+                            )));
+                        }
+
+                        tx.exec_drop(
+                            "UPDATE engine_catalog_views \
+                             SET view_comment = ?, revision = ?, updated_by = ? \
+                             WHERE view_name = ? AND deleted = 0",
+                            (comment.as_deref(), rev, updated_by, view_name),
+                        )
+                        .await
+                        .map_err(|e| classify_precommit_err("Update view comment failed", e))?;
+
+                        state_map.insert(view_name.clone(), (rev, false));
+                        out.push((view_name.clone(), rev));
+                    }
+
+                    CatalogMutation::UpsertColumnComment {
+                        view_name,
+                        column_name,
+                        comment,
+                    } => {
+                        // P1-02: Parent view MUST exist and be active BEFORE touching child table!
+                        let Some(&(prev_rev, is_deleted)) = state_map.get(view_name) else {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
+                                format!("Catalog Error: View \"{view_name}\" does not exist"),
+                            )));
+                        };
+                        if is_deleted {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
+                                format!("Catalog Error: View \"{view_name}\" was deleted"),
+                            )));
+                        }
+
+                        let rev = Self::next_revision(&mut tx).await?;
+                        if rev <= prev_rev {
+                            return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                format!(
+                                    "Non-monotonic catalog revision for '{view_name}': allocated {rev} <= existing {prev_rev}"
+                                ),
+                            )));
+                        }
+
+                        tx.exec_drop(
+                            "INSERT INTO engine_catalog_column_comments \
+                                (view_name, column_name, comment_text, revision) \
+                             VALUES (?, ?, ?, ?) \
+                             ON DUPLICATE KEY UPDATE \
+                                comment_text = VALUES(comment_text), \
+                                revision = VALUES(revision)",
+                            (view_name, column_name, comment.as_deref(), rev),
+                        )
+                        .await
+                        .map_err(|e| classify_precommit_err("Upsert col comment failed", e))?;
+
+                        tx.exec_drop(
+                            "UPDATE engine_catalog_views \
+                             SET revision = ?, updated_by = ? \
+                             WHERE view_name = ? AND deleted = 0",
+                            (rev, updated_by, view_name),
+                        )
+                        .await
+                        .map_err(|e| classify_precommit_err("Bump view rev failed", e))?;
+
+                        state_map.insert(view_name.clone(), (rev, false));
+                        out.push((view_name.clone(), rev));
+                    }
+
+                    CatalogMutation::DeleteView { view_name } => {
+                        let rev = Self::next_revision(&mut tx).await?;
+                        if let Some(&(prev_rev, _)) = state_map.get(view_name) {
+                            if rev <= prev_rev {
+                                return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                    format!(
+                                        "Non-monotonic catalog revision for '{view_name}': allocated {rev} <= existing {prev_rev}"
+                                    ),
+                                )));
+                            }
+                        }
+
+                        tx.exec_drop(
+                            "DELETE FROM engine_catalog_column_comments WHERE view_name = ?",
+                            (view_name,),
+                        )
+                        .await
+                        .map_err(|e| classify_precommit_err("Delete col comments failed", e))?;
+
+                        tx.exec_drop(
+                            "INSERT INTO engine_catalog_views \
+                                (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
+                             VALUES (?, '', NULL, '[]', 1, ?, ?) \
+                             ON DUPLICATE KEY UPDATE \
+                                deleted = 1, \
+                                view_comment = NULL, \
+                                depends_on_json = '[]', \
+                                updated_by = VALUES(updated_by), \
+                                revision = VALUES(revision)",
+                            (view_name, rev, updated_by),
+                        )
+                        .await
+                        .map_err(|e| classify_precommit_err("Mark view deleted failed", e))?;
+
+                        state_map.insert(view_name.clone(), (rev, true));
+                        out.push((view_name.clone(), rev));
+                    }
+                }
+            }
+
+            // P1-03: Commit failures are NEVER blindly retried because DB commit state is ambiguous
             tx.commit().await.map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Commit upsert_view failed: {e}"))
+                TxAttemptError::Fatal(FlightSqlError::CatalogStore(format!(
+                    "Commit apply_mutations failed (ambiguous commit state; not retried): {e}"
+                )))
             })?;
 
-            Ok(rev)
+            Ok(out)
         })
         .await?;
 
-        self.maybe_prune_rev_alloc(rev);
-        Ok(rev)
-    }
-
-    async fn update_view_comment(
-        &self,
-        view_name: &str,
-        comment: Option<&str>,
-        updated_by: &str,
-    ) -> Result<i64, FlightSqlError> {
-        let rev = retry_catalog_tx("update_view_comment", || async {
-            let mut tx = self
-                .pool
-                .start_transaction(TxOpts::default())
-                .await
-                .map_err(|e| FlightSqlError::CatalogStore(format!("Start TX failed: {e}")))?;
-
-            let _: Option<i64> = tx
-                .exec_first(
-                    "SELECT revision FROM engine_catalog_views WHERE view_name = ? FOR UPDATE",
-                    (view_name,),
-                )
-                .await
-                .map_err(|e| FlightSqlError::CatalogStore(format!("Lock view row failed: {e}")))?;
-
-            let rev = Self::next_revision(&mut tx).await?;
-
-            tx.exec_drop(
-                "UPDATE engine_catalog_views \
-                 SET view_comment = ?, revision = GREATEST(revision, ?), updated_by = ? \
-                 WHERE view_name = ? AND deleted = 0",
-                (comment, rev, updated_by, view_name),
-            )
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Update view comment failed: {e}")))?;
-
-            tx.commit().await.map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Commit view comment failed: {e}"))
-            })?;
-
-            Ok(rev)
-        })
-        .await?;
-
-        self.maybe_prune_rev_alloc(rev);
-        Ok(rev)
-    }
-
-    async fn upsert_column_comment(
-        &self,
-        view_name: &str,
-        column_name: &str,
-        comment: Option<&str>,
-        updated_by: &str,
-    ) -> Result<i64, FlightSqlError> {
-        let rev = retry_catalog_tx("upsert_column_comment", || async {
-            let mut tx = self
-                .pool
-                .start_transaction(TxOpts::default())
-                .await
-                .map_err(|e| FlightSqlError::CatalogStore(format!("Start TX failed: {e}")))?;
-
-            let _: Option<i64> = tx
-                .exec_first(
-                    "SELECT revision FROM engine_catalog_views WHERE view_name = ? FOR UPDATE",
-                    (view_name,),
-                )
-                .await
-                .map_err(|e| FlightSqlError::CatalogStore(format!("Lock view row failed: {e}")))?;
-
-            let rev = Self::next_revision(&mut tx).await?;
-
-            tx.exec_drop(
-                "INSERT INTO engine_catalog_column_comments \
-                    (view_name, column_name, comment_text, revision) \
-                 VALUES (?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                    comment_text = VALUES(comment_text), \
-                    revision = GREATEST(revision, VALUES(revision))",
-                (view_name, column_name, comment, rev),
-            )
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Upsert col comment failed: {e}")))?;
-
-            // Bump parent view's revision so incremental pollers pick up the updated column comment
-            tx.exec_drop(
-                "UPDATE engine_catalog_views \
-                 SET revision = GREATEST(revision, ?), updated_by = ? \
-                 WHERE view_name = ? AND deleted = 0",
-                (rev, updated_by, view_name),
-            )
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Bump view rev failed: {e}")))?;
-
-            tx.commit().await.map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Commit col comment failed: {e}"))
-            })?;
-
-            Ok(rev)
-        })
-        .await?;
-
-        self.maybe_prune_rev_alloc(rev);
-        Ok(rev)
-    }
-
-    async fn mark_deleted(
-        &self,
-        view_name: &str,
-        updated_by: &str,
-    ) -> Result<i64, FlightSqlError> {
-        let rev = retry_catalog_tx("mark_deleted", || async {
-            let mut tx = self
-                .pool
-                .start_transaction(TxOpts::default())
-                .await
-                .map_err(|e| FlightSqlError::CatalogStore(format!("Start TX failed: {e}")))?;
-
-            let _: Option<i64> = tx
-                .exec_first(
-                    "SELECT revision FROM engine_catalog_views WHERE view_name = ? FOR UPDATE",
-                    (view_name,),
-                )
-                .await
-                .map_err(|e| FlightSqlError::CatalogStore(format!("Lock view row failed: {e}")))?;
-
-            let rev = Self::next_revision(&mut tx).await?;
-
-            tx.exec_drop(
-                "DELETE FROM engine_catalog_column_comments WHERE view_name = ?",
-                (view_name,),
-            )
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Delete col comments failed: {e}")))?;
-
-            tx.exec_drop(
-                "INSERT INTO engine_catalog_views \
-                    (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
-                 VALUES (?, '', NULL, '[]', 1, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                    deleted = IF(VALUES(revision) >= revision, 1, deleted), \
-                    view_comment = IF(VALUES(revision) >= revision, NULL, view_comment), \
-                    updated_by = IF(VALUES(revision) >= revision, VALUES(updated_by), updated_by), \
-                    revision = GREATEST(revision, VALUES(revision))",
-                (view_name, rev, updated_by),
-            )
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Mark view deleted failed: {e}")))?;
-
-            tx.commit().await.map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Commit mark_deleted failed: {e}"))
-            })?;
-
-            Ok(rev)
-        })
-        .await?;
-
-        self.maybe_prune_rev_alloc(rev);
-        Ok(rev)
+        if let Some(max_rev) = assigned.iter().map(|(_, r)| *r).max() {
+            self.maybe_prune_rev_alloc(max_rev);
+        }
+        Ok(assigned)
     }
 }
 
@@ -690,18 +813,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_is_retryable_db_error_detection() {
-        assert!(is_retryable_db_error(
+    fn test_precommit_retryable_classification() {
+        // Pre-commit contention errors ARE retryable
+        assert!(is_precommit_retryable_db_error(
             "Server error: `ERROR 4012 (25000): Statement timeout occurred`"
         ));
-        assert!(is_retryable_db_error(
+        assert!(is_precommit_retryable_db_error(
             "Server error: `ERROR 1205 (HY000): Lock wait timeout exceeded`"
         ));
-        assert!(is_retryable_db_error(
+        assert!(is_precommit_retryable_db_error(
             "Server error: `ERROR 6325 (HY000): ob clog disk hang`"
         ));
-        assert!(is_retryable_db_error("Deadlock found when trying to get lock"));
-        assert!(!is_retryable_db_error("ERROR 1064 (42000): You have an error in your SQL syntax"));
-        assert!(!is_retryable_db_error("Access denied for user"));
+        assert!(is_precommit_retryable_db_error(
+            "Deadlock found when trying to get lock"
+        ));
+
+        // Ambiguous connection-drop / syntax errors MUST NOT be blindly retried (P1-03)
+        assert!(!is_precommit_retryable_db_error(
+            "Lost connection to MySQL server during query (2013)"
+        ));
+        assert!(!is_precommit_retryable_db_error(
+            "MySQL server has gone away (2006)"
+        ));
+        assert!(!is_precommit_retryable_db_error(
+            "ERROR 1064 (42000): You have an error in your SQL syntax"
+        ));
+        assert!(!is_precommit_retryable_db_error("Access denied for user"));
     }
 }

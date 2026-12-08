@@ -17,6 +17,7 @@ use tonic::{Request, Response, Status};
 
 use crate::engine::executor::Executor;
 use crate::engine::schema::introspect_table_schema;
+use crate::run_mode::RunMode;
 
 static SQL_KEYWORDS: &[&str] = &[
     "ABS", "ADD", "ALL", "ALLOCATE", "ALTER", "AND", "ANY", "ARE", "ARRAY", "AS", "ASC",
@@ -76,7 +77,7 @@ static SQL_STRING_FUNCTIONS: &[&str] = &[
     "SUFFIX", "TRIM", "UCASE", "UNICODE", "UPPER",
 ];
 
-pub fn build_sql_info(readonly: bool) -> SqlInfoData {
+pub fn build_sql_info(readonly: bool, run_mode: RunMode) -> SqlInfoData {
     let mut builder = SqlInfoDataBuilder::new();
     builder.append(SqlInfo::FlightSqlServerName, "DuckDB Flight SQL Server (Rust v2)");
     builder.append(SqlInfo::FlightSqlServerVersion, env!("CARGO_PKG_VERSION"));
@@ -89,7 +90,7 @@ pub fn build_sql_info(readonly: bool) -> SqlInfoData {
     builder.append(SqlInfo::FlightSqlServerReadOnly, readonly);
     builder.append(SqlInfo::FlightSqlServerSubstrait, false);
     builder.append(SqlInfo::FlightSqlServerCancel, false);
-    builder.append(SqlInfo::SqlDdlSchema, true);
+    builder.append(SqlInfo::SqlDdlSchema, run_mode == RunMode::SingleNode && !readonly);
     builder.append(SqlInfo::SqlNullOrdering, 0i32); // SQL_NULLS_SORTED_HIGH
     builder.append(SqlInfo::SqlKeywords, SQL_KEYWORDS as &[&str]);
     builder.append(SqlInfo::SqlNumericFunctions, SQL_NUMERIC_FUNCTIONS as &[&str]);
@@ -110,10 +111,18 @@ fn encode_batches_stream(schema: Arc<Schema>, batches: Vec<RecordBatch>) -> DoGe
     Box::pin(encoder)
 }
 
-fn rewrap_batches(schema: &Arc<Schema>, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+/// Rewrap DuckDB batches into the exact Flight SQL wire schema, returning an explicit error
+/// instead of silently dropping batches on schema mismatch (P1-12).
+fn rewrap_batches(
+    schema: &Arc<Schema>,
+    batches: Vec<RecordBatch>,
+) -> Result<Vec<RecordBatch>, Status> {
     batches
         .into_iter()
-        .filter_map(|b| RecordBatch::try_new(schema.clone(), b.columns().to_vec()).ok())
+        .map(|b| {
+            RecordBatch::try_new(schema.clone(), b.columns().to_vec())
+                .map_err(|e| Status::internal(format!("Metadata batch schema mismatch: {e}")))
+        })
         .collect()
 }
 
@@ -181,7 +190,7 @@ pub async fn do_get_catalogs(executor: &Executor) -> Result<Response<DoGetStream
     let sql = "SELECT DISTINCT catalog_name FROM information_schema.schemata ORDER BY catalog_name";
     let (_, batches) = executor.execute_metadata_query(sql, vec![]).await?;
     let expected = catalogs_schema();
-    let batches = rewrap_batches(&expected, batches);
+    let batches = rewrap_batches(&expected, batches)?;
     Ok(Response::new(encode_batches_stream(expected, batches)))
 }
 
@@ -219,7 +228,7 @@ pub async fn do_get_schemas(
 
     let (_, batches) = executor.execute_metadata_query(&sql, params).await?;
     let expected = db_schemas_schema();
-    let batches = rewrap_batches(&expected, batches);
+    let batches = rewrap_batches(&expected, batches)?;
     Ok(Response::new(encode_batches_stream(expected, batches)))
 }
 
@@ -386,11 +395,11 @@ pub async fn do_get_table_types(executor: &Executor) -> Result<Response<DoGetStr
     let sql = "SELECT DISTINCT table_type FROM information_schema.tables ORDER BY table_type";
     let (_, batches) = executor.execute_metadata_query(sql, vec![]).await?;
     let expected = table_types_schema();
-    let batches = rewrap_batches(&expected, batches);
+    let batches = rewrap_batches(&expected, batches)?;
     Ok(Response::new(encode_batches_stream(expected, batches)))
 }
 
-// ---- Primary Keys (required by DataEase JdbcProvider.java:178) ----
+// ---- Primary Keys (Apache Arrow Flight SQL CommandGetPrimaryKeys spec, P1-12) ----
 
 fn primary_keys_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
@@ -398,8 +407,8 @@ fn primary_keys_schema() -> Arc<Schema> {
         Field::new("db_schema_name", DataType::Utf8, true),
         Field::new("table_name", DataType::Utf8, false),
         Field::new("column_name", DataType::Utf8, false),
-        Field::new("key_sequence", DataType::Int32, false),
         Field::new("key_name", DataType::Utf8, true),
+        Field::new("key_sequence", DataType::Int32, false),
     ]))
 }
 
@@ -419,8 +428,8 @@ pub async fn do_get_primary_keys(
             schema_name AS db_schema_name, \
             table_name, \
             unnest(constraint_column_names) AS column_name, \
-            CAST(generate_subscripts(constraint_column_names, 1) AS INTEGER) AS key_sequence, \
-            CAST('PRIMARY' AS VARCHAR) AS key_name \
+            CAST('PRIMARY' AS VARCHAR) AS key_name, \
+            CAST(generate_subscripts(constraint_column_names, 1) AS INTEGER) AS key_sequence \
         FROM duckdb_constraints() \
         WHERE constraint_type = 'PRIMARY KEY' AND table_name = ?"
         .to_string();
@@ -433,15 +442,16 @@ pub async fn do_get_primary_keys(
         sql.push_str(" AND schema_name = ?");
         params.push(DV::Text(sch.clone()));
     }
+    sql.push_str(" ORDER BY catalog_name, db_schema_name, table_name, key_sequence");
 
     let expected = primary_keys_schema();
-    // Views have no PK constraints; return empty batch with spec schema cleanly
-    let batches = match executor.execute_metadata_query(&sql, params).await {
-        Ok((_, b)) => rewrap_batches(&expected, b),
-        Err(e) => {
-            tracing::debug!(error = %e, "PrimaryKeys query fell back to empty result");
-            vec![RecordBatch::new_empty(expected.clone())]
-        }
+    // Propagate SQL errors instead of masking failures as empty results (P1-12);
+    // views and tables without PK constraints legitimately return 0 rows with Ok.
+    let (_, raw_batches) = executor.execute_metadata_query(&sql, params).await?;
+    let batches = if raw_batches.is_empty() {
+        vec![RecordBatch::new_empty(expected.clone())]
+    } else {
+        rewrap_batches(&expected, raw_batches)?
     };
     Ok(Response::new(encode_batches_stream(expected, batches)))
 }

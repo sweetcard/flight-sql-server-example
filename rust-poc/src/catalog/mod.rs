@@ -4,14 +4,18 @@ pub mod mysql_store;
 pub mod reconciler;
 pub mod syncer;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 
 use crate::error::FlightSqlError;
+
+/// Fingerprint of the authoritative `engine_catalog_views` table: `(MAX(revision), SUM(revision))`.
+pub type CatalogFingerprint = (i64, String);
 
 /// Canonical persisted metadata for a single DuckDB view in the shared CatalogStore.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +29,53 @@ pub struct ViewRecord {
     pub revision: i64,
 }
 
+/// Consistent snapshot delta returned by `CatalogStore::load_all` / `load_delta`.
+/// Reading never mutates store-internal acknowledgement state (closes P0-04).
+#[derive(Debug, Clone)]
+pub struct CatalogDelta {
+    pub head_rev: i64,
+    pub fingerprint: CatalogFingerprint,
+    pub records: Vec<ViewRecord>,
+}
+
+/// Exact semantic mutation discovered by validating a Catalog DDL statement
+/// inside a rolled-back DuckDB transaction.
+#[derive(Debug, Clone)]
+pub enum CatalogMutation {
+    UpsertView {
+        view_name: String,
+        view_sql: String,
+        view_comment: Option<String>,
+        depends_on: Vec<String>,
+        /// True for plain `CREATE VIEW` (without `OR REPLACE` / `IF NOT EXISTS`):
+        /// Store MUST reject if an active non-deleted view already exists (closes P1-02).
+        require_absent: bool,
+    },
+    UpdateViewComment {
+        view_name: String,
+        comment: Option<String>,
+    },
+    UpsertColumnComment {
+        view_name: String,
+        column_name: String,
+        comment: Option<String>,
+    },
+    DeleteView {
+        view_name: String,
+    },
+}
+
+impl CatalogMutation {
+    pub fn view_name(&self) -> &str {
+        match self {
+            CatalogMutation::UpsertView { view_name, .. }
+            | CatalogMutation::UpdateViewComment { view_name, .. }
+            | CatalogMutation::UpsertColumnComment { view_name, .. }
+            | CatalogMutation::DeleteView { view_name } => view_name,
+        }
+    }
+}
+
 /// Pluggable shared metadata store backing stateless `:memory:` DuckDB replicas.
 /// Default production implementation: `MysqlCatalogStore` (OceanBase MySQL mode / MySQL 8.0).
 #[async_trait]
@@ -32,13 +83,33 @@ pub trait CatalogStore: Send + Sync {
     /// Ensure required tables / seed rows exist (idempotent).
     async fn ensure_schema(&self) -> Result<(), FlightSqlError>;
 
-    /// Full snapshot load for cold start. Returns `(max_revision, all_non_deleted_records)`.
-    async fn load_all(&self) -> Result<(i64, Vec<ViewRecord>), FlightSqlError>;
+    /// Full consistent snapshot load for cold start (active views + tombstones, P1-23 + P2-07).
+    /// Pure read — never pre-acknowledges local application state.
+    async fn load_all(&self) -> Result<CatalogDelta, FlightSqlError>;
 
-    /// Incremental delta load since `since_rev`. Returns `(max_revision, changed_records_including_tombstones)`.
-    async fn load_since(&self, since_rev: i64) -> Result<(i64, Vec<ViewRecord>), FlightSqlError>;
+    /// Pure-read incremental delta load against the caller's confirmed local `applied_revs`
+    /// and `last_applied_fp` (closes P0-03 & P0-04).
+    ///
+    /// Fast path: if the consistent snapshot fingerprint equals `last_applied_fp`, returns empty `records`.
+    /// Otherwise scans `(view_name, revision)` inside the SAME consistent read snapshot and returns
+    /// EVERY view whose authoritative revision exceeds `applied_revs.get(name)` (zero sliding-window gaps).
+    async fn load_delta(
+        &self,
+        applied_revs: &HashMap<String, i64>,
+        last_applied_fp: Option<&CatalogFingerprint>,
+    ) -> Result<CatalogDelta, FlightSqlError>;
 
-    /// Upsert a view definition (replaces existing view_sql & resets column comments, matching DuckDB semantics).
+    /// Atomically commit a set of mutations in a single database transaction with sorted row-lock
+    /// order, pre-state verification (P1-02), and strict revision monotonicity check (P1-07).
+    /// Returns `(view_name, assigned_revision)` for each mutated view.
+    async fn apply_mutations(
+        &self,
+        mutations: &[CatalogMutation],
+        updated_by: &str,
+    ) -> Result<Vec<(String, i64)>, FlightSqlError>;
+
+    /// Convenience wrapper for single-view upsert.
+    #[allow(dead_code)]
     async fn upsert_view(
         &self,
         view_name: &str,
@@ -46,41 +117,99 @@ pub trait CatalogStore: Send + Sync {
         view_comment: Option<&str>,
         depends_on: &[String],
         updated_by: &str,
-    ) -> Result<i64, FlightSqlError>;
+    ) -> Result<i64, FlightSqlError> {
+        let res = self
+            .apply_mutations(
+                &[CatalogMutation::UpsertView {
+                    view_name: view_name.to_string(),
+                    view_sql: view_sql.to_string(),
+                    view_comment: view_comment.map(|s| s.to_string()),
+                    depends_on: depends_on.to_vec(),
+                    require_absent: false,
+                }],
+                updated_by,
+            )
+            .await?;
+        Ok(res.into_iter().map(|(_, r)| r).max().unwrap_or(0))
+    }
 
-    /// Update a view's COMMENT ON VIEW metadata.
+    /// Convenience wrapper for single view comment update.
+    #[allow(dead_code)]
     async fn update_view_comment(
         &self,
         view_name: &str,
         comment: Option<&str>,
         updated_by: &str,
-    ) -> Result<i64, FlightSqlError>;
+    ) -> Result<i64, FlightSqlError> {
+        let res = self
+            .apply_mutations(
+                &[CatalogMutation::UpdateViewComment {
+                    view_name: view_name.to_string(),
+                    comment: comment.map(|s| s.to_string()),
+                }],
+                updated_by,
+            )
+            .await?;
+        Ok(res.into_iter().map(|(_, r)| r).max().unwrap_or(0))
+    }
 
-    /// Upsert a single column's COMMENT ON COLUMN metadata and bump the parent view's revision.
+    /// Convenience wrapper for single column comment upsert.
+    #[allow(dead_code)]
     async fn upsert_column_comment(
         &self,
         view_name: &str,
         column_name: &str,
         comment: Option<&str>,
         updated_by: &str,
-    ) -> Result<i64, FlightSqlError>;
+    ) -> Result<i64, FlightSqlError> {
+        let res = self
+            .apply_mutations(
+                &[CatalogMutation::UpsertColumnComment {
+                    view_name: view_name.to_string(),
+                    column_name: column_name.to_string(),
+                    comment: comment.map(|s| s.to_string()),
+                }],
+                updated_by,
+            )
+            .await?;
+        Ok(res.into_iter().map(|(_, r)| r).max().unwrap_or(0))
+    }
 
-    /// Soft-delete (tombstone) a view so peer replicas execute `DROP VIEW IF EXISTS`.
+    /// Convenience wrapper for single view tombstone.
+    #[allow(dead_code)]
     async fn mark_deleted(
         &self,
         view_name: &str,
         updated_by: &str,
-    ) -> Result<i64, FlightSqlError>;
+    ) -> Result<i64, FlightSqlError> {
+        let res = self
+            .apply_mutations(
+                &[CatalogMutation::DeleteView {
+                    view_name: view_name.to_string(),
+                }],
+                updated_by,
+            )
+            .await?;
+        Ok(res.into_iter().map(|(_, r)| r).max().unwrap_or(0))
+    }
 }
 
-/// Runtime observability and quarantine state for catalog synchronization on this replica.
+/// Runtime observability, local confirmation watermarks, and quarantine state for catalog sync.
 pub struct CatalogState {
     pub applied_revision: AtomicI64,
     pub initial_sync_done: AtomicBool,
     pub last_sync_epoch_secs: AtomicU64,
     pub consecutive_errors: AtomicU64,
+    /// Per-view revision CONFIRMED applied locally in DuckDB (active views and confirmed drops, P0-04).
+    pub applied_view_revs: DashMap<String, i64>,
     /// Quarantined poison-pill views (`view_name -> last_error_message`).
     pub broken_views: DashMap<String, String>,
+    /// Revision at which a quarantined view last failed (allows periodic self-healing retry without tight-looping).
+    pub quarantined_view_revs: DashMap<String, i64>,
+    /// Last epoch (secs) when quarantined views were re-attempted.
+    pub last_quarantine_retry_epoch: AtomicU64,
+    /// Last snapshot fingerprint whose local reconciliation completed with zero unconfirmed drop errors.
+    last_applied_fingerprint: Mutex<Option<CatalogFingerprint>>,
 }
 
 impl CatalogState {
@@ -90,7 +219,11 @@ impl CatalogState {
             initial_sync_done: AtomicBool::new(false),
             last_sync_epoch_secs: AtomicU64::new(0),
             consecutive_errors: AtomicU64::new(0),
+            applied_view_revs: DashMap::new(),
             broken_views: DashMap::new(),
+            quarantined_view_revs: DashMap::new(),
+            last_quarantine_retry_epoch: AtomicU64::new(0),
+            last_applied_fingerprint: Mutex::new(None),
         }
     }
 
@@ -102,11 +235,68 @@ impl CatalogState {
         self.applied_revision.fetch_max(rev, Ordering::SeqCst);
     }
 
+    /// Record that `view_name` at `rev` has been CONFIRMED applied (or dropped) locally in DuckDB.
+    pub fn confirm_applied(&self, view_name: &str, rev: i64) {
+        self.applied_view_revs
+            .entry(view_name.to_string())
+            .and_modify(|cur| {
+                if rev > *cur {
+                    *cur = rev;
+                }
+            })
+            .or_insert(rev);
+        self.broken_views.remove(view_name);
+        self.quarantined_view_revs.remove(view_name);
+    }
+
+    /// Record a quarantined (broken) view WITHOUT confirming it in `applied_view_revs`.
+    pub fn mark_quarantined(&self, view_name: &str, rev: i64, err: String) {
+        self.broken_views.insert(view_name.to_string(), err);
+        self.quarantined_view_revs
+            .insert(view_name.to_string(), rev);
+        self.last_quarantine_retry_epoch
+            .store(now_epoch_secs(), Ordering::Relaxed);
+    }
+
+    /// Return confirmed local revisions per view. When `include_quarantined` is false,
+    /// quarantined views are omitted so `load_delta` re-fetches and retries them for self-healing.
+    pub fn snapshot_effective_revs(&self, include_quarantined: bool) -> HashMap<String, i64> {
+        let mut map = HashMap::with_capacity(
+            self.applied_view_revs.len() + self.quarantined_view_revs.len(),
+        );
+        for e in self.applied_view_revs.iter() {
+            map.insert(e.key().clone(), *e.value());
+        }
+        if include_quarantined {
+            for e in self.quarantined_view_revs.iter() {
+                map.entry(e.key().clone())
+                    .and_modify(|cur| {
+                        if *e.value() > *cur {
+                            *cur = *e.value();
+                        }
+                    })
+                    .or_insert(*e.value());
+            }
+        }
+        map
+    }
+
+    pub fn last_applied_fingerprint(&self) -> Option<CatalogFingerprint> {
+        self.last_applied_fingerprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_applied_fingerprint(&self, fp: Option<CatalogFingerprint>) {
+        *self
+            .last_applied_fingerprint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = fp;
+    }
+
     pub fn mark_sync_success(&self) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = now_epoch_secs();
         self.last_sync_epoch_secs.store(now, Ordering::SeqCst);
         self.consecutive_errors.store(0, Ordering::SeqCst);
     }
@@ -120,10 +310,13 @@ impl CatalogState {
         if last == 0 {
             return 0;
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        now.saturating_sub(last)
+        now_epoch_secs().saturating_sub(last)
     }
+}
+
+pub fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }

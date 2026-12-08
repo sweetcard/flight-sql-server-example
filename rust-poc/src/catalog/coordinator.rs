@@ -44,7 +44,8 @@ impl CatalogCoordinator {
     /// Pull & reconcile latest catalog delta inline while caller ALREADY holds `ddl_mutex`
     /// (deadlock-free refresh for stale base-revision retry & `CreateIfNotExists` no-op sync).
     async fn refresh_local_under_ddl_lock(&self) -> Result<(), FlightSqlError> {
-        let effective_revs = self.state.snapshot_effective_revs(true);
+        // Omit quarantined revs on explicit conflict/no-op refresh so broken views also self-heal.
+        let effective_revs = self.state.snapshot_effective_revs(false);
         let delta = self.store.load_delta(&effective_revs, None).await?;
         if !delta.records.is_empty() {
             let engine = self.engine.clone();
@@ -69,9 +70,13 @@ impl CatalogCoordinator {
         let _ddl_guard = self.engine.ddl_mutex.lock().await;
 
         let upsert_mode = detect_upsert_mode(sql);
+        let is_create_or_replace = is_create_or_replace_view(sql);
 
-        // Up to 2 attempts: attempt 1 retries once after inline refresh on `STALE_BASE_REV`
-        for attempt in 0..2u8 {
+        // Retry bounded times after inline authoritative refresh on `STALE_BASE_REV`
+        // (closes P0-04 stale writer masking while maintaining liveness under multi-pod contention).
+        // Outer `await_with_deadline` also bounds total wall-clock time to `query_timeout`.
+        const MAX_STALE_ATTEMPTS: u8 = 32;
+        for attempt in 0..MAX_STALE_ATTEMPTS {
             // Snapshot locally confirmed per-view revisions BEFORE Phase 1 validation
             let local_revs: HashMap<String, i64> = self
                 .state
@@ -155,7 +160,11 @@ impl CatalogCoordinator {
                         }
                         Some(before_v) => {
                             let base_rev = local_revs.get(name).copied();
-                            if before_v.view_sql != after_v.view_sql {
+                            let comment_changed = before_v.view_comment != after_v.view_comment
+                                || before_v.column_comments != after_v.column_comments;
+                            if before_v.view_sql != after_v.view_sql
+                                || (is_create_or_replace && comment_changed)
+                            {
                                 let deps = extract_view_dependencies(
                                     &conn,
                                     name,
@@ -203,16 +212,45 @@ impl CatalogCoordinator {
                     }
                 }
 
-                let _ = conn.execute_batch("ROLLBACK");
-
-                // Empty-diff DROP VIEW [IF EXISTS] in 'main' schema (heals quarantined poison-pill views)
+                // Empty-diff fallbacks in 'main' schema:
+                // 1) DROP VIEW [IF EXISTS] (heals quarantined poison-pill views)
+                // 2) CREATE OR REPLACE VIEW whose SQL matches this pod's local copy while
+                //    authoritative CatalogStore may hold a newer definition from another pod
                 if muts.is_empty() {
                     if let Some(dropped_name) = parse_drop_view_target(&sql_owned) {
                         muts.push(CatalogMutation::DeleteView {
                             view_name: dropped_name,
                         });
+                    } else if is_create_or_replace {
+                        if let Some(target_name) = parse_create_or_replace_view_target(&sql_owned) {
+                            let matched = after
+                                .get_key_value(&target_name)
+                                .or_else(|| {
+                                    after
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(&target_name))
+                                });
+                            if let Some((actual_name, after_v)) = matched {
+                                let deps = extract_view_dependencies(
+                                    &conn,
+                                    actual_name,
+                                    &after_v.view_sql,
+                                    &known_views,
+                                );
+                                muts.push(CatalogMutation::UpsertView {
+                                    view_name: actual_name.clone(),
+                                    view_sql: after_v.view_sql.clone(),
+                                    view_comment: after_v.view_comment.clone(),
+                                    column_comments: after_v.column_comments.clone(),
+                                    depends_on: deps,
+                                    mode: UpsertMode::Replace,
+                                });
+                            }
+                        }
                     }
                 }
+
+                let _ = conn.execute_batch("ROLLBACK");
 
                 Ok(muts)
             })
@@ -223,10 +261,11 @@ impl CatalogCoordinator {
             // Phase 2: Commit ALL mutations atomically in ONE database transaction (P1-01, P1-02, P1-07)
             let assigned = match self.store.apply_mutations(&mutations, &self.instance_id).await {
                 Ok(a) => a,
-                Err(e) if attempt == 0 && e.to_string().contains("STALE_BASE_REV") => {
+                Err(e) if attempt + 1 < MAX_STALE_ATTEMPTS && e.to_string().contains("STALE_BASE_REV") => {
                     // P0-04 Blocker #1: Another pod updated the view's SQL since our last sync.
-                    // Refresh local DuckDB to authoritative definition (D2) and re-validate + retry ONCE!
-                    tracing::info!(
+                    // Immediately refresh local DuckDB to authoritative definition (D2) and re-validate + retry!
+                    tracing::debug!(
+                        attempt = attempt + 1,
                         error = %e,
                         "Stale base revision detected during catalog comment DDL; refreshing local catalog and retrying"
                     );
@@ -319,6 +358,68 @@ fn detect_upsert_mode(sql: &str) -> UpsertMode {
         }
     }
     UpsertMode::Replace
+}
+
+fn is_create_or_replace_view(sql: &str) -> bool {
+    let toks = crate::engine::classify::leading_keywords(sql, 5);
+    toks.first().map(|s| s.as_str()) == Some("CREATE")
+        && toks.get(1).map(|s| s.as_str()) == Some("OR")
+        && toks.get(2).map(|s| s.as_str()) == Some("REPLACE")
+        && toks.get(3).map(|s| s.as_str()) == Some("VIEW")
+}
+
+/// Extract `'main'`-schema view name from `CREATE OR REPLACE VIEW [cat.][main.]<name> ...`.
+fn parse_create_or_replace_view_target(sql: &str) -> Option<String> {
+    let tokens = tokenize_preserving_case(sql);
+    let mut idx = 0usize;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("CREATE") {
+        return None;
+    }
+    idx += 1;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("OR") {
+        return None;
+    }
+    idx += 1;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("REPLACE") {
+        return None;
+    }
+    idx += 1;
+    if !tokens.get(idx)?.eq_ignore_ascii_case("VIEW") {
+        return None;
+    }
+    idx += 1;
+
+    let mut parts: Vec<&str> = Vec::new();
+    let first = tokens.get(idx)?;
+    if matches!(first.as_str(), "." | ";" | "(" | ")") {
+        return None;
+    }
+    parts.push(first.as_str());
+    idx += 1;
+
+    while tokens.get(idx).map(|s| s.as_str()) == Some(".") {
+        idx += 1;
+        let next = tokens.get(idx)?;
+        if matches!(next.as_str(), "." | ";" | "(" | ")") {
+            return None;
+        }
+        parts.push(next.as_str());
+        idx += 1;
+    }
+
+    if parts.len() == 2 {
+        if !unquote_ident_token(parts[0]).eq_ignore_ascii_case("main") {
+            return None;
+        }
+    } else if parts.len() == 3 {
+        if !unquote_ident_token(parts[1]).eq_ignore_ascii_case("main") {
+            return None;
+        }
+    } else if parts.len() > 3 {
+        return None;
+    }
+
+    Some(unquote_ident_token(parts.last()?))
 }
 
 /// Tokenize SQL preserving original identifier casing and stripping `--` / `/* */` comments (P1-21).
@@ -655,5 +756,108 @@ mod tests {
             .collect();
         assert!(active.contains(&"v_renamed"));
         assert!(!active.contains(&"v_unique"));
+    }
+
+    #[tokio::test]
+    async fn test_same_sql_replace_clears_comments_and_multi_comment_batch_no_self_stale() {
+        let store = Arc::new(MemoryCatalogStore::new());
+        let engine_a = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state_a = Arc::new(CatalogState::new());
+        let coord_a = CatalogCoordinator::new(store.clone(), engine_a.clone(), state_a.clone(), "pod-a".into());
+
+        let engine_b = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state_b = Arc::new(CatalogState::new());
+        let coord_b = CatalogCoordinator::new(store.clone(), engine_b.clone(), state_b.clone(), "pod-b".into());
+
+        // 1. Create view + BOTH view comment & column comment (exact Suite A2 pattern!)
+        coord_a
+            .execute_catalog_ddl("CREATE OR REPLACE VIEW \"四川分司保单汇总\" AS SELECT 1 AS \"总保费汇总\", 2 AS \"件数\"")
+            .await
+            .unwrap();
+        coord_a
+            .execute_catalog_ddl(
+                "COMMENT ON VIEW \"四川分司保单汇总\" IS '初始视图注'; \
+                 COMMENT ON COLUMN \"四川分司保单汇总\".\"总保费汇总\" IS '初始列注1'; \
+                 COMMENT ON COLUMN \"四川分司保单汇总\".\"件数\" IS '初始列注2';",
+            )
+            .await
+            .unwrap();
+
+        // Sync Pod B to same rev
+        {
+            let delta = store.load_all().await.unwrap();
+            let conn_b = engine_b.open_dedicated_connection().unwrap();
+            reconcile_records(&conn_b, &delta.records, &state_b);
+        }
+
+        // 2. Re-run CREATE OR REPLACE VIEW with IDENTICAL SQL -> clears view + column comments
+        //    without triggering self-STALE_BASE_REV!
+        coord_a
+            .execute_catalog_ddl("CREATE OR REPLACE VIEW \"四川分司保单汇总\" AS SELECT 1 AS \"总保费汇总\", 2 AS \"件数\"")
+            .await
+            .unwrap();
+
+        let delta = store.load_all().await.unwrap();
+        let rec = delta
+            .records
+            .iter()
+            .find(|r| r.view_name == "四川分司保单汇总" && !r.deleted)
+            .unwrap();
+        assert_eq!(rec.view_comment, None);
+        assert!(rec.column_comments.is_empty());
+
+        // 3. Stale Pod B runs multi-comment batch against outdated local rev -> detects STALE_BASE_REV,
+        //    refreshes once, and commits BOTH view + column comments atomically!
+        coord_b
+            .execute_catalog_ddl(
+                "COMMENT ON VIEW \"四川分司保单汇总\" IS '刷新后视图注'; \
+                 COMMENT ON COLUMN \"四川分司保单汇总\".\"总保费汇总\" IS '刷新后列注';",
+            )
+            .await
+            .unwrap();
+
+        let delta2 = store.load_all().await.unwrap();
+        let rec2 = delta2
+            .records
+            .iter()
+            .find(|r| r.view_name == "四川分司保单汇总" && !r.deleted)
+            .unwrap();
+        assert_eq!(rec2.view_comment.as_deref(), Some("刷新后视图注"));
+        assert_eq!(
+            rec2.column_comments.get("总保费汇总").map(|s| s.as_str()),
+            Some("刷新后列注")
+        );
+
+        // 4. Pod A changes view to D2 (no comments); stale Pod B (still holding D1 locally with no comments)
+        //    executes CREATE OR REPLACE VIEW back to D1 -> MUST still commit D1 authoritatively!
+        coord_a
+            .execute_catalog_ddl("CREATE OR REPLACE VIEW v_idemp AS SELECT 1 AS x")
+            .await
+            .unwrap();
+        {
+            let delta = store.load_all().await.unwrap();
+            let conn_b = engine_b.open_dedicated_connection().unwrap();
+            reconcile_records(&conn_b, &delta.records, &state_b);
+        }
+        coord_a
+            .execute_catalog_ddl("CREATE OR REPLACE VIEW v_idemp AS SELECT 2 AS x")
+            .await
+            .unwrap();
+        coord_b
+            .execute_catalog_ddl("CREATE OR REPLACE VIEW v_idemp AS SELECT 1 AS x")
+            .await
+            .unwrap();
+
+        let delta3 = store.load_all().await.unwrap();
+        let rec3 = delta3
+            .records
+            .iter()
+            .find(|r| r.view_name == "v_idemp" && !r.deleted)
+            .unwrap();
+        assert!(
+            rec3.view_sql.contains("SELECT 1"),
+            "CREATE OR REPLACE VIEW matching stale local SQL must still overwrite remote D2, got: {}",
+            rec3.view_sql
+        );
     }
 }

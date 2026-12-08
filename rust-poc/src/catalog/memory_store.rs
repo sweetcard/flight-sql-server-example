@@ -105,6 +105,10 @@ impl CatalogStore for MemoryCatalogStore {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut staged = g.views.clone();
+        let initial_revs: HashMap<String, i64> = staged
+            .iter()
+            .map(|(n, v)| (n.clone(), v.revision))
+            .collect();
         let mut staged_rev = g.rev;
         let mut assigned = Vec::with_capacity(mutations.len());
 
@@ -174,10 +178,10 @@ impl CatalogStore for MemoryCatalogStore {
                         )));
                     }
                     if let Some(exp) = expected_base_rev {
-                        if v.revision != *exp {
+                        let base_rev = initial_revs.get(view_name).copied().unwrap_or(v.revision);
+                        if base_rev != *exp {
                             return Err(FlightSqlError::CatalogStore(format!(
-                                "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {}",
-                                v.revision
+                                "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {base_rev}"
                             )));
                         }
                     }
@@ -208,10 +212,10 @@ impl CatalogStore for MemoryCatalogStore {
                         )));
                     }
                     if let Some(exp) = expected_base_rev {
-                        if v.revision != *exp {
+                        let base_rev = initial_revs.get(view_name).copied().unwrap_or(v.revision);
+                        if base_rev != *exp {
                             return Err(FlightSqlError::CatalogStore(format!(
-                                "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {}",
-                                v.revision
+                                "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {base_rev}"
                             )));
                         }
                     }

@@ -592,6 +592,13 @@ impl CatalogStore for MysqlCatalogStore {
                 .map(|(n, rev, del)| (n, (rev, del != 0)))
                 .collect();
 
+            // Preserve pre-batch authoritative revisions so multiple comment mutations on the
+            // same view within one atomic batch all validate against the locked initial rev!
+            let initial_revs: HashMap<String, i64> = state_map
+                .iter()
+                .map(|(n, (rev, _))| (n.clone(), *rev))
+                .collect();
+
             let mut out: Vec<AppliedMutationResult> = Vec::with_capacity(mutations.len());
 
             for m in mutations {
@@ -862,10 +869,11 @@ impl CatalogStore for MysqlCatalogStore {
                         }
                         // P0-04 / Blocker #1: Reject stale writer commenting on outdated view definition!
                         if let Some(exp) = expected_base_rev {
-                            if prev_rev != *exp {
+                            let base_rev = initial_revs.get(view_name).copied().unwrap_or(prev_rev);
+                            if base_rev != *exp {
                                 return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
                                     format!(
-                                        "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {prev_rev}"
+                                        "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {base_rev}"
                                     ),
                                 )));
                             }
@@ -915,10 +923,11 @@ impl CatalogStore for MysqlCatalogStore {
                         }
                         // P0-04 / Blocker #1: Reject stale writer commenting on outdated view definition!
                         if let Some(exp) = expected_base_rev {
-                            if prev_rev != *exp {
+                            let base_rev = initial_revs.get(view_name).copied().unwrap_or(prev_rev);
+                            if base_rev != *exp {
                                 return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
                                     format!(
-                                        "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {prev_rev}"
+                                        "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {base_rev}"
                                     ),
                                 )));
                             }

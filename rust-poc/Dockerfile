@@ -14,9 +14,10 @@ RUN mkdir -p src && \
     cargo build --locked --release --bin flight_sql_server 2>/dev/null || true && \
     rm -rf src
 
-# Copy actual source and build with --locked (remove stale binary from dep cache)
+# Copy actual source and build with --locked (invalidate dummy-main fingerprint & binary)
 COPY rust-poc/src/ src/
-RUN rm -f target/release/flight_sql_server target/release/deps/flight_sql_* && \
+RUN touch src/main.rs && \
+    rm -rf target/release/flight_sql_server target/release/deps/flight_sql_* target/release/.fingerprint/flight-sql-poc-* && \
     cargo build --locked --release --bin flight_sql_server
 
 # ---- Stage 2: Runtime ----
@@ -69,8 +70,8 @@ ENV JWT_TTL_SECS="86400"
 ENV MALLOC_ARENA_MAX="4"
 USER flight
 
-# Offline self-test at image build time: verifies all extensions, Arrow 1.0 lock, and sandbox
-RUN /usr/local/bin/flight_sql_server --self-test --duckdb-sandbox=true
+# Offline self-test at image build time: verifies real binary, extensions, Arrow 1.0 lock, and sandbox
+RUN /usr/local/bin/flight_sql_server --self-test --duckdb-sandbox=true 2>&1 | grep -q "Engine self-test PASSED"
 
 ENTRYPOINT ["/opt/flight_sql/docker-entrypoint.sh"]
 CMD []

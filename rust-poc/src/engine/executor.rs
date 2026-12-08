@@ -370,19 +370,40 @@ impl Executor {
                     }
 
                     // Fallback A: Transaction referencing a session TEMP TABLE (not visible to fresh C API conn)
-                    if let ConnTarget::Txn(ref txn_lease) = target {
-                        if cls.kind == StatementKind::Dml && !cls.has_returning {
-                            return Ok(PreparedSchemaResult {
-                                dataset_schema: Arc::new(Schema::empty()),
-                                parameter_schema: Arc::new(Schema::empty()),
-                                spooled_key: None,
-                            });
+                    // Restricted read-only callers cannot create TEMP tables and require native proof -> never fallback!
+                    if !enforce_readonly_native {
+                        if let ConnTarget::Txn(ref txn_lease) = target {
+                            if cls.kind == StatementKind::Dml && !cls.has_returning {
+                                return Ok(PreparedSchemaResult {
+                                    dataset_schema: Arc::new(Schema::empty()),
+                                    parameter_schema: Arc::new(Schema::empty()),
+                                    spooled_key: None,
+                                });
+                            }
+                            if cls.kind == StatementKind::Query && cls.statement_count == 1 {
+                                return self
+                                    .fallback_introspect_on_txn(
+                                        sql,
+                                        txn_lease.clone(),
+                                        &cls,
+                                        sub,
+                                        role,
+                                        prepare_deadline,
+                                    )
+                                    .await;
+                            }
                         }
-                        if cls.kind == StatementKind::Query && cls.statement_count == 1 {
+
+                        // Fallback B: Unpreparable read-only query (e.g. PIVOT/UNPIVOT/SUMMARIZE/SHOW)
+                        // Strictly disabled for restricted read-only / non-admin callers (closes P0-01 zero-execution guarantee!).
+                        if cls.kind == StatementKind::Query
+                            && cls.is_read_only_unpreparable_candidate
+                            && cls.statement_count == 1
+                        {
                             return self
-                                .fallback_introspect_on_txn(
+                                .fallback_spool_unpreparable_query(
                                     sql,
-                                    txn_lease.clone(),
+                                    target,
                                     &cls,
                                     sub,
                                     role,
@@ -390,23 +411,6 @@ impl Executor {
                                 )
                                 .await;
                         }
-                    }
-
-                    // Fallback B: Unpreparable read-only query (e.g. PIVOT/UNPIVOT/SUMMARIZE/SHOW)
-                    if cls.kind == StatementKind::Query
-                        && cls.is_read_only_unpreparable_candidate
-                        && cls.statement_count == 1
-                    {
-                        return self
-                            .fallback_spool_unpreparable_query(
-                                sql,
-                                target,
-                                &cls,
-                                sub,
-                                role,
-                                prepare_deadline,
-                            )
-                            .await;
                     }
 
                     return Err(Status::internal(format!("Prepare failed: {err_msg}")));

@@ -317,7 +317,6 @@ async fn sync_once_detached_locked(
 
     let since_rev = state.applied_revision();
     let mut applied_count = 0usize;
-    let mut all_drops_ok = true;
 
     if !delta.records.is_empty() {
         let _ddl_guard = engine.ddl_mutex.clone().lock_owned().await;
@@ -333,7 +332,7 @@ async fn sync_once_detached_locked(
         .map_err(FlightSqlError::Internal)?;
 
         applied_count = report.applied_views + report.dropped_views;
-        all_drops_ok = report.failed_drops == 0;
+        let all_drops_ok = report.failed_drops == 0;
         metrics
             .catalog_broken_views_count
             .set(report.broken_views as i64);
@@ -536,8 +535,11 @@ mod tests {
         let syncer = CatalogSyncer::new(store.clone(), engine.clone(), state.clone(), MetricsState::new().metrics);
 
         // Start sync_now (pulling R1) and time out the RPC waiter while detached sync is paused
+        let ent1 = entered.clone();
+        let ent1_fut = ent1.notified();
         let timed_out = tokio::time::timeout(Duration::from_millis(60), syncer.sync_now()).await;
         assert!(timed_out.is_err(), "sync_now RPC wait should time out while store is paused");
+        ent1_fut.await;
 
         // Detached sync MUST still hold sync_lock so a subsequent sync does not race it
         assert!(syncer.sync_lock.try_lock().is_err(), "R4-P0-01: sync_lock released early on timeout!");

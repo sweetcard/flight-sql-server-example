@@ -1175,15 +1175,17 @@ def main():
                                     view_prefix=vname,
                                 )
                                 live_rec = (live_snap.get("views") or {}).get(vname)
-                                if live_rec is not None:
-                                    live_hash = compute_view_sql_sha256(live_rec["sql"])
-                                    if live_hash != expected_hash:
-                                        drifted_at_drop.append(vname)
-                                        print(
-                                            f"  [SKIP DRIFTED-AT-DROP] '{vname}' changed on target before DROP (preserved)!",
-                                            file=sys.stderr,
-                                        )
-                                        continue
+                                if live_rec is None:
+                                    actually_dropped.add(vname)
+                                    continue
+                                live_hash = compute_view_sql_sha256(live_rec["sql"])
+                                if live_hash != expected_hash:
+                                    drifted_at_drop.append(vname)
+                                    print(
+                                        f"  [SKIP DRIFTED-AT-DROP] '{vname}' changed on target before DROP (preserved)!",
+                                        file=sys.stderr,
+                                    )
+                                    continue
                             flight_exec_ddl(target_conn, f"DROP VIEW IF EXISTS {quote_ident(vname)}")
                             dropped += 1
                             actually_dropped.add(vname)
@@ -1216,8 +1218,10 @@ def main():
                                 vname, {"sql_sha256": compute_view_sql_sha256(srec["sql"])}
                             )
                     else:
+                        # Only refresh hash for entries that ALREADY hold verified v3 sql_sha256
+                        # (NEVER auto-upgrade hashless legacy v2 entries on a zero-write diff!).
                         for vname, srec in src_views.items():
-                            if vname in merged_entries:
+                            if vname in merged_entries and merged_entries[vname].get("sql_sha256"):
                                 merged_entries[vname] = {
                                     "sql_sha256": compute_view_sql_sha256(srec["sql"])
                                 }

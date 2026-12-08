@@ -101,6 +101,8 @@ pub fn verify_native_readonly(
     let _prepared = PreparedGuard(prepared_ptr);
 
     if prep_state != libduckdb_sys::DuckDBSuccess || prepared_ptr.is_null() {
+        // P0-01 strict fail-closed: NEVER admit a restricted read-only / non-admin statement
+        // without a successful native DuckDB prepared statement whose type is verified read-only!
         let err_msg = unsafe {
             let err_ptr = libduckdb_sys::duckdb_prepare_error(prepared_ptr);
             if err_ptr.is_null() {
@@ -109,28 +111,6 @@ pub fn verify_native_readonly(
                 CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
             }
         };
-        let lower = err_msg.to_ascii_lowercase();
-        let is_missing_obj = lower.contains("does not exist")
-            || lower.contains("catalog error")
-            || lower.contains("binder error");
-        let is_unpreparable_syntax = lower.contains("not implemented")
-            || lower.contains("cannot prepare")
-            || lower.contains("pivot");
-
-        // P0-01 fail-closed:
-        // - Missing-object / catalog / binder / permission errors MUST NEVER pass here so caller
-        //   syncs and re-verifies natively (or rejects)!
-        // - Only genuine DuckDB unpreparable read-only syntax (e.g. PIVOT/UNPIVOT) with C-API
-        //   confirmed stmt_count == 1 AND zero mutating/admin keywords outside literals may proceed.
-        if !is_missing_obj
-            && is_unpreparable_syntax
-            && cls.kind == StatementKind::Query
-            && cls.statement_count == 1
-            && cls.is_read_only_unpreparable_candidate
-            && has_no_mutation_keywords(sql)
-        {
-            return Ok(());
-        }
         return Err(err_msg);
     }
 
@@ -144,141 +124,6 @@ pub fn verify_native_readonly(
         );
     }
     Ok(())
-}
-
-/// Strict token scanner verifying zero mutating/admin SQL keywords exist outside string literals,
-/// quoted identifiers, and SQL comments (hardens the unpreparable read-only fallback, P0-01).
-pub fn has_no_mutation_keywords(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        // Line comment
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Block comment (nested)
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Single-quoted string literal
-        if b == b'\'' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Double-quoted identifier
-        if b == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'"' {
-                    if i + 1 < len && bytes[i + 1] == b'"' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Dollar-quoted literal ($tag$...$tag$)
-        if b == b'$' {
-            let mut j = i + 1;
-            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            if j < len && bytes[j] == b'$' {
-                let tag = &bytes[i..=j];
-                i = j + 1;
-                while i + tag.len() <= len {
-                    if &bytes[i..i + tag.len()] == tag {
-                        i += tag.len();
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = sql[start..i].to_ascii_uppercase();
-            if matches!(
-                word.as_str(),
-                "INSERT"
-                    | "UPDATE"
-                    | "DELETE"
-                    | "MERGE"
-                    | "CREATE"
-                    | "DROP"
-                    | "ALTER"
-                    | "TRUNCATE"
-                    | "COPY"
-                    | "ATTACH"
-                    | "DETACH"
-                    | "PRAGMA"
-                    | "CALL"
-                    | "SET"
-                    | "RESET"
-                    | "EXPORT"
-                    | "IMPORT"
-                    | "CHECKPOINT"
-                    | "VACUUM"
-                    | "LOAD"
-                    | "INSTALL"
-                    | "BEGIN"
-                    | "COMMIT"
-                    | "ROLLBACK"
-                    | "ANALYZE"
-                    | "COMMENT"
-            ) {
-                return false;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    true
 }
 
 /// Introspect both dataset_schema and parameter_schema using DuckDB's native C API
@@ -634,5 +479,40 @@ mod tests {
         let cls = classify_sql(sql);
         let err = introspect_prepared_schemas(&raw, sql, &cls, true).err().unwrap();
         assert!(err.contains("PERMISSION_DENIED"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_p0_01_prepare_failure_never_admitted_without_native_proof() {
+        let engine = Engine::open(EngineConfig::default()).unwrap();
+        let raw = engine.open_raw_connection().unwrap();
+
+        // Valid native read-only queries succeed with native DuckDB C API proof
+        for ok_sql in [
+            "SELECT 1 AS a",
+            "EXPLAIN SELECT 1 AS a",
+            "PRAGMA version",
+        ] {
+            let cls = classify_sql(ok_sql);
+            assert!(
+                verify_native_readonly(&raw, ok_sql, &cls).is_ok(),
+                "Expected native read-only proof to pass for: {ok_sql}"
+            );
+        }
+
+        // ANY statement that fails native DuckDB prepare (including unpreparable PIVOT / missing
+        // object / binder error / syntax error / writable CTE) MUST fail closed (never Ok(()))!
+        for fail_sql in [
+            "PIVOT (SELECT 'A' AS k, 1 AS v) ON k USING SUM(v)",
+            "PIVOT nonexistent_pivot_tbl ON k USING SUM(v)",
+            "SELECT * FROM nonexistent_view_r5",
+            "SHOW TABLES FROM nonexistent_schema",
+            "WITH cte AS (SELECT 1 AS x) INSERT INTO t SELECT * FROM cte",
+        ] {
+            let cls = classify_sql(fail_sql);
+            assert!(
+                verify_native_readonly(&raw, fail_sql, &cls).is_err(),
+                "P0-01 VIOLATED: prepare failure was admitted without native proof for: {fail_sql}"
+            );
+        }
     }
 }

@@ -38,6 +38,26 @@ pub struct CatalogDelta {
     pub records: Vec<ViewRecord>,
 }
 
+/// Write semantics for `CatalogMutation::UpsertView` enforced authoritatively under `FOR UPDATE` (P1-02 + P1-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertMode {
+    /// Plain `CREATE VIEW` or target of `ALTER VIEW ... RENAME TO <new>`: MUST fail if an active view already exists.
+    CreateStrict,
+    /// `CREATE VIEW IF NOT EXISTS`: MUST keep the existing authoritative view untouched if already active (no-op).
+    CreateIfNotExists,
+    /// `CREATE OR REPLACE VIEW`: atomically replaces existing view strictly if `new_rev > existing_rev`.
+    Replace,
+}
+
+/// Result for a single mutated view returned by `CatalogStore::apply_mutations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedMutationResult {
+    pub view_name: String,
+    pub revision: i64,
+    /// False when `CreateIfNotExists` observed an already-active authoritative view and left it untouched.
+    pub applied: bool,
+}
+
 /// Exact semantic mutation discovered by validating a Catalog DDL statement
 /// inside a rolled-back DuckDB transaction.
 #[derive(Debug, Clone)]
@@ -46,19 +66,24 @@ pub enum CatalogMutation {
         view_name: String,
         view_sql: String,
         view_comment: Option<String>,
+        /// Full column comments for this view (critical for preserving column comments on `ALTER VIEW RENAME`).
+        column_comments: BTreeMap<String, String>,
         depends_on: Vec<String>,
-        /// True for plain `CREATE VIEW` (without `OR REPLACE` / `IF NOT EXISTS`):
-        /// Store MUST reject if an active non-deleted view already exists (closes P1-02).
-        require_absent: bool,
+        mode: UpsertMode,
     },
     UpdateViewComment {
         view_name: String,
         comment: Option<String>,
+        /// Writer's locally confirmed revision for `view_name` when validating this comment.
+        /// Store rejects with `STALE_BASE_REV` if authoritative revision moved ahead (closes P0-04 stale writer).
+        expected_base_rev: Option<i64>,
     },
     UpsertColumnComment {
         view_name: String,
         column_name: String,
         comment: Option<String>,
+        /// Writer's locally confirmed revision for `view_name` when validating this comment (closes P0-04 stale writer).
+        expected_base_rev: Option<i64>,
     },
     DeleteView {
         view_name: String,
@@ -101,12 +126,11 @@ pub trait CatalogStore: Send + Sync {
 
     /// Atomically commit a set of mutations in a single database transaction with sorted row-lock
     /// order, pre-state verification (P1-02), and strict revision monotonicity check (P1-07).
-    /// Returns `(view_name, assigned_revision)` for each mutated view.
     async fn apply_mutations(
         &self,
         mutations: &[CatalogMutation],
         updated_by: &str,
-    ) -> Result<Vec<(String, i64)>, FlightSqlError>;
+    ) -> Result<Vec<AppliedMutationResult>, FlightSqlError>;
 
     /// Convenience wrapper for single-view upsert.
     #[allow(dead_code)]
@@ -124,13 +148,14 @@ pub trait CatalogStore: Send + Sync {
                     view_name: view_name.to_string(),
                     view_sql: view_sql.to_string(),
                     view_comment: view_comment.map(|s| s.to_string()),
+                    column_comments: BTreeMap::new(),
                     depends_on: depends_on.to_vec(),
-                    require_absent: false,
+                    mode: UpsertMode::Replace,
                 }],
                 updated_by,
             )
             .await?;
-        Ok(res.into_iter().map(|(_, r)| r).max().unwrap_or(0))
+        Ok(res.into_iter().map(|r| r.revision).max().unwrap_or(0))
     }
 
     /// Convenience wrapper for single view comment update.
@@ -146,11 +171,12 @@ pub trait CatalogStore: Send + Sync {
                 &[CatalogMutation::UpdateViewComment {
                     view_name: view_name.to_string(),
                     comment: comment.map(|s| s.to_string()),
+                    expected_base_rev: None,
                 }],
                 updated_by,
             )
             .await?;
-        Ok(res.into_iter().map(|(_, r)| r).max().unwrap_or(0))
+        Ok(res.into_iter().map(|r| r.revision).max().unwrap_or(0))
     }
 
     /// Convenience wrapper for single column comment upsert.
@@ -168,11 +194,12 @@ pub trait CatalogStore: Send + Sync {
                     view_name: view_name.to_string(),
                     column_name: column_name.to_string(),
                     comment: comment.map(|s| s.to_string()),
+                    expected_base_rev: None,
                 }],
                 updated_by,
             )
             .await?;
-        Ok(res.into_iter().map(|(_, r)| r).max().unwrap_or(0))
+        Ok(res.into_iter().map(|r| r.revision).max().unwrap_or(0))
     }
 
     /// Convenience wrapper for single view tombstone.
@@ -190,7 +217,7 @@ pub trait CatalogStore: Send + Sync {
                 updated_by,
             )
             .await?;
-        Ok(res.into_iter().map(|(_, r)| r).max().unwrap_or(0))
+        Ok(res.into_iter().map(|r| r.revision).max().unwrap_or(0))
     }
 }
 

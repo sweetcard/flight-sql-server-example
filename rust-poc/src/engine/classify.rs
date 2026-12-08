@@ -68,8 +68,18 @@ fn classify_single_statement(stmt: &str) -> (StatementKind, bool, bool) {
     let t2 = tokens.get(2).map(|s| s.as_str()).unwrap_or("");
 
     let kind = match t0 {
-        "SELECT" | "VALUES" | "TABLE" | "FROM" | "EXPLAIN" | "DESCRIBE" | "DESC" | "SHOW"
-        | "SUMMARIZE" | "PIVOT" | "UNPIVOT" => StatementKind::Query,
+        "SELECT" | "VALUES" | "TABLE" | "FROM" | "DESCRIBE" | "DESC" | "SHOW" | "SUMMARIZE"
+        | "PIVOT" | "UNPIVOT" => StatementKind::Query,
+
+        // EXPLAIN ANALYZE actually executes its inner statement (which could be DML/COPY);
+        // treat EXPLAIN ANALYZE as non-readonly unless inner statement is proven read-only.
+        "EXPLAIN" => {
+            if t1 == "ANALYZE" {
+                StatementKind::PragmaOrCall
+            } else {
+                StatementKind::Query
+            }
+        }
 
         // Writable CTEs (e.g. `WITH cte AS (...) INSERT/UPDATE/DELETE/MERGE ...`) MUST be classified as Dml!
         "WITH" => {

@@ -7,7 +7,10 @@ use async_trait::async_trait;
 use mysql_async::prelude::*;
 use mysql_async::{IsolationLevel, Opts, Pool, PoolConstraints, PoolOpts, TxOpts};
 
-use crate::catalog::{CatalogDelta, CatalogFingerprint, CatalogMutation, CatalogStore, ViewRecord};
+use crate::catalog::{
+    AppliedMutationResult, CatalogDelta, CatalogFingerprint, CatalogMutation, CatalogStore,
+    UpsertMode, ViewRecord,
+};
 use crate::error::FlightSqlError;
 
 /// Maximum retry attempts for deterministic pre-commit OceanBase / MySQL contention errors
@@ -546,7 +549,7 @@ impl CatalogStore for MysqlCatalogStore {
         &self,
         mutations: &[CatalogMutation],
         updated_by: &str,
-    ) -> Result<Vec<(String, i64)>, FlightSqlError> {
+    ) -> Result<Vec<AppliedMutationResult>, FlightSqlError> {
         if mutations.is_empty() {
             return Ok(Vec::new());
         }
@@ -589,7 +592,7 @@ impl CatalogStore for MysqlCatalogStore {
                 .map(|(n, rev, del)| (n, (rev, del != 0)))
                 .collect();
 
-            let mut out: Vec<(String, i64)> = Vec::with_capacity(mutations.len());
+            let mut out: Vec<AppliedMutationResult> = Vec::with_capacity(mutations.len());
 
             for m in mutations {
                 match m {
@@ -597,25 +600,39 @@ impl CatalogStore for MysqlCatalogStore {
                         view_name,
                         view_sql,
                         view_comment,
+                        column_comments,
                         depends_on,
-                        require_absent,
+                        mode,
                     } => {
-                        // P1-02: Enforce non-existence for plain `CREATE VIEW`
-                        if *require_absent {
-                            if let Some(&(_, is_deleted)) = state_map.get(view_name) {
-                                if !is_deleted {
+                        let existing = state_map.get(view_name).copied();
+                        let deps_json =
+                            serde_json::to_string(depends_on).unwrap_or_else(|_| "[]".to_string());
+
+                        // P1-02: Enforce authoritative pre-state for CreateStrict / CreateIfNotExists
+                        if let Some((existing_rev, false)) = existing {
+                            match mode {
+                                UpsertMode::CreateStrict => {
                                     return Err(TxAttemptError::Fatal(
                                         FlightSqlError::InvalidArgument(format!(
                                             "Catalog Error: View with name \"{view_name}\" already exists!"
                                         )),
                                     ));
                                 }
+                                UpsertMode::CreateIfNotExists => {
+                                    out.push(AppliedMutationResult {
+                                        view_name: view_name.clone(),
+                                        revision: existing_rev,
+                                        applied: false,
+                                    });
+                                    continue;
+                                }
+                                UpsertMode::Replace => {}
                             }
                         }
 
                         let rev = Self::next_revision(&mut tx).await?;
                         // P1-07: Enforce strict per-view revision monotonicity after FOR UPDATE
-                        if let Some(&(prev_rev, _)) = state_map.get(view_name) {
+                        if let Some((prev_rev, _)) = existing {
                             if rev <= prev_rev {
                                 return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
                                     format!(
@@ -625,9 +642,179 @@ impl CatalogStore for MysqlCatalogStore {
                             }
                         }
 
-                        let deps_json =
-                            serde_json::to_string(depends_on).unwrap_or_else(|_| "[]".to_string());
+                        match mode {
+                            UpsertMode::CreateStrict => {
+                                match existing {
+                                    None => {
+                                        // Plain INSERT (no ON DUPLICATE KEY UPDATE): primary key atomically
+                                        // serializes dual-miss concurrent first-create races even under READ-COMMITTED!
+                                        if let Err(e) = tx
+                                            .exec_drop(
+                                                "INSERT INTO engine_catalog_views \
+                                                    (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
+                                                 VALUES (?, ?, ?, ?, 0, ?, ?)",
+                                                (
+                                                    view_name,
+                                                    view_sql,
+                                                    view_comment.as_deref(),
+                                                    &deps_json,
+                                                    rev,
+                                                    updated_by,
+                                                ),
+                                            )
+                                            .await
+                                        {
+                                            let emsg = e.to_string();
+                                            if emsg.contains("1062") || emsg.contains("Duplicate entry") {
+                                                return Err(TxAttemptError::Fatal(
+                                                    FlightSqlError::InvalidArgument(format!(
+                                                        "Catalog Error: View with name \"{view_name}\" already exists!"
+                                                    )),
+                                                ));
+                                            }
+                                            return Err(classify_precommit_err("Insert view failed", e));
+                                        }
+                                    }
+                                    Some((prev_rev, true)) => {
+                                        tx.exec_drop(
+                                            "UPDATE engine_catalog_views \
+                                             SET view_sql = ?, view_comment = ?, depends_on_json = ?, deleted = 0, revision = ?, updated_by = ? \
+                                             WHERE view_name = ? AND deleted = 1 AND revision = ?",
+                                            (
+                                                view_sql,
+                                                view_comment.as_deref(),
+                                                &deps_json,
+                                                rev,
+                                                updated_by,
+                                                view_name,
+                                                prev_rev,
+                                            ),
+                                        )
+                                        .await
+                                        .map_err(|e| classify_precommit_err("Revive tombstone view failed", e))?;
+                                        if tx.affected_rows() != 1 {
+                                            return Err(TxAttemptError::Fatal(
+                                                FlightSqlError::InvalidArgument(format!(
+                                                    "Catalog Error: View with name \"{view_name}\" already exists!"
+                                                )),
+                                            ));
+                                        }
+                                    }
+                                    Some((_, false)) => unreachable!(),
+                                }
+                            }
 
+                            UpsertMode::CreateIfNotExists => {
+                                match existing {
+                                    None => {
+                                        // INSERT IGNORE atomically preserves concurrent winner on dual-miss race (P1-02)
+                                        tx.exec_drop(
+                                            "INSERT IGNORE INTO engine_catalog_views \
+                                                (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
+                                             VALUES (?, ?, ?, ?, 0, ?, ?)",
+                                            (
+                                                view_name,
+                                                view_sql,
+                                                view_comment.as_deref(),
+                                                &deps_json,
+                                                rev,
+                                                updated_by,
+                                            ),
+                                        )
+                                        .await
+                                        .map_err(|e| classify_precommit_err("Insert ignore view failed", e))?;
+                                        if tx.affected_rows() == 0 {
+                                            let cur_rev: i64 = tx
+                                                .exec_first(
+                                                    "SELECT revision FROM engine_catalog_views WHERE view_name = ?",
+                                                    (view_name,),
+                                                )
+                                                .await
+                                                .map_err(|e| classify_precommit_err("Read existing view rev failed", e))?
+                                                .unwrap_or(0);
+                                            out.push(AppliedMutationResult {
+                                                view_name: view_name.clone(),
+                                                revision: cur_rev,
+                                                applied: false,
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                    Some((prev_rev, true)) => {
+                                        tx.exec_drop(
+                                            "UPDATE engine_catalog_views \
+                                             SET view_sql = ?, view_comment = ?, depends_on_json = ?, deleted = 0, revision = ?, updated_by = ? \
+                                             WHERE view_name = ? AND deleted = 1 AND revision = ?",
+                                            (
+                                                view_sql,
+                                                view_comment.as_deref(),
+                                                &deps_json,
+                                                rev,
+                                                updated_by,
+                                                view_name,
+                                                prev_rev,
+                                            ),
+                                        )
+                                        .await
+                                        .map_err(|e| classify_precommit_err("Revive view if-not-exists failed", e))?;
+                                        if tx.affected_rows() == 0 {
+                                            out.push(AppliedMutationResult {
+                                                view_name: view_name.clone(),
+                                                revision: prev_rev,
+                                                applied: false,
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                    Some((_, false)) => unreachable!(),
+                                }
+                            }
+
+                            UpsertMode::Replace => {
+                                // P1-07: Guard ON DUPLICATE KEY UPDATE strictly by `VALUES(revision) > revision`
+                                // and verify authoritative revision equals `rev` even on dual-miss race.
+                                tx.exec_drop(
+                                    "INSERT INTO engine_catalog_views \
+                                        (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
+                                     VALUES (?, ?, ?, ?, 0, ?, ?) \
+                                     ON DUPLICATE KEY UPDATE \
+                                        view_sql = IF(VALUES(revision) > revision, VALUES(view_sql), view_sql), \
+                                        view_comment = IF(VALUES(revision) > revision, VALUES(view_comment), view_comment), \
+                                        depends_on_json = IF(VALUES(revision) > revision, VALUES(depends_on_json), depends_on_json), \
+                                        deleted = IF(VALUES(revision) > revision, 0, deleted), \
+                                        updated_by = IF(VALUES(revision) > revision, VALUES(updated_by), updated_by), \
+                                        revision = GREATEST(revision, VALUES(revision))",
+                                    (
+                                        view_name,
+                                        view_sql,
+                                        view_comment.as_deref(),
+                                        &deps_json,
+                                        rev,
+                                        updated_by,
+                                    ),
+                                )
+                                .await
+                                .map_err(|e| classify_precommit_err("Upsert view failed", e))?;
+
+                                let stored_rev: Option<i64> = tx
+                                    .exec_first(
+                                        "SELECT revision FROM engine_catalog_views WHERE view_name = ?",
+                                        (view_name,),
+                                    )
+                                    .await
+                                    .map_err(|e| classify_precommit_err("Verify upsert revision failed", e))?;
+                                if stored_rev != Some(rev) {
+                                    return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                        format!(
+                                            "Non-monotonic catalog revision conflict for '{view_name}': allocated {rev}, stored {stored_rev:?}"
+                                        ),
+                                    )));
+                                }
+                            }
+                        }
+
+                        // Sync column comments atomically AFTER parent view succeeded
+                        // (clears old comments on REPLACE and preserves all column comments on ALTER VIEW RENAME!).
                         tx.exec_drop(
                             "DELETE FROM engine_catalog_column_comments WHERE view_name = ?",
                             (view_name,),
@@ -637,35 +824,32 @@ impl CatalogStore for MysqlCatalogStore {
                             classify_precommit_err("Clear old column comments failed", e)
                         })?;
 
-                        tx.exec_drop(
-                            "INSERT INTO engine_catalog_views \
-                                (view_name, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
-                             VALUES (?, ?, ?, ?, 0, ?, ?) \
-                             ON DUPLICATE KEY UPDATE \
-                                view_sql = VALUES(view_sql), \
-                                view_comment = VALUES(view_comment), \
-                                depends_on_json = VALUES(depends_on_json), \
-                                deleted = 0, \
-                                updated_by = VALUES(updated_by), \
-                                revision = VALUES(revision)",
-                            (
-                                view_name,
-                                view_sql,
-                                view_comment.as_deref(),
-                                &deps_json,
-                                rev,
-                                updated_by,
-                            ),
-                        )
-                        .await
-                        .map_err(|e| classify_precommit_err("Upsert view failed", e))?;
+                        for (col_name, ctext) in column_comments {
+                            tx.exec_drop(
+                                "INSERT INTO engine_catalog_column_comments \
+                                    (view_name, column_name, comment_text, revision) \
+                                 VALUES (?, ?, ?, ?)",
+                                (view_name, col_name, ctext, rev),
+                            )
+                            .await
+                            .map_err(|e| {
+                                classify_precommit_err("Insert view column comment failed", e)
+                            })?;
+                        }
 
                         state_map.insert(view_name.clone(), (rev, false));
-                        out.push((view_name.clone(), rev));
+                        out.push(AppliedMutationResult {
+                            view_name: view_name.clone(),
+                            revision: rev,
+                            applied: true,
+                        });
                     }
 
-                    CatalogMutation::UpdateViewComment { view_name, comment } => {
-                        // P1-02: Parent view MUST exist and be active (deleted = 0)
+                    CatalogMutation::UpdateViewComment {
+                        view_name,
+                        comment,
+                        expected_base_rev,
+                    } => {
                         let Some(&(prev_rev, is_deleted)) = state_map.get(view_name) else {
                             return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
                                 format!("Catalog Error: View \"{view_name}\" does not exist"),
@@ -675,6 +859,16 @@ impl CatalogStore for MysqlCatalogStore {
                             return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
                                 format!("Catalog Error: View \"{view_name}\" was deleted"),
                             )));
+                        }
+                        // P0-04 / Blocker #1: Reject stale writer commenting on outdated view definition!
+                        if let Some(exp) = expected_base_rev {
+                            if prev_rev != *exp {
+                                return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                    format!(
+                                        "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {prev_rev}"
+                                    ),
+                                )));
+                            }
                         }
 
                         let rev = Self::next_revision(&mut tx).await?;
@@ -696,15 +890,19 @@ impl CatalogStore for MysqlCatalogStore {
                         .map_err(|e| classify_precommit_err("Update view comment failed", e))?;
 
                         state_map.insert(view_name.clone(), (rev, false));
-                        out.push((view_name.clone(), rev));
+                        out.push(AppliedMutationResult {
+                            view_name: view_name.clone(),
+                            revision: rev,
+                            applied: true,
+                        });
                     }
 
                     CatalogMutation::UpsertColumnComment {
                         view_name,
                         column_name,
                         comment,
+                        expected_base_rev,
                     } => {
-                        // P1-02: Parent view MUST exist and be active BEFORE touching child table!
                         let Some(&(prev_rev, is_deleted)) = state_map.get(view_name) else {
                             return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
                                 format!("Catalog Error: View \"{view_name}\" does not exist"),
@@ -714,6 +912,16 @@ impl CatalogStore for MysqlCatalogStore {
                             return Err(TxAttemptError::Fatal(FlightSqlError::InvalidArgument(
                                 format!("Catalog Error: View \"{view_name}\" was deleted"),
                             )));
+                        }
+                        // P0-04 / Blocker #1: Reject stale writer commenting on outdated view definition!
+                        if let Some(exp) = expected_base_rev {
+                            if prev_rev != *exp {
+                                return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                    format!(
+                                        "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {prev_rev}"
+                                    ),
+                                )));
+                            }
                         }
 
                         let rev = Self::next_revision(&mut tx).await?;
@@ -747,7 +955,11 @@ impl CatalogStore for MysqlCatalogStore {
                         .map_err(|e| classify_precommit_err("Bump view rev failed", e))?;
 
                         state_map.insert(view_name.clone(), (rev, false));
-                        out.push((view_name.clone(), rev));
+                        out.push(AppliedMutationResult {
+                            view_name: view_name.clone(),
+                            revision: rev,
+                            applied: true,
+                        });
                     }
 
                     CatalogMutation::DeleteView { view_name } => {
@@ -785,7 +997,11 @@ impl CatalogStore for MysqlCatalogStore {
                         .map_err(|e| classify_precommit_err("Mark view deleted failed", e))?;
 
                         state_map.insert(view_name.clone(), (rev, true));
-                        out.push((view_name.clone(), rev));
+                        out.push(AppliedMutationResult {
+                            view_name: view_name.clone(),
+                            revision: rev,
+                            applied: true,
+                        });
                     }
                 }
             }
@@ -801,7 +1017,7 @@ impl CatalogStore for MysqlCatalogStore {
         })
         .await?;
 
-        if let Some(max_rev) = assigned.iter().map(|(_, r)| *r).max() {
+        if let Some(max_rev) = assigned.iter().filter(|r| r.applied).map(|r| r.revision).max() {
             self.maybe_prune_rev_alloc(max_rev);
         }
         Ok(assigned)

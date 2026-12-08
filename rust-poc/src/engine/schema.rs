@@ -53,6 +53,85 @@ impl Drop for LogicalTypeGuard {
     }
 }
 
+/// Native DuckDB C API fail-closed read-only verification (closes P0-01 across Prepare AND Execute).
+/// Guarantees:
+/// - Rejects 0 or >1 extracted statements in read-only / non-admin mode (zero multi-statement smuggling).
+/// - Fails closed if DuckDB prepare fails on anything other than an explicit safe unpreparable query.
+/// - Strictly verifies DuckDB's native `duckdb_statement_type` is read-only.
+pub fn verify_native_readonly(
+    raw_conn: &RawConn,
+    sql: &str,
+    cls: &SqlClassification,
+) -> Result<(), String> {
+    let c_sql = CString::new(sql).map_err(|e| format!("SQL contains NUL byte: {e}"))?;
+    let mut extracted_ptr: libduckdb_sys::duckdb_extracted_statements = ptr::null_mut();
+    let stmt_count = unsafe {
+        libduckdb_sys::duckdb_extract_statements(raw_conn.as_ptr(), c_sql.as_ptr(), &mut extracted_ptr)
+    };
+    let _extracted = ExtractedGuard(extracted_ptr);
+
+    if stmt_count == 0 {
+        let err_msg = unsafe {
+            let err_ptr = libduckdb_sys::duckdb_extract_statements_error(extracted_ptr);
+            if err_ptr.is_null() {
+                "Failed to parse SQL statement".to_string()
+            } else {
+                CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+            }
+        };
+        return Err(err_msg);
+    }
+
+    if stmt_count > 1 {
+        return Err(
+            "PERMISSION_DENIED: Multi-statement SQL batches are not permitted in read-only / non-admin mode"
+                .to_string(),
+        );
+    }
+
+    let mut prepared_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
+    let prep_state = unsafe {
+        libduckdb_sys::duckdb_prepare_extracted_statement(
+            raw_conn.as_ptr(),
+            extracted_ptr,
+            0,
+            &mut prepared_ptr,
+        )
+    };
+    let _prepared = PreparedGuard(prepared_ptr);
+
+    if prep_state != libduckdb_sys::DuckDBSuccess || prepared_ptr.is_null() {
+        // Safe unpreparable read-only statements (PIVOT/UNPIVOT/SUMMARIZE/SHOW/DESCRIBE/EXPLAIN)
+        // are allowed ONLY when classified as single-statement read-only Query.
+        if cls.kind == StatementKind::Query
+            && cls.statement_count == 1
+            && cls.is_read_only_unpreparable_candidate
+        {
+            return Ok(());
+        }
+        let err_msg = unsafe {
+            let err_ptr = libduckdb_sys::duckdb_prepare_error(prepared_ptr);
+            if err_ptr.is_null() {
+                "Unknown DuckDB prepare error".to_string()
+            } else {
+                CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+            }
+        };
+        return Err(err_msg);
+    }
+
+    let c_type = unsafe { libduckdb_sys::duckdb_prepared_statement_type(prepared_ptr) };
+    let is_safe_pragma = c_type
+        == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_PRAGMA
+        && cls.statements.first() == Some(&StatementKind::Query);
+    if !c_stmt_type_is_strictly_readonly(c_type) && !is_safe_pragma {
+        return Err(
+            "PERMISSION_DENIED: Non-read-only SQL statement rejected by native parser".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Introspect both dataset_schema and parameter_schema using DuckDB's native C API
 /// (`duckdb_extract_statements` + `duckdb_prepare_extracted_statement` + `duckdb_to_arrow_schema`).
 ///
@@ -90,33 +169,12 @@ pub fn introspect_prepared_schemas(
     }
 
     // P0-01 defense-in-depth: When read-only/non-admin native enforcement is active,
-    // verify statements 1..stmt_count here (statement 0 is prepared once in Step 2 because
-    // DuckDB's `duckdb_prepare_extracted_statement` moves the AST out of `extracted_ptr[idx]`).
+    // fail closed on ANY multi-statement batch (never skip unpreparable trailing statements!).
     if enforce_readonly_native && stmt_count > 1 {
-        for idx in 1..stmt_count {
-            let mut chk_prep: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
-            let st = unsafe {
-                libduckdb_sys::duckdb_prepare_extracted_statement(
-                    raw_conn.as_ptr(),
-                    extracted_ptr,
-                    idx,
-                    &mut chk_prep,
-                )
-            };
-            let _chk_guard = PreparedGuard(chk_prep);
-            if st == libduckdb_sys::DuckDBSuccess && !chk_prep.is_null() {
-                let c_type = unsafe { libduckdb_sys::duckdb_prepared_statement_type(chk_prep) };
-                let is_safe_pragma = c_type
-                    == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_PRAGMA
-                    && cls.statements.get(idx as usize) == Some(&StatementKind::Query);
-                if !c_stmt_type_is_strictly_readonly(c_type) && !is_safe_pragma {
-                    return Err(
-                        "PERMISSION_DENIED: Non-read-only SQL statement rejected by native parser"
-                            .to_string(),
-                    );
-                }
-            }
-        }
+        return Err(
+            "PERMISSION_DENIED: Multi-statement SQL batches are not permitted in read-only / non-admin mode"
+                .to_string(),
+        );
     }
 
     // For DDL / COMMENT / COPY TO / SECRET / SET / TRANSACTION, never rely on dataset_schema

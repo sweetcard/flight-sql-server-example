@@ -34,9 +34,9 @@ pub struct SignedHandlePayload {
     /// True if the prepared statement declares bind parameters (`?` / `$1`), so cross-pod
     /// stateless fallback returns retryable `UNAVAILABLE` instead of executing with 0 params.
     pub has_params: bool,
-    /// Monotonic parameter binding generation (incremented on every `DoPutPreparedStatementQuery`
-    /// so cross-pod A->B->A rebinds detect stale local params instead of executing old bindings).
-    pub param_gen: u64,
+    /// Globally unique 128-bit binding ID generated on every `DoPutPreparedStatementQuery`
+    /// so forked cross-pod rebinds from the same parent handle NEVER collide (closes P1-08).
+    pub bind_id: Option<[u8; 16]>,
     pub sub: String,
     pub role: String,
     pub exp: u64,
@@ -89,7 +89,7 @@ impl TicketSigner {
         spool_key: Option<Vec<u8>>,
         txn_id: Option<Vec<u8>>,
         has_params: bool,
-        param_gen: u64,
+        bind_id: Option<[u8; 16]>,
         sub: &str,
         role: &str,
         ttl_secs: u64,
@@ -121,7 +121,7 @@ impl TicketSigner {
             spool_key,
             txn_id,
             has_params,
-            param_gen,
+            bind_id,
             sub: sub.to_string(),
             role: role.to_string(),
             exp: now_secs().saturating_add(ttl_secs.max(1)),
@@ -213,6 +213,7 @@ mod tests {
 
         let s1 = TicketSigner::new(key1.clone(), None);
         let id = *uuid::Uuid::new_v4().as_bytes();
+        let bid = *uuid::Uuid::new_v4().as_bytes();
         let raw = s1
             .sign_handle(
                 id,
@@ -221,7 +222,7 @@ mod tests {
                 None,
                 None,
                 true,
-                2,
+                Some(bid),
                 "root",
                 "admin",
                 60,
@@ -236,7 +237,7 @@ mod tests {
             Some("SELECT '四川' WHERE ? = 1")
         );
         assert!(p.has_params);
-        assert_eq!(p.param_gen, 2);
+        assert_eq!(p.bind_id, Some(bid));
         assert_eq!(p.role, "admin");
 
         // Oversized SQL rejected up front (P1-11)
@@ -249,7 +250,7 @@ mod tests {
                 None,
                 None,
                 false,
-                0,
+                None,
                 "root",
                 "admin",
                 60

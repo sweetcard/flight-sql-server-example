@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use crate::config::redact_sql;
 use crate::engine::classify::{check_policy, classify_sql, SqlClassification, StatementKind};
 use crate::engine::params::arrow_params_to_duckdb_rows;
 use crate::engine::pool::ExecSlot;
-use crate::engine::schema::introspect_prepared_schemas;
+use crate::engine::schema::{introspect_prepared_schemas, verify_native_readonly};
 use crate::engine::Engine;
 use crate::error::FlightSqlError;
 use crate::flight::transaction::TxnLease;
@@ -90,11 +91,36 @@ impl Drop for PoolActiveGuard {
     }
 }
 
+/// Helper to bound async waits (gate, pool, prepare, DDL) by a single absolute deadline (P1-18).
+async fn await_with_deadline<F, T>(
+    deadline: Option<Instant>,
+    fut: F,
+    msg: &'static str,
+) -> Result<T, Status>
+where
+    F: std::future::Future<Output = T>,
+{
+    match deadline {
+        None => Ok(fut.await),
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Status::deadline_exceeded(msg));
+            }
+            tokio::time::timeout(rem, fut)
+                .await
+                .map_err(|_| Status::deadline_exceeded(msg))
+        }
+    }
+}
+
 /// Stream wrapper that interrupts ONLY the matching execution epoch if the gRPC client disconnects early,
-/// and surfaces any producer-side terminal error instead of silently ending with OK EOF (P0-05).
+/// surfaces any producer-side terminal error, and requires explicit `completed_ok` so an abnormally
+/// terminated/panicking worker NEVER appears as clean OK EOF (P0-05).
 pub struct InterruptibleBatchStream {
     rx: mpsc::Receiver<Result<RecordBatch, Status>>,
     terminal_err: Arc<Mutex<Option<Status>>>,
+    completed_ok: Arc<AtomicBool>,
     slot: Arc<Mutex<ExecSlot>>,
     interrupt_handle: Arc<InterruptHandle>,
     epoch: u64,
@@ -118,6 +144,11 @@ impl Stream for InterruptibleBatchStream {
                     .and_then(|mut g| g.take())
                 {
                     return Poll::Ready(Some(Err(err)));
+                }
+                if !self.completed_ok.load(Ordering::Acquire) {
+                    return Poll::Ready(Some(Err(Status::internal(
+                        "Query worker terminated abnormally before stream completion",
+                    ))));
                 }
                 Poll::Ready(None)
             }
@@ -230,18 +261,24 @@ impl Executor {
             || (self.engine.config.has_admin_password
                 && role != "admin"
                 && cls.statements.iter().all(|k| *k == StatementKind::Query));
+        let prepare_deadline = self
+            .effective_timeout(&cls, client_timeout)
+            .map(|d| Instant::now() + d);
 
         // P1-22: Inside an explicit transaction, probe the transaction connection FIRST for
-        // non-parameterized queries so uncommitted / shadowing TEMP tables report the exact txn schema.
+        // single queries so uncommitted / shadowing TEMP tables (even when string literals
+        // contain `?` or `$`) report the exact transaction schema.
         if let ConnTarget::Txn(ref txn_lease) = target {
-            if cls.kind == StatementKind::Query
-                && cls.statement_count == 1
-                && !sql.contains('?')
-                && !sql.contains('$')
-            {
+            if cls.kind == StatementKind::Query && cls.statement_count == 1 {
                 let mut txn_attempt = 0u8;
                 loop {
-                    match self.probe_schema_on_txn(sql, txn_lease.clone()).await {
+                    match await_with_deadline(
+                        prepare_deadline,
+                        self.probe_schema_on_txn(sql, txn_lease.clone()),
+                        "Transaction prepare timed out",
+                    )
+                    .await?
+                    {
                         Ok(schema) => {
                             return Ok(PreparedSchemaResult {
                                 dataset_schema: schema,
@@ -267,17 +304,21 @@ impl Executor {
             }
         }
 
-        // Standard path: C API introspect (ZERO side effects)
+        // Standard path: C API introspect (ZERO side effects), bounded by prepare_deadline (P1-18)
         let mut attempt = 0u8;
         loop {
             let engine = self.engine.clone();
             let sql_owned = sql.to_string();
             let cls_clone = cls.clone();
-            let introspect_res = tokio::task::spawn_blocking(move || {
-                let raw = engine.open_raw_connection()?;
-                introspect_prepared_schemas(&raw, &sql_owned, &cls_clone, enforce_readonly_native)
-            })
-            .await
+            let introspect_res = await_with_deadline(
+                prepare_deadline,
+                tokio::task::spawn_blocking(move || {
+                    let raw = engine.open_raw_connection()?;
+                    introspect_prepared_schemas(&raw, &sql_owned, &cls_clone, enforce_readonly_native)
+                }),
+                "SQL prepare exceeded execution timeout",
+            )
+            .await?
             .map_err(|e| Status::internal(format!("Prepare task join error: {e}")))?;
 
             match introspect_res {
@@ -485,6 +526,16 @@ impl Executor {
         }
 
         let timeout = self.effective_timeout(&cls, client_timeout);
+        let deadline = timeout.map(|d| Instant::now() + d);
+
+        // P0-01: Enforce DuckDB native read-only check at execution entry too (not only Prepare)
+        let enforce_readonly_native = self.engine.config.readonly
+            || (self.engine.config.has_admin_password && role != "admin");
+        if enforce_readonly_native {
+            self.enforce_native_readonly_check(sql, &cls, deadline)
+                .await?;
+        }
+
         let param_rows = arrow_params_to_duckdb_rows(params).map_err(Status::invalid_argument)?;
 
         // Retry once on `Catalog Error: does not exist` in MultiInstance mode (0ms cross-pod RYW)
@@ -494,13 +545,14 @@ impl Executor {
                 ConnTarget::Pooled => None,
                 ConnTarget::Txn(t) => Some(t.clone()),
             };
+            let rem_timeout = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
             let res = self
                 .execute_stream_once(
                     sql,
                     txn_clone,
                     param_rows.clone(),
                     cls.is_dirty_session,
-                    timeout,
+                    rem_timeout,
                 )
                 .await;
 
@@ -523,6 +575,44 @@ impl Executor {
         }
     }
 
+    async fn enforce_native_readonly_check(
+        &self,
+        sql: &str,
+        cls: &SqlClassification,
+        deadline: Option<Instant>,
+    ) -> Result<(), Status> {
+        let engine = self.engine.clone();
+        let sql_owned = sql.to_string();
+        let cls_clone = cls.clone();
+        let check_res = await_with_deadline(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                let raw = engine.open_raw_connection()?;
+                verify_native_readonly(&raw, &sql_owned, &cls_clone)
+            }),
+            "Read-only SQL verification timed out",
+        )
+        .await?
+        .map_err(|e| Status::internal(format!("Read-only check join error: {e}")))?;
+
+        match check_res {
+            Ok(()) => Ok(()),
+            Err(err_msg) => {
+                if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
+                    return Err(Status::permission_denied(msg.trim()));
+                }
+                // If object does not exist yet on this pod (cross-pod RYW), allow downstream
+                // execution path to trigger `sync_now()` and retry cleanly.
+                if is_catalog_missing_error(&err_msg) && self.syncer.is_some() {
+                    return Ok(());
+                }
+                Err(Status::invalid_argument(format!(
+                    "Read-only SQL validation failed: {err_msg}"
+                )))
+            }
+        }
+    }
+
     async fn execute_stream_once(
         &self,
         sql: &str,
@@ -531,7 +621,15 @@ impl Executor {
         mark_dirty: bool,
         timeout: Option<Duration>,
     ) -> Result<(Arc<Schema>, Pin<Box<dyn Stream<Item = Result<RecordBatch, Status>> + Send>>), Status> {
-        let permit = self.query_gate.acquire_owned().await.map_err(|e| {
+        let deadline = timeout.map(|d| Instant::now() + d);
+
+        let permit = await_with_deadline(
+            deadline,
+            self.query_gate.acquire_owned(),
+            "Query timed out waiting for concurrency gate",
+        )
+        .await?
+        .map_err(|e| {
             self.metrics.query_gate_rejections_total.inc();
             e
         })?;
@@ -540,8 +638,8 @@ impl Executor {
         let (batch_tx, batch_rx) = mpsc::channel::<Result<RecordBatch, Status>>(8);
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let terminal_err: Arc<Mutex<Option<Status>>> = Arc::new(Mutex::new(None));
+        let completed_ok = Arc::new(AtomicBool::new(false));
 
-        let deadline = timeout.map(|d| Instant::now() + d);
         let sql_owned = sql.to_string();
         let rt_handle = tokio::runtime::Handle::current();
 
@@ -553,14 +651,31 @@ impl Executor {
 
         let (lease, slot, interrupt_handle) = match txn_lease {
             Some(tl) => {
-                let guard = tl.conn().clone().lock_owned().await;
+                let guard = await_with_deadline(
+                    deadline,
+                    tl.conn().clone().lock_owned(),
+                    "Query timed out waiting for transaction connection",
+                )
+                .await?;
+                // P1-10: Re-verify transaction has not ended while this request was queued on QueryGate
+                if tl.is_closed() {
+                    return Err(Status::failed_precondition(
+                        "Transaction has already ended",
+                    ));
+                }
                 let slot = guard.exec_slot.clone();
                 let ih = guard.interrupt_handle.clone();
                 (Lease::Txn(guard, tl), slot, ih)
             }
             None => {
                 self.metrics.pool_borrows_total.inc();
-                let obj = self.engine.pool.get().await.map_err(|e| {
+                let obj = await_with_deadline(
+                    deadline,
+                    self.engine.pool.get(),
+                    "Query timed out waiting for connection pool",
+                )
+                .await?
+                .map_err(|e| {
                     self.metrics.pool_borrow_errors_total.inc();
                     Status::internal(format!("Pool acquire error: {e}"))
                 })?;
@@ -580,14 +695,15 @@ impl Executor {
         };
 
         // Timeout watchdog: interrupts ONLY this exact epoch if still executing inside DuckDB
-        if let Some(dur) = timeout {
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
             let wd_slot = slot.clone();
             let wd_ih = interrupt_handle.clone();
             let wd_metrics = self.metrics.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = done_rx => {}
-                    _ = tokio::time::sleep(dur) => {
+                    _ = tokio::time::sleep(rem) => {
                         if let Ok(g) = wd_slot.lock() {
                             if g.epoch == epoch && g.in_duckdb {
                                 wd_metrics.query_timeouts_total.inc();
@@ -601,6 +717,7 @@ impl Executor {
 
         let worker_slot = slot.clone();
         let worker_terminal_err = terminal_err.clone();
+        let worker_completed_ok = completed_ok.clone();
         tokio::task::spawn_blocking(move || {
             let _permit: QueryPermit = permit;
             let _active_guard = ExecActiveDrop {
@@ -726,17 +843,24 @@ impl Executor {
                 }
             }
 
+            // P0-05: Mark explicit clean completion ONLY when worker exits normally without panic/unwind
+            worker_completed_ok.store(true, Ordering::Release);
             let _ = done_tx.send(());
             drop(lease);
         });
 
-        let schema = schema_rx
-            .await
-            .map_err(|_| Status::internal("Query worker terminated before producing schema"))??;
+        let schema = await_with_deadline(
+            deadline,
+            schema_rx,
+            "Query timed out before producing result schema",
+        )
+        .await?
+        .map_err(|_| Status::internal("Query worker terminated before producing schema"))??;
 
         let stream = InterruptibleBatchStream {
             rx: batch_rx,
             terminal_err,
+            completed_ok,
             slot,
             interrupt_handle,
             epoch,
@@ -844,17 +968,32 @@ impl Executor {
             tracing::info!("[Update] {}", redact_sql(sql));
         }
 
-        // Single authoritative Catalog DDL entry point in MultiInstance mode
+        let timeout = self.effective_timeout(&cls, client_timeout);
+        let deadline = timeout.map(|d| Instant::now() + d);
+
+        // Single authoritative Catalog DDL entry point in MultiInstance mode (bounded by deadline, P1-18)
         if cls.kind == StatementKind::CatalogDdl
             && self.engine.config.run_mode == RunMode::MultiInstance
         {
             let coord = self.coordinator.as_ref().ok_or_else(|| {
                 Status::internal("CatalogCoordinator not initialized for multi-instance mode")
             })?;
-            return coord.execute_catalog_ddl(sql).await.map_err(Status::from);
+            return await_with_deadline(
+                deadline,
+                coord.execute_catalog_ddl(sql),
+                "Catalog DDL exceeded execution timeout",
+            )
+            .await?
+            .map_err(Status::from);
         }
 
-        let permit = self.query_gate.acquire_owned().await.map_err(|e| {
+        let permit = await_with_deadline(
+            deadline,
+            self.query_gate.acquire_owned(),
+            "Update timed out waiting for concurrency gate",
+        )
+        .await?
+        .map_err(|e| {
             self.metrics.query_gate_rejections_total.inc();
             e
         })?;
@@ -864,13 +1003,18 @@ impl Executor {
             StatementKind::CatalogDdl | StatementKind::PhysicalTableDdl
         );
         let ddl_guard = if is_local_ddl {
-            Some(self.engine.ddl_mutex.clone().lock_owned().await)
+            Some(
+                await_with_deadline(
+                    deadline,
+                    self.engine.ddl_mutex.clone().lock_owned(),
+                    "DDL timed out waiting for local DDL lock",
+                )
+                .await?,
+            )
         } else {
             None
         };
 
-        let timeout = self.effective_timeout(&cls, client_timeout);
-        let deadline = timeout.map(|d| Instant::now() + d);
         let param_rows = arrow_params_to_duckdb_rows(params).map_err(Status::invalid_argument)?;
         let mark_dirty = cls.is_dirty_session;
         let sql_owned = sql.to_string();
@@ -883,14 +1027,31 @@ impl Executor {
 
         let (lease, slot, interrupt_handle) = match target {
             ConnTarget::Txn(tl) => {
-                let guard = tl.conn().clone().lock_owned().await;
+                let guard = await_with_deadline(
+                    deadline,
+                    tl.conn().clone().lock_owned(),
+                    "Update timed out waiting for transaction connection",
+                )
+                .await?;
+                // P1-10: Re-verify transaction has not ended while queued on QueryGate
+                if tl.is_closed() {
+                    return Err(Status::failed_precondition(
+                        "Transaction has already ended",
+                    ));
+                }
                 let slot = guard.exec_slot.clone();
                 let ih = guard.interrupt_handle.clone();
                 (Lease::Txn(guard, tl), slot, ih)
             }
             ConnTarget::Pooled => {
                 self.metrics.pool_borrows_total.inc();
-                let obj = self.engine.pool.get().await.map_err(|e| {
+                let obj = await_with_deadline(
+                    deadline,
+                    self.engine.pool.get(),
+                    "Update timed out waiting for connection pool",
+                )
+                .await?
+                .map_err(|e| {
                     self.metrics.pool_borrow_errors_total.inc();
                     Status::internal(format!("Pool acquire error: {e}"))
                 })?;
@@ -909,14 +1070,15 @@ impl Executor {
         };
 
         let (done_tx, done_rx) = oneshot::channel::<()>();
-        if let Some(dur) = timeout {
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
             let wd_slot = slot.clone();
             let wd_ih = interrupt_handle.clone();
             let wd_metrics = self.metrics.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = done_rx => {}
-                    _ = tokio::time::sleep(dur) => {
+                    _ = tokio::time::sleep(rem) => {
                         if let Ok(g) = wd_slot.lock() {
                             if g.epoch == epoch && g.in_duckdb {
                                 wd_metrics.query_timeouts_total.inc();
@@ -1037,5 +1199,43 @@ pub fn parse_grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Option<Dur
         "u" => Some(Duration::from_micros(val)),
         "n" => Some(Duration::from_nanos(val)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineConfig;
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn test_p0_05_abnormally_terminated_worker_never_yields_ok_eof() {
+        let engine = Engine::open(EngineConfig::default()).unwrap();
+        let conn = engine.open_dedicated_connection().unwrap();
+        let ih = conn.interrupt_handle();
+        let (tx, rx) = mpsc::channel::<Result<RecordBatch, Status>>(2);
+        let terminal_err = Arc::new(Mutex::new(None));
+        let completed_ok = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(Mutex::new(ExecSlot::default()));
+
+        // Simulate producer sending 1 batch and then panicking/exiting WITHOUT setting `completed_ok = true`
+        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        tx.send(Ok(batch)).await.unwrap();
+        drop(tx);
+
+        let mut stream = InterruptibleBatchStream {
+            rx,
+            terminal_err,
+            completed_ok,
+            slot,
+            interrupt_handle: ih,
+            epoch: 1,
+            finished: false,
+        };
+
+        assert!(stream.next().await.unwrap().is_ok());
+        let tail = stream.next().await.expect("must emit terminal error instead of OK EOF");
+        assert_eq!(tail.err().unwrap().code(), tonic::Code::Internal);
+        assert!(stream.next().await.is_none());
     }
 }

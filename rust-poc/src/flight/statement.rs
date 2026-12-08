@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,12 +35,16 @@ use crate::run_mode::RunMode;
 const MAX_PREPARED_STATEMENTS: usize = 10_000;
 /// Maximum total memory for inbound bound parameter batches on a single RPC (P1-09).
 const MAX_PARAM_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Global process-wide memory cap across ALL stored prepared-statement bound parameters (P1-09).
+const MAX_TOTAL_PREPARED_PARAM_BYTES: usize = 256 * 1024 * 1024;
 
 pub struct PreparedEntry {
     pub sql: String,
     pub dataset_schema: Arc<Schema>,
     pub bound_params: Option<Vec<RecordBatch>>,
-    pub param_gen: u64,
+    pub bound_param_bytes: usize,
+    /// Unique 128-bit binding ID set on every `DoPutPreparedStatementQuery` (closes P1-08 forked rebind).
+    pub bind_id: Option<[u8; 16]>,
     pub transaction_id: Option<Vec<u8>>,
     pub spooled_key: Option<Vec<u8>>,
     pub owner_sub: String,
@@ -47,9 +52,11 @@ pub struct PreparedEntry {
     pub last_used: Instant,
 }
 
-/// Manages server-local prepared statement state with TTL eviction (`last_used`).
+/// Manages server-local prepared statement state with TTL eviction (`last_used`)
+/// and a process-wide atomic memory budget for bound parameters (P1-09).
 pub struct PreparedStore {
     entries: DashMap<[u8; 16], PreparedEntry>,
+    total_param_bytes: AtomicUsize,
     ttl_secs: u64,
     metrics: ServerMetrics,
 }
@@ -58,6 +65,7 @@ impl PreparedStore {
     pub fn new(ttl_secs: u64, metrics: ServerMetrics) -> Self {
         Self {
             entries: DashMap::new(),
+            total_param_bytes: AtomicUsize::new(0),
             ttl_secs: ttl_secs.max(1),
             metrics,
         }
@@ -71,16 +79,47 @@ impl PreparedStore {
         self.entries.len()
     }
 
+    /// Atomically reserve global bound-parameter memory (returns Err if process cap exceeded, P1-09).
+    pub fn reserve_param_bytes(&self, add: usize, release: usize) -> Result<(), Status> {
+        let mut cur = self.total_param_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(release).saturating_add(add);
+            if next > MAX_TOTAL_PREPARED_PARAM_BYTES {
+                return Err(Status::resource_exhausted(format!(
+                    "Global prepared parameter memory limit ({MAX_TOTAL_PREPARED_PARAM_BYTES} bytes) exceeded"
+                )));
+            }
+            match self.total_param_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     pub fn insert(&self, id: [u8; 16], entry: PreparedEntry) {
-        if self.entries.insert(id, entry).is_none() {
+        if let Some(prev) = self.entries.insert(id, entry) {
+            if prev.bound_param_bytes > 0 {
+                self.total_param_bytes
+                    .fetch_sub(prev.bound_param_bytes, Ordering::AcqRel);
+            }
+        } else {
             self.metrics.prepared_statements_active.inc();
         }
     }
 
     pub fn remove(&self, id: &[u8; 16]) -> Option<PreparedEntry> {
         let removed = self.entries.remove(id).map(|(_, v)| v);
-        if removed.is_some() {
+        if let Some(ref entry) = removed {
             self.metrics.prepared_statements_active.dec();
+            if entry.bound_param_bytes > 0 {
+                self.total_param_bytes
+                    .fetch_sub(entry.bound_param_bytes, Ordering::AcqRel);
+            }
         }
         removed
     }
@@ -234,7 +273,7 @@ pub async fn get_flight_info_statement(
             prep.spooled_key,
             txn_id,
             false,
-            0,
+            None,
             &sub,
             &role,
             3600,
@@ -356,7 +395,7 @@ pub async fn do_action_create_prepared_statement(
             prep.spooled_key.clone(),
             txn_id.clone(),
             has_params,
-            0,
+            None,
             &sub,
             &role,
             handle_max_lifetime,
@@ -372,7 +411,8 @@ pub async fn do_action_create_prepared_statement(
             sql: query.query,
             dataset_schema: prep.dataset_schema,
             bound_params: None,
-            param_gen: 0,
+            bound_param_bytes: 0,
+            bind_id: None,
             transaction_id: txn_id,
             spooled_key: prep.spooled_key,
             owner_sub: sub,
@@ -434,7 +474,12 @@ pub async fn do_put_prepared_statement_query(
     authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
 
     let batches = collect_flight_data_batches(request).await?;
-    let next_gen = payload.param_gen.saturating_add(1).max(1);
+    let batch_bytes: usize = batches
+        .iter()
+        .map(|b| b.get_array_memory_size().max(64))
+        .sum();
+    // P1-08: Globally unique 128-bit binding ID prevents forked cross-pod rebind collisions!
+    let new_bind_id = *uuid::Uuid::new_v4().as_bytes();
     let sql_for_resign: String;
     let txn_for_resign: Option<Vec<u8>>;
 
@@ -444,12 +489,12 @@ pub async fn do_put_prepared_statement_query(
                 "Prepared statement does not belong to current caller",
             ));
         }
+        prepared_store.reserve_param_bytes(batch_bytes, entry.bound_param_bytes)?;
         entry.bound_params = Some(batches);
-        entry.param_gen = entry.param_gen.max(payload.param_gen).saturating_add(1);
-        let assigned_gen = entry.param_gen;
+        entry.bound_param_bytes = batch_bytes;
+        entry.bind_id = Some(new_bind_id);
         sql_for_resign = entry.sql.clone();
         txn_for_resign = entry.transaction_id.clone();
-        // If user re-binds parameters on a previously spooled query, discard old spool
         if let Some(sp_key) = entry.spooled_key.take() {
             let _ = executor
                 .engine
@@ -469,7 +514,7 @@ pub async fn do_put_prepared_statement_query(
                 None,
                 txn_for_resign,
                 true,
-                assigned_gen,
+                Some(new_bind_id),
                 &req_sub,
                 &req_role,
                 handle_max_lifetime,
@@ -481,7 +526,11 @@ pub async fn do_put_prepared_statement_query(
     } else if executor.engine.config.run_mode == RunMode::MultiInstance
         && payload.txn_id.is_none()
     {
-        // Stateless cross-pod fallback: reconstruct entry from verified HMAC handle
+        if prepared_store.len() >= MAX_PREPARED_STATEMENTS {
+            return Err(Status::from(FlightSqlError::ResourceExhausted(
+                "Too many prepared statements".to_string(),
+            )));
+        }
         let sql = payload
             .decode_sql()
             .map_err(Status::from)?
@@ -490,6 +539,7 @@ pub async fn do_put_prepared_statement_query(
         let prep = executor
             .prepare_statement(&sql, target, &req_sub, &req_role, client_timeout)
             .await?;
+        prepared_store.reserve_param_bytes(batch_bytes, 0)?;
         sql_for_resign = sql.clone();
         prepared_store.insert(
             payload.id,
@@ -497,7 +547,8 @@ pub async fn do_put_prepared_statement_query(
                 sql,
                 dataset_schema: prep.dataset_schema,
                 bound_params: Some(batches),
-                param_gen: next_gen,
+                bound_param_bytes: batch_bytes,
+                bind_id: Some(new_bind_id),
                 transaction_id: None,
                 spooled_key: None,
                 owner_sub: req_sub.clone(),
@@ -514,7 +565,7 @@ pub async fn do_put_prepared_statement_query(
                 None,
                 None,
                 true,
-                next_gen,
+                Some(new_bind_id),
                 &req_sub,
                 &req_role,
                 handle_max_lifetime,
@@ -550,7 +601,7 @@ pub async fn get_flight_info_prepared_statement(
                 "Prepared statement does not belong to current caller",
             ));
         }
-        if payload.param_gen > 0 && entry.param_gen != payload.param_gen {
+        if payload.bind_id.is_some() && entry.bind_id != payload.bind_id {
             return Err(Status::unavailable(
                 "Prepared statement parameters were rebound on another replica; please re-bind and retry",
             ));
@@ -579,7 +630,8 @@ pub async fn get_flight_info_prepared_statement(
                 sql,
                 dataset_schema: prep.dataset_schema,
                 bound_params: None,
-                param_gen: payload.param_gen,
+                bound_param_bytes: 0,
+                bind_id: payload.bind_id,
                 transaction_id: None,
                 spooled_key: prep.spooled_key,
                 owner_sub: req_sub.clone(),
@@ -634,7 +686,7 @@ pub async fn do_get_prepared_statement(
                 "Prepared statement does not belong to current caller",
             ));
         }
-        if payload.param_gen > 0 && entry.param_gen != payload.param_gen {
+        if payload.bind_id.is_some() && entry.bind_id != payload.bind_id {
             return Err(Status::unavailable(
                 "Prepared statement parameters were rebound on another replica; please re-bind and retry",
             ));
@@ -709,7 +761,7 @@ pub async fn do_put_prepared_statement_update(
                 "Prepared statement does not belong to current caller",
             ));
         }
-        if batches.is_empty() && payload.param_gen > 0 && entry.param_gen != payload.param_gen {
+        if batches.is_empty() && payload.bind_id.is_some() && entry.bind_id != payload.bind_id {
             return Err(Status::unavailable(
                 "Prepared statement parameters were rebound on another replica; please re-bind and retry",
             ));
@@ -763,7 +815,7 @@ mod tests {
                 None,
                 None,
                 false,
-                0,
+                None,
                 "admin_user",
                 "admin",
                 60,

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -5,9 +6,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::reconciler::reconcile_records;
+use crate::catalog::reconciler::{reconcile_records, snapshot_local_views};
 use crate::catalog::{now_epoch_secs, CatalogState, CatalogStore};
-use crate::engine::Engine;
+use crate::engine::{quote_ident, Engine};
 use crate::error::FlightSqlError;
 use crate::middleware::metrics::ServerMetrics;
 
@@ -68,18 +69,51 @@ impl CatalogSyncer {
             let state_c = state.clone();
             tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let conn = engine_c.open_dedicated_connection()?;
-                Ok(reconcile_records(&conn, &records, &state_c))
+                let mut rep = reconcile_records(&conn, &records, &state_c);
+
+                // P1-23: Remove any pre-existing local managed views (e.g. from INIT_SQL) that are
+                // absent from the authoritative active view set so startup state strictly matches CatalogStore.
+                let auth_active: HashSet<&str> = records
+                    .iter()
+                    .filter(|r| !r.deleted)
+                    .map(|r| r.view_name.as_str())
+                    .collect();
+                let local_views = snapshot_local_views(&conn)?;
+                for local_name in local_views.keys() {
+                    if !auth_active.contains(local_name.as_str()) {
+                        let drop_sql = format!("DROP VIEW IF EXISTS {}", quote_ident(local_name));
+                        match conn.execute_batch(&drop_sql) {
+                            Ok(()) => rep.dropped_views += 1,
+                            Err(e) => {
+                                rep.failed_drops += 1;
+                                tracing::error!(
+                                    view = %local_name,
+                                    error = %e,
+                                    "Failed to drop unmanaged local view during initial_sync"
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(rep)
             })
             .await
             .map_err(|e| FlightSqlError::Internal(format!("Initial sync join error: {e}")))?
             .map_err(FlightSqlError::Internal)?
         };
 
-        // P0-04: Only cache fingerprint when zero drop failures occurred
-        if report.failed_drops == 0 {
-            self.state.set_applied_fingerprint(Some(delta.fingerprint));
-            self.state.advance_revision(delta.head_rev);
+        // P0-04: Do NOT mark initial_sync_done / ready if any authoritative drop failed!
+        if report.failed_drops > 0 {
+            let err_msg = format!(
+                "Initial catalog sync had {} failed view drop(s); refusing readiness",
+                report.failed_drops
+            );
+            flight.last_error = Some(err_msg.clone());
+            return Err(FlightSqlError::Internal(err_msg));
         }
+
+        self.state.set_applied_fingerprint(Some(delta.fingerprint));
+        self.state.advance_revision(delta.head_rev);
         self.state.initial_sync_done.store(true, Ordering::SeqCst);
         self.state.mark_sync_success();
         flight.last_error = None;
@@ -220,13 +254,16 @@ impl CatalogSyncer {
                 .catalog_version
                 .set(self.state.applied_revision());
             self.metrics.catalog_sync_lag_seconds.set(0);
+            Ok(applied_count)
         } else {
+            // P0-04: Never report Ok to caller when an authoritative DROP failed locally!
             self.state.set_applied_fingerprint(None);
             self.state.mark_sync_error();
             self.metrics.catalog_sync_errors_total.inc();
+            Err(FlightSqlError::Internal(
+                "Incremental catalog sync had failed local DROP VIEW operation(s)".to_string(),
+            ))
         }
-
-        Ok(applied_count)
     }
 
     /// On-demand synchronization barrier triggered on `Catalog Error: does not exist`.

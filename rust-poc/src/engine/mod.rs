@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use duckdb::Connection;
 
-use crate::config::{escape_sql_literal, S3SecretConfig};
+use crate::config::{escape_sql_literal, redact_sql, S3SecretConfig};
 use crate::run_mode::RunMode;
 use pool::{create_pool, DuckDbPool};
 use spool::ResultSpool;
@@ -278,11 +278,15 @@ impl Engine {
             }
         }
 
-        // 7. Silently inject structured S3 TEMPORARY SECRET (never logged)
+        // 7. Silently inject structured S3 TEMPORARY SECRET (never logged or echoed in errors, P1-20)
         if config.s3_secret.is_configured() {
             let secret_sql = config.s3_secret.to_secret_sql();
-            conn.execute_batch(&secret_sql)
-                .map_err(|e| format!("Failed to configure S3 secret (credentials redacted): {e}"))?;
+            conn.execute_batch(&secret_sql).map_err(|e| {
+                format!(
+                    "Failed to configure S3 secret (credentials redacted): {}",
+                    redact_sql(&e.to_string())
+                )
+            })?;
             tracing::info!(
                 endpoint = %config.s3_secret.endpoint,
                 region = %config.s3_secret.region,
@@ -291,10 +295,10 @@ impl Engine {
             );
         }
 
-        // 8. Run user INIT_SQL via execute_batch (never naive split(';'))
+        // 8. Run user INIT_SQL via execute_batch (redact any sensitive SQL fragments in error diagnostics, P1-20)
         if !config.init_sql.trim().is_empty() {
             conn.execute_batch(&config.init_sql)
-                .map_err(|e| format!("INIT_SQL execution failed: {e}"))?;
+                .map_err(|e| format!("INIT_SQL execution failed: {}", redact_sql(&e.to_string())))?;
         }
 
         // 9. Lock kernel sandbox LAST (after extensions, spill dir, S3 secret, and INIT_SQL)

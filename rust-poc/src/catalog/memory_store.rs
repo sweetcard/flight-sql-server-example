@@ -3,7 +3,10 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use crate::catalog::{CatalogDelta, CatalogFingerprint, CatalogMutation, CatalogStore, ViewRecord};
+use crate::catalog::{
+    AppliedMutationResult, CatalogDelta, CatalogFingerprint, CatalogMutation, CatalogStore,
+    UpsertMode, ViewRecord,
+};
 use crate::error::FlightSqlError;
 
 #[allow(dead_code)]
@@ -98,10 +101,9 @@ impl CatalogStore for MemoryCatalogStore {
         &self,
         mutations: &[CatalogMutation],
         _updated_by: &str,
-    ) -> Result<Vec<(String, i64)>, FlightSqlError> {
+    ) -> Result<Vec<AppliedMutationResult>, FlightSqlError> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Atomic validation pass before mutating state (P1-01 + P1-02)
         let mut staged = g.views.clone();
         let mut staged_rev = g.rev;
         let mut assigned = Vec::with_capacity(mutations.len());
@@ -112,15 +114,27 @@ impl CatalogStore for MemoryCatalogStore {
                     view_name,
                     view_sql,
                     view_comment,
+                    column_comments,
                     depends_on,
-                    require_absent,
+                    mode,
                 } => {
-                    if *require_absent {
-                        if let Some(existing) = staged.get(view_name) {
-                            if !existing.deleted {
-                                return Err(FlightSqlError::InvalidArgument(format!(
-                                    "View '{view_name}' already exists"
-                                )));
+                    if let Some(existing) = staged.get(view_name) {
+                        if !existing.deleted {
+                            match mode {
+                                UpsertMode::CreateStrict => {
+                                    return Err(FlightSqlError::InvalidArgument(format!(
+                                        "Catalog Error: View with name \"{view_name}\" already exists!"
+                                    )));
+                                }
+                                UpsertMode::CreateIfNotExists => {
+                                    assigned.push(AppliedMutationResult {
+                                        view_name: view_name.clone(),
+                                        revision: existing.revision,
+                                        applied: false,
+                                    });
+                                    continue;
+                                }
+                                UpsertMode::Replace => {}
                             }
                         }
                     }
@@ -132,35 +146,22 @@ impl CatalogStore for MemoryCatalogStore {
                             view_name: view_name.clone(),
                             view_sql: view_sql.clone(),
                             view_comment: view_comment.clone(),
-                            column_comments: BTreeMap::new(),
+                            column_comments: column_comments.clone(),
                             depends_on: depends_on.clone(),
                             deleted: false,
                             revision: rev,
                         },
                     );
-                    assigned.push((view_name.clone(), rev));
+                    assigned.push(AppliedMutationResult {
+                        view_name: view_name.clone(),
+                        revision: rev,
+                        applied: true,
+                    });
                 }
-                CatalogMutation::UpdateViewComment { view_name, comment } => {
-                    let Some(v) = staged.get_mut(view_name) else {
-                        return Err(FlightSqlError::InvalidArgument(format!(
-                            "View '{view_name}' does not exist"
-                        )));
-                    };
-                    if v.deleted {
-                        return Err(FlightSqlError::InvalidArgument(format!(
-                            "View '{view_name}' was deleted"
-                        )));
-                    }
-                    staged_rev += 1;
-                    let rev = staged_rev;
-                    v.view_comment = comment.clone();
-                    v.revision = rev;
-                    assigned.push((view_name.clone(), rev));
-                }
-                CatalogMutation::UpsertColumnComment {
+                CatalogMutation::UpdateViewComment {
                     view_name,
-                    column_name,
                     comment,
+                    expected_base_rev,
                 } => {
                     let Some(v) = staged.get_mut(view_name) else {
                         return Err(FlightSqlError::InvalidArgument(format!(
@@ -171,6 +172,48 @@ impl CatalogStore for MemoryCatalogStore {
                         return Err(FlightSqlError::InvalidArgument(format!(
                             "View '{view_name}' was deleted"
                         )));
+                    }
+                    if let Some(exp) = expected_base_rev {
+                        if v.revision != *exp {
+                            return Err(FlightSqlError::CatalogStore(format!(
+                                "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {}",
+                                v.revision
+                            )));
+                        }
+                    }
+                    staged_rev += 1;
+                    let rev = staged_rev;
+                    v.view_comment = comment.clone();
+                    v.revision = rev;
+                    assigned.push(AppliedMutationResult {
+                        view_name: view_name.clone(),
+                        revision: rev,
+                        applied: true,
+                    });
+                }
+                CatalogMutation::UpsertColumnComment {
+                    view_name,
+                    column_name,
+                    comment,
+                    expected_base_rev,
+                } => {
+                    let Some(v) = staged.get_mut(view_name) else {
+                        return Err(FlightSqlError::InvalidArgument(format!(
+                            "View '{view_name}' does not exist"
+                        )));
+                    };
+                    if v.deleted {
+                        return Err(FlightSqlError::InvalidArgument(format!(
+                            "View '{view_name}' was deleted"
+                        )));
+                    }
+                    if let Some(exp) = expected_base_rev {
+                        if v.revision != *exp {
+                            return Err(FlightSqlError::CatalogStore(format!(
+                                "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {}",
+                                v.revision
+                            )));
+                        }
                     }
                     staged_rev += 1;
                     let rev = staged_rev;
@@ -183,7 +226,11 @@ impl CatalogStore for MemoryCatalogStore {
                         }
                     }
                     v.revision = rev;
-                    assigned.push((view_name.clone(), rev));
+                    assigned.push(AppliedMutationResult {
+                        view_name: view_name.clone(),
+                        revision: rev,
+                        applied: true,
+                    });
                 }
                 CatalogMutation::DeleteView { view_name } => {
                     staged_rev += 1;
@@ -200,7 +247,11 @@ impl CatalogStore for MemoryCatalogStore {
                             revision: rev,
                         },
                     );
-                    assigned.push((view_name.clone(), rev));
+                    assigned.push(AppliedMutationResult {
+                        view_name: view_name.clone(),
+                        revision: rev,
+                        applied: true,
+                    });
                 }
             }
         }

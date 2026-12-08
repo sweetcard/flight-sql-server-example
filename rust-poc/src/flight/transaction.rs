@@ -14,16 +14,23 @@ const MAX_OPEN_TRANSACTIONS: usize = 10_000;
 
 /// Active lease on an explicit transaction.
 /// Keeps `in_flight > 0` while a query/update/stream is executing so TTL cleanup NEVER evicts
-/// an in-flight transaction, and refreshes `last_used` when execution finishes (P1-10).
+/// an in-flight transaction, carries a `closed` flag checked AFTER acquiring the connection mutex
+/// (preventing a lease queued on QueryGate from executing after `EndTransaction`, P1-10),
+/// and refreshes `last_used` when execution finishes.
 pub struct TxnLease {
     conn: Arc<tokio::sync::Mutex<TxnConn>>,
     in_flight: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
     last_used: Arc<Mutex<Instant>>,
 }
 
 impl TxnLease {
     pub fn conn(&self) -> &Arc<tokio::sync::Mutex<TxnConn>> {
         &self.conn
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 }
 
@@ -33,6 +40,7 @@ impl Clone for TxnLease {
         Self {
             conn: self.conn.clone(),
             in_flight: self.in_flight.clone(),
+            closed: self.closed.clone(),
             last_used: self.last_used.clone(),
         }
     }
@@ -53,14 +61,15 @@ struct TransactionEntry {
     owner_role: String,
     in_flight: Arc<AtomicUsize>,
     closing: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     last_used: Arc<Mutex<Instant>>,
 }
 
 /// Manages explicit Flight SQL transactions with owner binding (P0-02),
-/// in-flight protection against TTL eviction / concurrent EndTransaction (P1-10),
+/// in-flight protection + terminal `closed` barrier + cancel-safe `end()` (P1-10),
 /// and non-blocking `BEGIN`/`COMMIT`/`ROLLBACK` via `spawn_blocking`.
 pub struct TransactionManager {
-    transactions: DashMap<Vec<u8>, TransactionEntry>,
+    transactions: Arc<DashMap<Vec<u8>, TransactionEntry>>,
     ttl_secs: u64,
     metrics: ServerMetrics,
 }
@@ -68,7 +77,7 @@ pub struct TransactionManager {
 impl TransactionManager {
     pub fn new(ttl_secs: u64, metrics: ServerMetrics) -> Self {
         Self {
-            transactions: DashMap::new(),
+            transactions: Arc::new(DashMap::new()),
             ttl_secs: ttl_secs.max(1),
             metrics,
         }
@@ -88,7 +97,6 @@ impl TransactionManager {
 
         let txn_id = uuid::Uuid::new_v4().to_string().into_bytes();
 
-        // Execute connection creation + BEGIN TRANSACTION inside spawn_blocking (never block Tokio worker!)
         let txn_conn = tokio::task::spawn_blocking(move || -> Result<TxnConn, String> {
             let conn = engine.open_dedicated_connection()?;
             conn.execute_batch("BEGIN TRANSACTION")
@@ -114,6 +122,7 @@ impl TransactionManager {
                 owner_role: owner_role.to_string(),
                 in_flight: Arc::new(AtomicUsize::new(0)),
                 closing: Arc::new(AtomicBool::new(false)),
+                closed: Arc::new(AtomicBool::new(false)),
                 last_used: Arc::new(Mutex::new(Instant::now())),
             },
         );
@@ -123,7 +132,7 @@ impl TransactionManager {
         Ok(txn_id)
     }
 
-    /// Look up an active transaction, verify owner `(sub, role)`, check not closing,
+    /// Look up an active transaction, verify owner `(sub, role)`, check not closing/closed,
     /// increment `in_flight`, and return an RAII `TxnLease`.
     pub fn get(
         &self,
@@ -140,15 +149,15 @@ impl TransactionManager {
                 "Transaction does not belong to current authenticated caller",
             ));
         }
-        if entry.closing.load(Ordering::Acquire) {
+        if entry.closing.load(Ordering::Acquire) || entry.closed.load(Ordering::Acquire) {
             return Err(Status::failed_precondition(
                 "Transaction is closing or expired",
             ));
         }
 
-        // Increment in_flight BEFORE re-checking closing to close the check-then-act window
+        // Increment in_flight BEFORE re-checking closing/closed to close the check-then-act window
         entry.in_flight.fetch_add(1, Ordering::AcqRel);
-        if entry.closing.load(Ordering::Acquire) {
+        if entry.closing.load(Ordering::Acquire) || entry.closed.load(Ordering::Acquire) {
             entry.in_flight.fetch_sub(1, Ordering::AcqRel);
             return Err(Status::failed_precondition(
                 "Transaction is closing or expired",
@@ -162,10 +171,15 @@ impl TransactionManager {
         Ok(TxnLease {
             conn: entry.connection.clone(),
             in_flight: entry.in_flight.clone(),
+            closed: entry.closed.clone(),
             last_used: entry.last_used.clone(),
         })
     }
 
+    /// Cancel-safe transaction end (P1-10):
+    /// Marks `closing = true`, spawns a detached completion task that acquires the connection lock,
+    /// sets `closed = true` (preventing any already-queued lease from executing outside the txn!),
+    /// executes `COMMIT`/`ROLLBACK`, and removes the entry even if the caller's gRPC request cancels.
     pub async fn end(
         &self,
         txn_id: &[u8],
@@ -175,7 +189,7 @@ impl TransactionManager {
     ) -> Result<(), Status> {
         let sql = if commit { "COMMIT" } else { "ROLLBACK" };
 
-        let conn_arc = {
+        let (conn_arc, closed_flag) = {
             let entry = self.transactions.get(txn_id).ok_or_else(|| {
                 Status::from(FlightSqlError::TransactionNotFound(hex_encode(txn_id)))
             })?;
@@ -189,26 +203,41 @@ impl TransactionManager {
                     "Transaction is already ending",
                 ));
             }
-            entry.connection.clone()
+            (entry.connection.clone(), entry.closed.clone())
         };
 
-        // Wait for any currently executing statement on this transaction to release the connection mutex
-        let guard = conn_arc.lock_owned().await;
-        tracing::info!(txn_id = %hex_encode(txn_id), action = sql, "Ending transaction");
-
+        let txns_map = self.transactions.clone();
+        let metrics = self.metrics.clone();
+        let tid_owned = txn_id.to_vec();
         let sql_owned = sql.to_string();
-        let res = tokio::task::spawn_blocking(move || guard.conn.execute_batch(&sql_owned))
+
+        // Spawn detached so client cancellation mid-wait can NEVER leak an entry stuck in `closing=true`!
+        let handle = tokio::spawn(async move {
+            let guard = conn_arc.lock_owned().await;
+            // Mark terminal `closed = true` while holding the connection mutex so any lease
+            // previously queued on QueryGate immediately sees `is_closed() == true` after acquiring lock.
+            closed_flag.store(true, Ordering::Release);
+            tracing::info!(txn_id = %hex_encode(&tid_owned), action = %sql_owned, "Ending transaction");
+
+            let sql_exec = sql_owned.clone();
+            let res = tokio::task::spawn_blocking(move || guard.conn.execute_batch(&sql_exec))
+                .await
+                .map_err(|e| Status::internal(format!("End transaction join error: {e}")))?;
+
+            if txns_map.remove(&tid_owned).is_some() {
+                metrics.transactions_active.dec();
+            }
+
+            res.map_err(|e| Status::internal(format!("{sql_owned} failed: {e}")))
+        });
+
+        handle
             .await
-            .map_err(|e| Status::internal(format!("End transaction join error: {e}")))?;
-
-        if self.transactions.remove(txn_id).is_some() {
-            self.metrics.transactions_active.dec();
-        }
-
-        res.map_err(|e| Status::internal(format!("{sql} failed: {e}")))
+            .map_err(|e| Status::internal(format!("End transaction task panicked: {e}")))?
     }
 
     /// Reclaim idle abandoned transactions whose `last_used` exceeded `ttl_secs` AND have `in_flight == 0`.
+    /// Atomically re-checks BOTH `in_flight == 0` AND `last_used` AFTER setting `closing = true` (P1-10).
     pub fn cleanup_expired(&self) -> usize {
         let now = Instant::now();
         let candidates: Vec<Vec<u8>> = self
@@ -231,16 +260,25 @@ impl TransactionManager {
 
         let mut removed = 0usize;
         for tid in candidates {
-            // Atomically claim closing flag; abort if a concurrent get() acquired in_flight or end() started
+            let check_now = Instant::now();
             let should_remove = if let Some(entry) = self.transactions.get(&tid) {
                 if entry.closing.swap(true, Ordering::AcqRel) {
                     false
-                } else if entry.in_flight.load(Ordering::Acquire) > 0 {
-                    // Concurrent get() slipped in right before swap; restore closing=false and skip
-                    entry.closing.store(false, Ordering::Release);
-                    false
                 } else {
-                    true
+                    let in_flight = entry.in_flight.load(Ordering::Acquire);
+                    let idle_secs = entry
+                        .last_used
+                        .lock()
+                        .map(|t| check_now.duration_since(*t).as_secs())
+                        .unwrap_or(0);
+                    if in_flight > 0 || idle_secs < self.ttl_secs {
+                        // Refreshed or leased concurrently before closing took effect; restore!
+                        entry.closing.store(false, Ordering::Release);
+                        false
+                    } else {
+                        entry.closed.store(true, Ordering::Release);
+                        true
+                    }
                 }
             } else {
                 false
@@ -292,13 +330,16 @@ mod tests {
         assert!(mgr.end(&tid, true, "bob", "user").await.is_err());
 
         // Hold an in-flight lease past TTL; cleanup_expired MUST NOT evict it (P1-10)
-        {
-            let _lease = mgr.get(&tid, "alice", "user").unwrap();
+        let queued_lease = {
+            let lease = mgr.get(&tid, "alice", "user").unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
             assert_eq!(mgr.cleanup_expired(), 0);
-        }
+            lease
+        };
+        assert!(!queued_lease.is_closed());
 
-        // Clean commit by owner succeeds
+        // End transaction while `queued_lease` was held -> `queued_lease.is_closed()` becomes true (P1-10)
         mgr.end(&tid, true, "alice", "user").await.unwrap();
+        assert!(queued_lease.is_closed());
     }
 }

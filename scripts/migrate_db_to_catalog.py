@@ -211,32 +211,21 @@ def normalize_view_sql(view_sql: str) -> str:
 
 def normalize_sql_for_diff(sql: str) -> str:
     """Lexer-aware SQL canonicalization preserving string literals, quoted identifiers,
-    Unicode identifiers, and case-sensitive non-keyword tokens (e.g. DuckDB JSON dot keys `.a` vs `.A`).
+    Unicode identifiers, AND all word casing verbatim (closes P0-08 JSON `.a`/`.A` AND
+    `struct_pack(unnest := 1)` vs `struct_pack(UNNEST := 1)`!).
 
-    - Strips comments and normalizes whitespace outside literals.
-    - Uppercases ONLY recognized ASCII SQL keywords when NOT preceded by `.` (closes P0-08 JSON `.a`/`.A`!).
-    - Preserves original casing verbatim for all non-keyword words and Unicode identifiers (closes M12 `ß`/`ss`!).
+    - Normalizes leading `CREATE [OR REPLACE] VIEW` header via `normalize_view_sql`.
+    - Strips SQL comments and normalizes whitespace outside string/ident literals.
+    - Never folds word casing in the query body (DuckDB's canonical `duckdb_views().sql`
+      already preserves exact keyword, identifier, JSON key, and named-argument casing).
     """
     s = normalize_view_sql(sql)
     tokens = tokenize_sql(s)
     parts: List[str] = []
-    prev_non_ws = ""
     for kind, text, _st, _en in tokens:
         if kind in ("SPACE", "COMMENT"):
             continue
-        if kind in ("STRING", "IDENT"):
-            parts.append(text)
-            prev_non_ws = text
-        elif kind == "WORD":
-            au = ascii_upper(text)
-            if prev_non_ws != "." and au in ASCII_SQL_KEYWORDS:
-                parts.append(au)
-            else:
-                parts.append(text)
-            prev_non_ws = text
-        else:
-            parts.append(text)
-            prev_non_ws = text
+        parts.append(text)
     while parts and parts[-1] == ";":
         parts.pop()
     return " ".join(parts)
@@ -835,6 +824,20 @@ def load_prune_authority(
     return manifest_map, explicit_list
 
 
+def merge_manifest_scope_prefix(existing_manifest: Optional[dict], effective_prefix: str) -> str:
+    """Preserve a broader pre-existing manifest scope header when running a narrower diff/apply (P0-07).
+    E.g., existing `team_` merged with narrowed `team_a` keeps `team_` so later `team_` runs stay valid.
+    """
+    if not existing_manifest:
+        return effective_prefix
+    prev_prefix = (existing_manifest.get("scope") or {}).get("view_prefix_filter", "") or ""
+    if not prev_prefix:
+        return ""
+    if effective_prefix.startswith(prev_prefix):
+        return prev_prefix
+    return effective_prefix
+
+
 def save_managed_manifest(
     path: str,
     effective_prefix: str,
@@ -1035,11 +1038,7 @@ def main():
                     merged_entries = dict(existing_entries)
                     for vname, srec in source_snap["views"].items():
                         merged_entries[vname] = {"sql_sha256": compute_view_sql_sha256(srec["sql"])}
-                    manifest_scope = (
-                        ""
-                        if (existing_manifest and not (existing_manifest.get("scope") or {}).get("view_prefix_filter"))
-                        else effective_prefix
-                    )
+                    manifest_scope = merge_manifest_scope_prefix(existing_manifest, effective_prefix)
                     save_managed_manifest(
                         args.managed_manifest,
                         manifest_scope,
@@ -1078,12 +1077,16 @@ def main():
                 if not effective_prefix or v.startswith(effective_prefix)
             )
 
-            # P0-07 (M03-M05 + independent recreation guard):
-            # Prune ONLY views backed by prior migration ownership manifest (matching recorded SQL hash!)
-            # or an explicit one-shot `--prune-list`!
-            to_delete: List[str] = []
+            # P0-07 (M03-M05 + legacy hashless v2 protection + independent recreation drift guard):
+            # Prune ONLY views backed by:
+            #   (a) explicit one-shot `--prune-list`, OR
+            #   (b) v3 `--managed-manifest` entry with a verified `sql_sha256` matching target's SQL!
+            # Legacy v2 manifest entries lacking `sql_sha256` are NOT silently dropped unless
+            # `--force-prune-drifted` is explicitly passed.
+            to_delete: List[Tuple[str, Optional[str]]] = []
             unmanaged_extra: List[str] = []
             drifted_extra: List[str] = []
+            legacy_unverified_extra: List[str] = []
             if args.prune_deleted and extra_in_scope:
                 try:
                     manifest_map, explicit_list = load_prune_authority(
@@ -1104,14 +1107,20 @@ def main():
                     sys.exit(2)
                 for vname in extra_in_scope:
                     if vname in explicit_list:
-                        to_delete.append(vname)
+                        to_delete.append((vname, None))
                     elif manifest_map is not None and vname in manifest_map:
                         recorded_hash = manifest_map[vname]
-                        current_hash = compute_view_sql_sha256(tgt_views[vname]["sql"])
-                        if recorded_hash and recorded_hash != current_hash and not args.force_prune_drifted:
-                            drifted_extra.append(vname)
+                        if not recorded_hash:
+                            if args.force_prune_drifted:
+                                to_delete.append((vname, None))
+                            else:
+                                legacy_unverified_extra.append(vname)
                         else:
-                            to_delete.append(vname)
+                            current_hash = compute_view_sql_sha256(tgt_views[vname]["sql"])
+                            if recorded_hash != current_hash and not args.force_prune_drifted:
+                                drifted_extra.append(vname)
+                            else:
+                                to_delete.append((vname, None if args.force_prune_drifted else recorded_hash))
                     else:
                         unmanaged_extra.append(vname)
             else:
@@ -1120,10 +1129,14 @@ def main():
             print(
                 f"\n[DIFF] Scope={effective_prefix or '(FULL)'} | Changed/added views: {len(to_upsert)}, "
                 f"Eligible prune: {len(to_delete)}, Unmanaged/skipped extra: {len(unmanaged_extra)}, "
-                f"Drifted/protected: {len(drifted_extra)}"
+                f"Drifted/protected: {len(drifted_extra)}, Legacy-unverified: {len(legacy_unverified_extra)}"
             )
             if unmanaged_extra and args.prune_deleted:
                 print(f"  [SKIP UNMANAGED] Not in managed manifest / prune list (preserved): {unmanaged_extra[:10]}")
+            if legacy_unverified_extra and args.prune_deleted:
+                print(
+                    f"  [SKIP LEGACY-UNVERIFIED] Legacy manifest entry lacks sql_sha256 (preserved; use --prune-list or --force-prune-drifted): {legacy_unverified_extra[:10]}"
+                )
             if drifted_extra and args.prune_deleted:
                 print(
                     f"  [SKIP DRIFTED] Target SQL diverged from manifest generation (preserved; pass --force-prune-drifted to override): {drifted_extra[:10]}"
@@ -1137,6 +1150,7 @@ def main():
                     print(f"  [FAILED] {fitem['view_name']}: {fitem['error']}")
 
             actually_dropped: Set[str] = set()
+            drifted_at_drop: List[str] = []
             if upsert_failed and to_delete and args.prune_deleted:
                 print(
                     f"[ABORT] Skipping --prune-deleted ({len(to_delete)} views) because {len(upsert_failed)} upsert(s) failed!",
@@ -1145,19 +1159,38 @@ def main():
             elif to_delete and args.prune_deleted:
                 dropped = 0
                 drop_failed = []
-                for vname in to_delete:
+                for vname, expected_hash in to_delete:
                     if args.dry_run:
                         print(f"  [DRY-RUN DROP] {vname}")
                         dropped += 1
                     else:
                         try:
+                            # P0-07 pre-drop live hash verification: re-check live target definition
+                            # immediately before DROP so concurrent independent recreation after scan
+                            # is detected and preserved instead of silently dropped!
+                            if expected_hash:
+                                live_snap = extract_from_duckdb_conn(
+                                    lambda sql: flight_query(target_conn, sql),
+                                    source_label="target-predrop-check",
+                                    view_prefix=vname,
+                                )
+                                live_rec = (live_snap.get("views") or {}).get(vname)
+                                if live_rec is not None:
+                                    live_hash = compute_view_sql_sha256(live_rec["sql"])
+                                    if live_hash != expected_hash:
+                                        drifted_at_drop.append(vname)
+                                        print(
+                                            f"  [SKIP DRIFTED-AT-DROP] '{vname}' changed on target before DROP (preserved)!",
+                                            file=sys.stderr,
+                                        )
+                                        continue
                             flight_exec_ddl(target_conn, f"DROP VIEW IF EXISTS {quote_ident(vname)}")
                             dropped += 1
                             actually_dropped.add(vname)
                         except Exception as e:
                             drop_failed.append((vname, str(e).splitlines()[0][:160]))
-                print(f"[DIFF] Pruned {dropped} deleted managed views (failed={len(drop_failed)})")
-                if drop_failed:
+                print(f"[DIFF] Pruned {dropped} deleted managed views (failed={len(drop_failed)}, drifted_at_drop={len(drifted_at_drop)})")
+                if drop_failed or drifted_at_drop:
                     for vn, err in drop_failed[:15]:
                         print(f"  [DROP FAILED] {vn}: {err}", file=sys.stderr)
                     sys.exit(1)
@@ -1169,8 +1202,8 @@ def main():
                 if upsert_failed or not ok:
                     sys.exit(1)
                 # P0-07: Publish manifest ONLY after verify passes!
-                # Preserve out-of-scope entries; record ONLY previously owned views + actually upserted views
-                # (zero-write pre-existing target views are NEVER silently adopted without --adopt-existing!).
+                # Preserve out-of-scope entries & broader header scope; record ONLY previously owned
+                # views + actually upserted views (zero-write pre-existing views are NEVER silently adopted!).
                 if args.managed_manifest:
                     merged_entries = {
                         k: v for k, v in existing_entries.items() if k not in actually_dropped
@@ -1183,17 +1216,12 @@ def main():
                                 vname, {"sql_sha256": compute_view_sql_sha256(srec["sql"])}
                             )
                     else:
-                        # Refresh hash for already-owned views still in source
                         for vname, srec in src_views.items():
                             if vname in merged_entries:
                                 merged_entries[vname] = {
                                     "sql_sha256": compute_view_sql_sha256(srec["sql"])
                                 }
-                    manifest_scope = (
-                        ""
-                        if (existing_manifest and not (existing_manifest.get("scope") or {}).get("view_prefix_filter"))
-                        else effective_prefix
-                    )
+                    manifest_scope = merge_manifest_scope_prefix(existing_manifest, effective_prefix)
                     save_managed_manifest(
                         args.managed_manifest,
                         manifest_scope,

@@ -230,7 +230,9 @@ async fn execute_catalog_ddl_locked(
                             });
                         }
                         Some(before_v) => {
-                            let base_rev = local_revs.get(name).copied();
+                            // P0-04 / P1-02: ALWAYS pass `Some(...)` (default 0 if locally unconfirmed/quarantined)
+                            // so CatalogStore NEVER skips authoritative base-revision verification!
+                            let base_rev = Some(local_revs.get(name).copied().unwrap_or(0));
                             let comment_changed = before_v.view_comment != after_v.view_comment
                                 || before_v.column_comments != after_v.column_comments;
                             if before_v.view_sql != after_v.view_sql
@@ -338,7 +340,9 @@ async fn execute_catalog_ddl_locked(
                                 muts.push(CatalogMutation::UpdateViewComment {
                                     view_name: actual_name.clone(),
                                     comment: after_v.view_comment.clone(),
-                                    expected_base_rev: local_revs.get(actual_name).copied(),
+                                    expected_base_rev: Some(
+                                        local_revs.get(actual_name).copied().unwrap_or(0),
+                                    ),
                                 });
                             }
                         } else if let Some((target_view, target_col)) =
@@ -359,7 +363,9 @@ async fn execute_catalog_ddl_locked(
                                     view_name: actual_name.clone(),
                                     column_name: target_col,
                                     comment: col_comment,
-                                    expected_base_rev: local_revs.get(actual_name).copied(),
+                                    expected_base_rev: Some(
+                                        local_revs.get(actual_name).copied().unwrap_or(0),
+                                    ),
                                 });
                             }
                         }
@@ -453,7 +459,13 @@ async fn execute_catalog_ddl_locked(
 
 fn snapshot_non_main_views(
     conn: &duckdb::Connection,
-) -> Result<Vec<(String, String, String, Option<String>)>, String> {
+) -> Result<
+    (
+        Vec<(String, String, String, Option<String>)>,
+        Vec<(String, String, String, String)>,
+    ),
+    String,
+> {
     let mut stmt = conn
         .prepare(
             "SELECT schema_name, view_name, COALESCE(sql, ''), comment \
@@ -472,11 +484,36 @@ fn snapshot_non_main_views(
             ))
         })
         .map_err(|e| format!("Query non-main views snapshot failed: {e}"))?;
-    let mut out = Vec::new();
+    let mut views = Vec::new();
     for r in rows {
-        out.push(r.map_err(|e| format!("Read non-main view row failed: {e}"))?);
+        views.push(r.map_err(|e| format!("Read non-main view row failed: {e}"))?);
     }
-    Ok(out)
+
+    // P1-05: Also snapshot non-main column comments so `COMMENT ON COLUMN aux.v.x` is detected & rejected!
+    let mut cstmt = conn
+        .prepare(
+            "SELECT schema_name, table_name, column_name, comment \
+             FROM duckdb_columns() \
+             WHERE internal = false AND database_name = current_database() \
+               AND schema_name <> 'main' AND comment IS NOT NULL \
+             ORDER BY schema_name, table_name, column_name",
+        )
+        .map_err(|e| format!("Prepare non-main col comments snapshot failed: {e}"))?;
+    let crows = cstmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| format!("Query non-main col comments snapshot failed: {e}"))?;
+    let mut col_comments = Vec::new();
+    for r in crows {
+        col_comments.push(r.map_err(|e| format!("Read non-main col comment row failed: {e}"))?);
+    }
+    Ok((views, col_comments))
 }
 
 /// Determine authoritative upsert mode from leading SQL keywords (P1-02).
@@ -1318,12 +1355,15 @@ mod tests {
         let coord = CatalogCoordinator::new(store.clone(), engine.clone(), state.clone(), "pod-1".into());
 
         // Start DDL 1 (R1) with a tight timeout that expires while apply_mutations is paused
+        let entered_c = entered.clone();
+        let entered_fut = entered_c.notified();
         let timed_out = tokio::time::timeout(
             std::time::Duration::from_millis(80),
             coord.execute_catalog_ddl("CREATE OR REPLACE VIEW v_lock AS SELECT 1 AS ver"),
         )
         .await;
         assert!(timed_out.is_err(), "Outer RPC wait should time out while store is paused");
+        entered_fut.await;
 
         // Even AFTER outer RPC future was dropped on timeout, ddl_mutex MUST STILL be held!
         assert!(
@@ -1352,5 +1392,47 @@ mod tests {
             .query_row("SELECT ver FROM v_lock", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, 2, "Local DuckDB must hold R2 (ver=2) without R1 overwrite!");
+    }
+
+    #[tokio::test]
+    async fn test_r4_p0_04_unconfirmed_local_d1_cannot_comment_and_mask_quarantined_d2() {
+        use std::collections::BTreeMap;
+        use crate::catalog::ViewRecord;
+
+        let store = Arc::new(MemoryCatalogStore::new());
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state = Arc::new(CatalogState::new());
+        let coord = CatalogCoordinator::new(store.clone(), engine.clone(), state.clone(), "pod-1".into());
+
+        // Simulate local INIT_SQL D1 (val=1) present in DuckDB while authoritative store has D2
+        // referencing a currently missing dependency (quarantined, so local applied_view_revs has NO entry!).
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch("CREATE VIEW v_quar AS SELECT 1 AS val").unwrap();
+        }
+        store.insert_raw_record(ViewRecord {
+            view_name: "v_quar".into(),
+            view_sql: "CREATE VIEW v_quar AS SELECT val FROM missing_dep_tbl".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec!["missing_dep_tbl".into()],
+            deleted: false,
+            revision: 5,
+        });
+
+        // Attempting COMMENT ON VIEW v_quar on unconfirmed D1 MUST FAIL with STALE_BASE_REV
+        // (expected 0 != authoritative 5) instead of confirming D1 at rev=6 and masking D2!
+        let err = coord
+            .execute_catalog_ddl("COMMENT ON VIEW v_quar IS 'should_fail'")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("STALE_BASE_REV"),
+            "Expected STALE_BASE_REV rejecting unconfirmed D1 comment, got: {err}"
+        );
+        assert!(
+            !state.applied_view_revs.contains_key("v_quar"),
+            "Unconfirmed local D1 must NEVER be confirmed in applied_view_revs!"
+        );
     }
 }

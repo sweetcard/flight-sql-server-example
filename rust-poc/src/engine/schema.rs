@@ -101,16 +101,6 @@ pub fn verify_native_readonly(
     let _prepared = PreparedGuard(prepared_ptr);
 
     if prep_state != libduckdb_sys::DuckDBSuccess || prepared_ptr.is_null() {
-        // Safe unpreparable read-only statements (PIVOT/UNPIVOT/SUMMARIZE/SHOW/DESCRIBE/EXPLAIN)
-        // are allowed ONLY when DuckDB C API confirmed stmt_count == 1, outer classifier matched
-        // read-only unpreparable query, AND zero mutating/admin keywords exist outside literals (P0-01).
-        if cls.kind == StatementKind::Query
-            && cls.statement_count == 1
-            && cls.is_read_only_unpreparable_candidate
-            && has_no_mutation_keywords(sql)
-        {
-            return Ok(());
-        }
         let err_msg = unsafe {
             let err_ptr = libduckdb_sys::duckdb_prepare_error(prepared_ptr);
             if err_ptr.is_null() {
@@ -119,6 +109,28 @@ pub fn verify_native_readonly(
                 CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
             }
         };
+        let lower = err_msg.to_ascii_lowercase();
+        let is_missing_obj = lower.contains("does not exist")
+            || lower.contains("catalog error")
+            || lower.contains("binder error");
+        let is_unpreparable_syntax = lower.contains("not implemented")
+            || lower.contains("cannot prepare")
+            || lower.contains("pivot");
+
+        // P0-01 fail-closed:
+        // - Missing-object / catalog / binder / permission errors MUST NEVER pass here so caller
+        //   syncs and re-verifies natively (or rejects)!
+        // - Only genuine DuckDB unpreparable read-only syntax (e.g. PIVOT/UNPIVOT) with C-API
+        //   confirmed stmt_count == 1 AND zero mutating/admin keywords outside literals may proceed.
+        if !is_missing_obj
+            && is_unpreparable_syntax
+            && cls.kind == StatementKind::Query
+            && cls.statement_count == 1
+            && cls.is_read_only_unpreparable_candidate
+            && has_no_mutation_keywords(sql)
+        {
+            return Ok(());
+        }
         return Err(err_msg);
     }
 

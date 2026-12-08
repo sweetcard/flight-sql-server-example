@@ -33,7 +33,7 @@ pub fn snapshot_local_views(conn: &Connection) -> Result<HashMap<String, LocalVi
             .prepare(
                 "SELECT view_name, sql, comment \
                  FROM duckdb_views() \
-                 WHERE internal = false AND database_name = current_database()",
+                 WHERE internal = false AND database_name = current_database() AND schema_name = 'main'",
             )
             .map_err(|e| format!("Query duckdb_views() failed: {e}"))?;
 
@@ -67,6 +67,7 @@ pub fn snapshot_local_views(conn: &Connection) -> Result<HashMap<String, LocalVi
                  FROM duckdb_columns() \
                  WHERE internal = false \
                    AND database_name = current_database() \
+                   AND schema_name = 'main' \
                    AND comment IS NOT NULL",
             )
             .map_err(|e| format!("Query duckdb_columns() failed: {e}"))?;

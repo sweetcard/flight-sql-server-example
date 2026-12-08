@@ -21,13 +21,16 @@ struct SyncFlightState {
 }
 
 /// Background + on-demand SingleFlight catalog synchronizer for stateless `:memory:` replicas.
+/// Uses `Arc<Mutex<SyncFlightState>>` + detached `tokio::spawn` tasks owning `ddl_mutex` so an
+/// RPC timeout or client cancel on `sync_now()` can NEVER release `ddl_mutex` while a blocking
+/// `reconcile_records` replay is still running (closes R4-P0-01).
 pub struct CatalogSyncer {
     store: Arc<dyn CatalogStore>,
     engine: Arc<Engine>,
     state: Arc<CatalogState>,
     metrics: ServerMetrics,
     /// SingleFlight mutex ensuring only one sync executes at a time and propagating outcome to coalesced waiters.
-    sync_lock: Mutex<SyncFlightState>,
+    sync_lock: Arc<Mutex<SyncFlightState>>,
 }
 
 impl CatalogSyncer {
@@ -42,10 +45,10 @@ impl CatalogSyncer {
             engine,
             state,
             metrics,
-            sync_lock: Mutex::new(SyncFlightState {
+            sync_lock: Arc::new(Mutex::new(SyncFlightState {
                 last_started: None,
                 last_error: None,
-            }),
+            })),
         }
     }
 
@@ -98,16 +101,22 @@ impl CatalogSyncer {
                     }
                 }
 
-                // Also drop any non-'main' user views present in current database at cold start (P1-23)
+                // Also drop any non-'main' user views present in current database at cold start (P1-23).
+                // Propagate query errors strictly (never swallow via `if let Ok` / `.flatten()`).
                 let mut non_main_views: Vec<(String, String)> = Vec::new();
-                if let Ok(mut stmt) = conn.prepare(
-                    "SELECT schema_name, view_name FROM duckdb_views() \
-                     WHERE internal = false AND database_name = current_database() AND schema_name <> 'main'",
-                ) {
-                    if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                        for row in rows.flatten() {
-                            non_main_views.push(row);
-                        }
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT schema_name, view_name FROM duckdb_views() \
+                             WHERE internal = false AND database_name = current_database() AND schema_name <> 'main'",
+                        )
+                        .map_err(|e| format!("Prepare non-main cold-start check failed: {e}"))?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .map_err(|e| format!("Query non-main cold-start check failed: {e}"))?;
+                    for row in rows {
+                        non_main_views
+                            .push(row.map_err(|e| format!("Read non-main cold-start row failed: {e}"))?);
                     }
                 }
                 for (schema_name, vname) in non_main_views {
@@ -176,153 +185,66 @@ impl CatalogSyncer {
         Ok(())
     }
 
-    /// Incremental poll sync (protected by SingleFlight lock).
+    /// Incremental poll sync (protected by detached SingleFlight + owned `ddl_mutex`, closes R4-P0-01).
     pub async fn sync_once(&self) -> Result<usize, FlightSqlError> {
-        let mut flight = self.sync_lock.lock().await;
-        flight.last_started = Some(Instant::now());
-        let res = self.sync_once_locked(false).await;
-        flight.last_error = res.as_ref().err().map(|e| e.to_string());
-        res
+        self.spawn_detached_sync(false, None).await
     }
 
     /// Force-retry quarantined views (useful when dependencies recover or in tests).
     #[allow(dead_code)]
     pub async fn sync_once_retry_quarantined(&self) -> Result<usize, FlightSqlError> {
-        let mut flight = self.sync_lock.lock().await;
-        flight.last_started = Some(Instant::now());
-        let res = self.sync_once_locked(true).await;
-        flight.last_error = res.as_ref().err().map(|e| e.to_string());
-        res
-    }
-
-    async fn sync_once_locked(&self, force_retry_quarantined: bool) -> Result<usize, FlightSqlError> {
-        self.metrics.catalog_syncs_total.inc();
-
-        let now = now_epoch_secs();
-        let has_quarantined = !self.state.broken_views.is_empty();
-        let last_q_retry = self
-            .state
-            .last_quarantine_retry_epoch
-            .load(Ordering::Relaxed);
-        let retry_quarantined = force_retry_quarantined
-            || (has_quarantined
-                && now.saturating_sub(last_q_retry) >= QUARANTINE_RETRY_INTERVAL_SECS);
-
-        if retry_quarantined {
-            self.state
-                .last_quarantine_retry_epoch
-                .store(now, Ordering::Relaxed);
-        }
-
-        // P0-03 & P0-04: Pass ONLY locally confirmed revisions to pure-read `load_delta`.
-        // When retrying quarantined views, omit `quarantined_view_revs` and bypass cached fp
-        // so quarantined views are re-fetched and self-heal once their dependency recovers!
-        let effective_revs = self.state.snapshot_effective_revs(!retry_quarantined);
-        let fp_for_poll = if retry_quarantined {
-            None
-        } else {
-            self.state.last_applied_fingerprint()
-        };
-
-        let delta = match self
-            .store
-            .load_delta(&effective_revs, fp_for_poll.as_ref())
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let errs = self.state.mark_sync_error();
-                self.metrics.catalog_sync_errors_total.inc();
-                self.metrics
-                    .catalog_sync_lag_seconds
-                    .set(self.state.sync_lag_secs() as i64);
-                tracing::warn!(
-                    consecutive_errors = errs,
-                    error = %e,
-                    "Catalog incremental sync failed (serving from last known snapshot)"
-                );
-                return Err(e);
-            }
-        };
-
-        let since_rev = self.state.applied_revision();
-        let mut applied_count = 0usize;
-        let mut all_drops_ok = true;
-
-        if !delta.records.is_empty() {
-            let engine = self.engine.clone();
-            let state = self.state.clone();
-            let records = delta.records;
-            let report = {
-                let _ddl_guard = engine.ddl_mutex.lock().await;
-                let engine_c = engine.clone();
-                let state_c = state.clone();
-                tokio::task::spawn_blocking(move || -> Result<_, String> {
-                    let conn = engine_c.open_dedicated_connection()?;
-                    Ok(reconcile_records(&conn, &records, &state_c))
-                })
-                .await
-                .map_err(|e| FlightSqlError::Internal(format!("Delta sync join error: {e}")))?
-                .map_err(FlightSqlError::Internal)?
-            };
-            applied_count = report.applied_views + report.dropped_views;
-            all_drops_ok = report.failed_drops == 0;
-            self.metrics
-                .catalog_broken_views_count
-                .set(report.broken_views as i64);
-            tracing::info!(
-                from_rev = since_rev,
-                to_rev = delta.head_rev,
-                applied_views = report.applied_views,
-                dropped_views = report.dropped_views,
-                failed_drops = report.failed_drops,
-                broken_views = report.broken_views,
-                "Applied catalog incremental delta"
-            );
-        }
-
-        // P0-04: ONLY advance cached fingerprint & revision when local apply fully completed
-        // with zero failed drops! If local open_dedicated_connection failed or task was cancelled
-        // before reaching here, `last_applied_fingerprint` stays untouched so next poll retries.
-        if all_drops_ok {
-            self.state.set_applied_fingerprint(Some(delta.fingerprint));
-            self.state.advance_revision(delta.head_rev);
-            self.state.mark_sync_success();
-            self.metrics
-                .catalog_version
-                .set(self.state.applied_revision());
-            self.metrics.catalog_sync_lag_seconds.set(0);
-            Ok(applied_count)
-        } else {
-            // P0-04: Never report Ok to caller when an authoritative DROP failed locally!
-            self.state.set_applied_fingerprint(None);
-            self.state.mark_sync_error();
-            self.metrics.catalog_sync_errors_total.inc();
-            Err(FlightSqlError::Internal(
-                "Incremental catalog sync had failed local DROP VIEW operation(s)".to_string(),
-            ))
-        }
+        self.spawn_detached_sync(true, None).await
     }
 
     /// On-demand synchronization barrier triggered on `Catalog Error: does not exist`.
-    /// Propagates the actual outcome of a coalesced sync to waiting callers (P1-06).
+    /// Runs inside a detached task owning BOTH `sync_lock` and `ddl_mutex` so an RPC deadline
+    /// timeout or client disconnect NEVER releases `ddl_mutex` while a blocking `reconcile_records`
+    /// replay is still in flight (closes R4-P0-01 & P1-06).
     pub async fn sync_now(&self) -> Result<usize, FlightSqlError> {
-        let req_time = Instant::now();
-        let mut flight = self.sync_lock.lock().await;
-        if let Some(prev_start) = flight.last_started {
-            if prev_start >= req_time {
-                if let Some(ref err) = flight.last_error {
-                    return Err(FlightSqlError::CatalogStore(format!(
-                        "Coalesced catalog sync failed: {err}"
-                    )));
+        self.spawn_detached_sync(false, Some(Instant::now())).await
+    }
+
+    async fn spawn_detached_sync(
+        &self,
+        force_retry_quarantined: bool,
+        coalesce_req_time: Option<Instant>,
+    ) -> Result<usize, FlightSqlError> {
+        let store = self.store.clone();
+        let engine = self.engine.clone();
+        let state = self.state.clone();
+        let metrics = self.metrics.clone();
+        let sync_lock = self.sync_lock.clone();
+
+        let handle = tokio::spawn(async move {
+            let mut flight = sync_lock.lock_owned().await;
+            if let Some(req_time) = coalesce_req_time {
+                if let Some(prev_start) = flight.last_started {
+                    if prev_start >= req_time {
+                        if let Some(ref err) = flight.last_error {
+                            return Err(FlightSqlError::CatalogStore(format!(
+                                "Coalesced catalog sync failed: {err}"
+                            )));
+                        }
+                        return Ok(0);
+                    }
                 }
-                return Ok(0);
             }
-        }
-        flight.last_started = Some(Instant::now());
-        let res = self.sync_once_locked(false).await;
-        flight.last_error = res.as_ref().err().map(|e| e.to_string());
-        res
+            flight.last_started = Some(Instant::now());
+            let res = sync_once_detached_locked(
+                store,
+                engine,
+                state,
+                metrics,
+                force_retry_quarantined,
+            )
+            .await;
+            flight.last_error = res.as_ref().err().map(|e| e.to_string());
+            res
+        });
+
+        handle
+            .await
+            .map_err(|e| FlightSqlError::Internal(format!("Catalog sync task panicked: {e}")))?
     }
 
     /// Run background incremental polling loop until shutdown token is cancelled.
@@ -344,6 +266,110 @@ impl CatalogSyncer {
         }
         tracing::info!("Catalog background sync loop stopped");
     }
+}
+
+/// Detached incremental sync worker body holding BOTH `sync_lock` (from caller) and
+/// `engine.ddl_mutex` (owned across `reconcile_records` + state publication) so RPC timeout
+/// can NEVER release `ddl_mutex` while a blocking replay is still running (closes R4-P0-01).
+async fn sync_once_detached_locked(
+    store: Arc<dyn CatalogStore>,
+    engine: Arc<Engine>,
+    state: Arc<CatalogState>,
+    metrics: ServerMetrics,
+    force_retry_quarantined: bool,
+) -> Result<usize, FlightSqlError> {
+    metrics.catalog_syncs_total.inc();
+
+    let now = now_epoch_secs();
+    let has_quarantined = !state.broken_views.is_empty();
+    let last_q_retry = state.last_quarantine_retry_epoch.load(Ordering::Relaxed);
+    let retry_quarantined = force_retry_quarantined
+        || (has_quarantined
+            && now.saturating_sub(last_q_retry) >= QUARANTINE_RETRY_INTERVAL_SECS);
+
+    if retry_quarantined {
+        state.last_quarantine_retry_epoch.store(now, Ordering::Relaxed);
+    }
+
+    let effective_revs = state.snapshot_effective_revs(!retry_quarantined);
+    let fp_for_poll = if retry_quarantined {
+        None
+    } else {
+        state.last_applied_fingerprint()
+    };
+
+    let delta = match store.load_delta(&effective_revs, fp_for_poll.as_ref()).await {
+        Ok(v) => v,
+        Err(e) => {
+            let errs = state.mark_sync_error();
+            metrics.catalog_sync_errors_total.inc();
+            metrics
+                .catalog_sync_lag_seconds
+                .set(state.sync_lag_secs() as i64);
+            tracing::warn!(
+                consecutive_errors = errs,
+                error = %e,
+                "Catalog incremental sync failed (serving from last known snapshot)"
+            );
+            return Err(e);
+        }
+    };
+
+    let since_rev = state.applied_revision();
+    let mut applied_count = 0usize;
+    let mut all_drops_ok = true;
+
+    if !delta.records.is_empty() {
+        let _ddl_guard = engine.ddl_mutex.clone().lock_owned().await;
+        let engine_c = engine.clone();
+        let state_c = state.clone();
+        let records = delta.records;
+        let report = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let conn = engine_c.open_dedicated_connection()?;
+            Ok(reconcile_records(&conn, &records, &state_c))
+        })
+        .await
+        .map_err(|e| FlightSqlError::Internal(format!("Delta sync join error: {e}")))?
+        .map_err(FlightSqlError::Internal)?;
+
+        applied_count = report.applied_views + report.dropped_views;
+        all_drops_ok = report.failed_drops == 0;
+        metrics
+            .catalog_broken_views_count
+            .set(report.broken_views as i64);
+        tracing::info!(
+            from_rev = since_rev,
+            to_rev = delta.head_rev,
+            applied_views = report.applied_views,
+            dropped_views = report.dropped_views,
+            failed_drops = report.failed_drops,
+            broken_views = report.broken_views,
+            "Applied catalog incremental delta"
+        );
+
+        if all_drops_ok {
+            state.set_applied_fingerprint(Some(delta.fingerprint));
+            state.advance_revision(delta.head_rev);
+            state.mark_sync_success();
+            metrics.catalog_version.set(state.applied_revision());
+            metrics.catalog_sync_lag_seconds.set(0);
+            return Ok(applied_count);
+        } else {
+            state.set_applied_fingerprint(None);
+            state.mark_sync_error();
+            metrics.catalog_sync_errors_total.inc();
+            return Err(FlightSqlError::Internal(
+                "Incremental catalog sync had failed local DROP VIEW operation(s)".to_string(),
+            ));
+        }
+    }
+
+    state.set_applied_fingerprint(Some(delta.fingerprint));
+    state.advance_revision(delta.head_rev);
+    state.mark_sync_success();
+    metrics.catalog_version.set(state.applied_revision());
+    metrics.catalog_sync_lag_seconds.set(0);
+    Ok(applied_count)
 }
 
 #[cfg(test)]
@@ -446,5 +472,103 @@ mod tests {
         let conn = engine.open_dedicated_connection().unwrap();
         let x: i32 = conn.query_row("SELECT x FROM v_child", [], |r| r.get(0)).unwrap();
         assert_eq!(x, 777);
+    }
+
+    #[tokio::test]
+    async fn test_r4_p0_01_sync_timeout_keeps_locks_and_prevents_old_replay_overwriting_r2() {
+        use std::collections::HashMap;
+        use async_trait::async_trait;
+        use tokio::sync::Notify;
+        use crate::catalog::{AppliedMutationResult, CatalogDelta, CatalogFingerprint, CatalogMutation};
+
+        struct PausingStore {
+            inner: MemoryCatalogStore,
+            entered_delta: Arc<Notify>,
+            release_delta: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl CatalogStore for PausingStore {
+            async fn ensure_schema(&self) -> Result<(), FlightSqlError> {
+                self.inner.ensure_schema().await
+            }
+            async fn load_all(&self) -> Result<CatalogDelta, FlightSqlError> {
+                self.inner.load_all().await
+            }
+            async fn load_delta(
+                &self,
+                applied_revs: &HashMap<String, i64>,
+                last_applied_fp: Option<&CatalogFingerprint>,
+            ) -> Result<CatalogDelta, FlightSqlError> {
+                let delta = self.inner.load_delta(applied_revs, last_applied_fp).await?;
+                self.entered_delta.notify_one();
+                self.release_delta.notified().await;
+                Ok(delta)
+            }
+            async fn apply_mutations(
+                &self,
+                mutations: &[CatalogMutation],
+                updated_by: &str,
+            ) -> Result<Vec<AppliedMutationResult>, FlightSqlError> {
+                self.inner.apply_mutations(mutations, updated_by).await
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let store = Arc::new(PausingStore {
+            inner: MemoryCatalogStore::new(),
+            entered_delta: entered.clone(),
+            release_delta: release.clone(),
+        });
+        store.inner.insert_raw_record(ViewRecord {
+            view_name: "v_sync_race".into(),
+            view_sql: "CREATE VIEW v_sync_race AS SELECT 1 AS ver".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 1,
+        });
+
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state = Arc::new(CatalogState::new());
+        let syncer = CatalogSyncer::new(store.clone(), engine.clone(), state.clone(), MetricsState::new().metrics);
+
+        // Start sync_now (pulling R1) and time out the RPC waiter while detached sync is paused
+        let timed_out = tokio::time::timeout(Duration::from_millis(60), syncer.sync_now()).await;
+        assert!(timed_out.is_err(), "sync_now RPC wait should time out while store is paused");
+
+        // Detached sync MUST still hold sync_lock so a subsequent sync does not race it
+        assert!(syncer.sync_lock.try_lock().is_err(), "R4-P0-01: sync_lock released early on timeout!");
+
+        // Meanwhile R2 is committed in the store; release R1 sync, then run R2 sync
+        release.notify_waiters();
+        // Wait for detached R1 sync to finish cleanly
+        let _g = syncer.sync_lock.lock().await;
+        drop(_g);
+
+        store.inner.insert_raw_record(ViewRecord {
+            view_name: "v_sync_race".into(),
+            view_sql: "CREATE VIEW v_sync_race AS SELECT 2 AS ver".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 2,
+        });
+        let rel2 = release.clone();
+        let ent2 = entered.clone();
+        tokio::spawn(async move {
+            ent2.notified().await;
+            rel2.notify_one();
+        });
+        syncer.sync_once().await.unwrap();
+
+        let conn = engine.open_dedicated_connection().unwrap();
+        let ver: i32 = conn
+            .query_row("SELECT ver FROM v_sync_race", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2, "Local DuckDB must hold R2 (ver=2) without R1 overwrite!");
     }
 }

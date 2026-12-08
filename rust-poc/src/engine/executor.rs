@@ -1,5 +1,5 @@
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -17,29 +17,98 @@ use crate::config::redact_sql;
 use crate::engine::classify::{check_policy, classify_sql, SqlClassification, StatementKind};
 use crate::engine::params::arrow_params_to_duckdb_rows;
 use crate::engine::pool::ExecSlot;
-use crate::engine::schema::{introspect_prepared_schemas, verify_native_readonly};
-use crate::engine::Engine;
+use crate::engine::readonly_exec::{prepare_and_verify_readonly, ReadOnlyTxnRollbackGuard};
+use crate::engine::schema::introspect_prepared_schemas;
+use crate::engine::{Engine, RawConn, RawInterruptHandle};
 use crate::error::FlightSqlError;
 use crate::flight::transaction::TxnLease;
 use crate::middleware::metrics::ServerMetrics;
 use crate::middleware::query_gate::{QueryGate, QueryPermit};
 use crate::run_mode::RunMode;
 
+/// Unified interrupt handle supporting both `duckdb::Connection` and `RawConn`.
+#[derive(Clone)]
+pub enum ExecInterruptHandle {
+    DuckDb(Arc<InterruptHandle>),
+    Raw(RawInterruptHandle),
+}
+
+impl ExecInterruptHandle {
+    pub fn interrupt(&self) {
+        match self {
+            Self::DuckDb(h) => h.interrupt(),
+            Self::Raw(h) => h.interrupt(),
+        }
+    }
+}
+
+/// Execution backend inside an explicit Flight SQL transaction.
+/// Restricted (`readonly` / non-admin) transactions ALWAYS use `ReadOnly(RawConn)` launched
+/// with `BEGIN TRANSACTION READ ONLY` so Prepare and DoGet verify and execute on the exact
+/// same kernel-enforced read-only connection and handle (closes P0-01).
+pub enum TxnBackend {
+    ReadWrite(Connection),
+    ReadOnly(RawConn),
+}
+
 /// Per-transaction DuckDB connection paired with interrupt safety slot.
 pub struct TxnConn {
-    pub conn: Connection,
-    pub interrupt_handle: Arc<InterruptHandle>,
+    pub backend: TxnBackend,
+    pub interrupt_handle: ExecInterruptHandle,
     pub exec_slot: Arc<Mutex<ExecSlot>>,
 }
 
 impl TxnConn {
     pub fn new(conn: Connection) -> Self {
-        let interrupt_handle = conn.interrupt_handle();
+        let interrupt_handle = ExecInterruptHandle::DuckDb(conn.interrupt_handle());
         Self {
-            conn,
+            backend: TxnBackend::ReadWrite(conn),
             interrupt_handle,
             exec_slot: Arc::new(Mutex::new(ExecSlot::default())),
         }
+    }
+
+    pub fn new_readonly(raw: RawConn) -> Self {
+        let interrupt_handle = ExecInterruptHandle::Raw(raw.interrupt_handle());
+        Self {
+            backend: TxnBackend::ReadOnly(raw),
+            interrupt_handle,
+            exec_slot: Arc::new(Mutex::new(ExecSlot::default())),
+        }
+    }
+
+    pub fn exec_control_sql(&self, sql: &str) -> Result<(), String> {
+        match &self.backend {
+            TxnBackend::ReadWrite(conn) => conn.execute_batch(sql).map_err(|e| e.to_string()),
+            TxnBackend::ReadOnly(raw) => raw.exec_ignore(sql),
+        }
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        matches!(self.backend, TxnBackend::ReadOnly(_))
+    }
+}
+
+/// Zero-overhead atomic execution counters across all 4 execution entry points
+/// (transaction probe, unpreparable spool, query stream start, update execution start)
+/// enabling direct proof of zero downstream execution on rejected restricted requests (P0-01).
+#[derive(Debug, Default)]
+pub struct ExecAuditCounters {
+    pub txn_probe_starts: AtomicU64,
+    pub spool_exec_starts: AtomicU64,
+    pub stream_exec_starts: AtomicU64,
+    pub update_exec_starts: AtomicU64,
+}
+
+impl ExecAuditCounters {
+    #[cfg(test)]
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.txn_probe_starts.load(Ordering::Acquire),
+            self.spool_exec_starts.load(Ordering::Acquire),
+            self.stream_exec_starts.load(Ordering::Acquire),
+            self.update_exec_starts.load(Ordering::Acquire),
+        )
     }
 }
 
@@ -122,7 +191,7 @@ pub struct InterruptibleBatchStream {
     terminal_err: Arc<Mutex<Option<Status>>>,
     completed_ok: Arc<AtomicBool>,
     slot: Arc<Mutex<ExecSlot>>,
-    interrupt_handle: Arc<InterruptHandle>,
+    interrupt_handle: ExecInterruptHandle,
     epoch: u64,
     finished: bool,
 }
@@ -185,6 +254,7 @@ pub struct Executor {
     pub metrics: ServerMetrics,
     pub coordinator: Option<Arc<CatalogCoordinator>>,
     pub syncer: Option<Arc<CatalogSyncer>>,
+    pub audit: Arc<ExecAuditCounters>,
 }
 
 impl Executor {
@@ -201,7 +271,13 @@ impl Executor {
             metrics,
             coordinator,
             syncer,
+            audit: Arc::new(ExecAuditCounters::default()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn exec_audit_counters(&self) -> &Arc<ExecAuditCounters> {
+        &self.audit
     }
 
     /// Compute effective execution timeout honoring tiered server defaults and client `grpc-timeout`.
@@ -258,17 +334,19 @@ impl Executor {
         }
 
         let enforce_readonly_native = self.engine.config.readonly
-            || (self.engine.config.has_admin_password
-                && role != "admin"
-                && cls.statements.iter().all(|k| *k == StatementKind::Query));
+            || (self.engine.config.has_admin_password && role != "admin");
         let prepare_deadline = self
             .effective_timeout(&cls, client_timeout)
             .map(|d| Instant::now() + d);
 
-        // P0-01: Enforce DuckDB native read-only check BEFORE any transaction probe!
+        // P0-01: Restricted (readonly / non-admin) Prepare runs strictly through single-connection
+        // zero-execution native C API verify+introspect inside a frozen `BEGIN TRANSACTION READ ONLY`
+        // snapshot (or the exact transaction's `TxnBackend::ReadOnly` connection).
+        // NEVER runs `probe_schema_on_txn`, Fallback A, or Fallback B (zero execution guaranteed).
         if enforce_readonly_native {
-            self.enforce_native_readonly_check(sql, &cls, prepare_deadline)
-                .await?;
+            return self
+                .prepare_readonly_statement(sql, target, &cls, prepare_deadline)
+                .await;
         }
 
         // P1-22: Inside an explicit transaction, probe the transaction connection FIRST for
@@ -419,6 +497,113 @@ impl Executor {
         }
     }
 
+    /// Zero-execution, single-connection verified read-only preparation (closes P0-01).
+    /// - For explicit transactions: operates directly on `TxnBackend::ReadOnly(raw)` in the exact
+    ///   transaction MVCC snapshot (0 `LIMIT 0` probe executions).
+    /// - For pooled requests: opens a `RawConn` + `BEGIN TRANSACTION READ ONLY` (RAII rollback),
+    ///   verifies statement type + recursive AST/view/macro side-effect freedom, and introspects
+    ///   schemas from THAT EXACT prepared handle.
+    async fn prepare_readonly_statement(
+        &self,
+        sql: &str,
+        target: ConnTarget,
+        cls: &SqlClassification,
+        deadline: Option<Instant>,
+    ) -> Result<PreparedSchemaResult, Status> {
+        for attempt in 0..2u8 {
+            let res = match &target {
+                ConnTarget::Txn(txn_lease) => {
+                    let guard = await_with_deadline(
+                        deadline,
+                        txn_lease.conn().clone().lock_owned(),
+                        "Read-only transaction prepare timed out",
+                    )
+                    .await?;
+                    if txn_lease.is_closed() {
+                        return Err(Status::failed_precondition(
+                            "Transaction has already ended",
+                        ));
+                    }
+                    let tl_hold = txn_lease.clone();
+                    let sql_owned = sql.to_string();
+                    let cls_clone = cls.clone();
+                    await_with_deadline(
+                        deadline,
+                        tokio::task::spawn_blocking(move || {
+                            let _tl = tl_hold;
+                            let raw = match &guard.backend {
+                                TxnBackend::ReadOnly(r) => r,
+                                TxnBackend::ReadWrite(_) => {
+                                    return Err(
+                                        "PERMISSION_DENIED: Restricted caller cannot prepare on non-readonly transaction"
+                                            .to_string(),
+                                    );
+                                }
+                            };
+                            let verified = prepare_and_verify_readonly(raw, &sql_owned, &cls_clone)?;
+                            verified.introspect_schemas()
+                        }),
+                        "Read-only transaction prepare timed out",
+                    )
+                    .await?
+                    .map_err(|e| Status::internal(format!("Prepare task join error: {e}")))?
+                }
+                ConnTarget::Pooled => {
+                    let engine = self.engine.clone();
+                    let sql_owned = sql.to_string();
+                    let cls_clone = cls.clone();
+                    await_with_deadline(
+                        deadline,
+                        tokio::task::spawn_blocking(move || {
+                            let raw = engine.open_raw_connection()?;
+                            let _ro_txn = ReadOnlyTxnRollbackGuard::begin(&raw)?;
+                            let verified = prepare_and_verify_readonly(&raw, &sql_owned, &cls_clone)?;
+                            verified.introspect_schemas()
+                        }),
+                        "Read-only SQL prepare timed out",
+                    )
+                    .await?
+                    .map_err(|e| Status::internal(format!("Prepare task join error: {e}")))?
+                }
+            };
+
+            match res {
+                Ok(info) => {
+                    return Ok(PreparedSchemaResult {
+                        dataset_schema: info.dataset_schema,
+                        parameter_schema: info.parameter_schema,
+                        spooled_key: None,
+                    });
+                }
+                Err(err_msg) => {
+                    if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
+                        return Err(Status::permission_denied(msg.trim()));
+                    }
+                    if err_msg.contains("VARIANT column") {
+                        return Err(Status::invalid_argument(err_msg));
+                    }
+                    if attempt == 0 && is_catalog_missing_error(&err_msg) && self.syncer.is_some() {
+                        if let Some(ref syncer) = self.syncer {
+                            let _ = await_with_deadline(
+                                deadline,
+                                syncer.sync_now(),
+                                "Catalog sync timed out during read-only prepare",
+                            )
+                            .await?;
+                        }
+                        continue;
+                    }
+                    return Err(Status::invalid_argument(format!(
+                        "Read-only SQL validation failed: {err_msg}"
+                    )));
+                }
+            }
+        }
+        Err(Status::invalid_argument(
+            "Read-only SQL validation failed after catalog refresh",
+        ))
+    }
+
     async fn probe_schema_on_txn(
         &self,
         sql: &str,
@@ -431,10 +616,24 @@ impl Executor {
         if txn_lease.is_closed() {
             return Err("Transaction has already ended".to_string());
         }
+        if guard.is_readonly() {
+            return Err(
+                "PERMISSION_DENIED: Transaction probe is disabled for read-only transactions"
+                    .to_string(),
+            );
+        }
 
+        let audit = self.audit.clone();
         tokio::task::spawn_blocking(move || -> Result<Arc<Schema>, String> {
             let _txn_lease = txn_lease;
-            let mut stmt = guard.conn.prepare(&probe_sql).map_err(|e| e.to_string())?;
+            let conn = match &guard.backend {
+                TxnBackend::ReadWrite(c) => c,
+                TxnBackend::ReadOnly(_) => {
+                    return Err("PERMISSION_DENIED: Read-only transaction cannot be probed".into());
+                }
+            };
+            audit.txn_probe_starts.fetch_add(1, Ordering::AcqRel);
+            let mut stmt = conn.prepare(&probe_sql).map_err(|e| e.to_string())?;
             let stream = stmt.stream_arrow([]).map_err(|e| e.to_string())?;
             Ok(stream.get_schema())
         })
@@ -489,6 +688,7 @@ impl Executor {
         role: &str,
         deadline: Option<Instant>,
     ) -> Result<PreparedSchemaResult, Status> {
+        self.audit.spool_exec_starts.fetch_add(1, Ordering::AcqRel);
         let max_bytes = self.engine.spool.max_bytes();
         let (schema, batches) = self
             .execute_collect_batches(sql, target, &[], cls, deadline, Some(max_bytes))
@@ -564,13 +764,12 @@ impl Executor {
         let timeout = self.effective_timeout(&cls, client_timeout);
         let deadline = timeout.map(|d| Instant::now() + d);
 
-        // P0-01: Enforce DuckDB native read-only check at execution entry too (not only Prepare)
+        // P0-01: Restricted (readonly / non-admin) execution NEVER uses a separate pre-check
+        // connection or unverified re-bind on retry. Every attempt (including post-sync retry)
+        // runs on ONE connection inside `BEGIN TRANSACTION READ ONLY`, verifying + executing
+        // the EXACT SAME `duckdb_prepared_statement` handle!
         let enforce_readonly_native = self.engine.config.readonly
             || (self.engine.config.has_admin_password && role != "admin");
-        if enforce_readonly_native {
-            self.enforce_native_readonly_check(sql, &cls, deadline)
-                .await?;
-        }
 
         let param_rows = arrow_params_to_duckdb_rows(params).map_err(Status::invalid_argument)?;
 
@@ -582,15 +781,25 @@ impl Executor {
                 ConnTarget::Txn(t) => Some(t.clone()),
             };
             let rem_timeout = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-            let res = self
-                .execute_stream_once(
+            let res = if enforce_readonly_native {
+                self.execute_readonly_stream_once(
+                    sql,
+                    txn_clone,
+                    &cls,
+                    param_rows.clone(),
+                    rem_timeout,
+                )
+                .await
+            } else {
+                self.execute_stream_once(
                     sql,
                     txn_clone,
                     param_rows.clone(),
                     cls.is_dirty_session,
                     rem_timeout,
                 )
-                .await;
+                .await
+            };
 
             match res {
                 Ok(ok) => return Ok(ok),
@@ -616,54 +825,282 @@ impl Executor {
         }
     }
 
-    async fn enforce_native_readonly_check(
+    /// Single-connection, same-handle, kernel-enforced `BEGIN TRANSACTION READ ONLY` streaming
+    /// execution for restricted (`readonly` / non-admin) callers (closes P0-01).
+    ///
+    /// Guarantees:
+    /// 1. Same connection & frozen MVCC `READ ONLY` transaction for verification AND execution.
+    /// 2. Executes the EXACT SAME `duckdb_prepared_statement` handle that passed native prepare,
+    ///    statement-type validation, and dynamic AST + view/macro side-effect inspection.
+    /// 3. Increments `audit.stream_exec_starts` ONLY AFTER verification succeeds (0 on any reject).
+    /// 4. Catalog-refresh retries re-enter this function from scratch (never re-binding unverified).
+    async fn execute_readonly_stream_once(
         &self,
         sql: &str,
+        txn_lease: Option<TxnLease>,
         cls: &SqlClassification,
-        deadline: Option<Instant>,
-    ) -> Result<(), Status> {
-        // P0-01 fail-closed: NEVER return Ok(()) on missing object! Sync once and RE-VERIFY natively!
-        for attempt in 0..2u8 {
-            let engine = self.engine.clone();
-            let sql_owned = sql.to_string();
-            let cls_clone = cls.clone();
-            let check_res = await_with_deadline(
-                deadline,
-                tokio::task::spawn_blocking(move || {
-                    let raw = engine.open_raw_connection()?;
-                    verify_native_readonly(&raw, &sql_owned, &cls_clone)
-                }),
-                "Read-only SQL verification timed out",
-            )
-            .await?
-            .map_err(|e| Status::internal(format!("Read-only check join error: {e}")))?;
+        param_rows: Vec<Vec<duckdb::types::Value>>,
+        timeout: Option<Duration>,
+    ) -> Result<(Arc<Schema>, Pin<Box<dyn Stream<Item = Result<RecordBatch, Status>> + Send>>), Status> {
+        let deadline = timeout.map(|d| Instant::now() + d);
 
-            match check_res {
-                Ok(()) => return Ok(()),
-                Err(err_msg) => {
-                    if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
-                        return Err(Status::permission_denied(msg.trim()));
-                    }
-                    if attempt == 0 && is_catalog_missing_error(&err_msg) && self.syncer.is_some() {
-                        if let Some(ref syncer) = self.syncer {
-                            let _ = await_with_deadline(
-                                deadline,
-                                syncer.sync_now(),
-                                "Catalog sync timed out during read-only verification",
-                            )
-                            .await?;
+        let permit = await_with_deadline(
+            deadline,
+            self.query_gate.acquire_owned(),
+            "Query timed out waiting for concurrency gate",
+        )
+        .await?
+        .map_err(|e| {
+            self.metrics.query_gate_rejections_total.inc();
+            e
+        })?;
+
+        let (schema_tx, schema_rx) = oneshot::channel::<Result<Arc<Schema>, Status>>();
+        let (batch_tx, batch_rx) = mpsc::channel::<Result<RecordBatch, Status>>(8);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let terminal_err: Arc<Mutex<Option<Status>>> = Arc::new(Mutex::new(None));
+        let completed_ok = Arc::new(AtomicBool::new(false));
+
+        let sql_owned = sql.to_string();
+        let cls_clone = cls.clone();
+        let rt_handle = tokio::runtime::Handle::current();
+
+        #[allow(dead_code)]
+        enum RoLease {
+            PooledRaw(RawConn),
+            Txn(OwnedMutexGuard<TxnConn>, TxnLease),
+        }
+
+        let (lease, slot, interrupt_handle) = match txn_lease {
+            Some(tl) => {
+                let guard = await_with_deadline(
+                    deadline,
+                    tl.conn().clone().lock_owned(),
+                    "Query timed out waiting for transaction connection",
+                )
+                .await?;
+                if tl.is_closed() {
+                    return Err(Status::failed_precondition(
+                        "Transaction has already ended",
+                    ));
+                }
+                if !guard.is_readonly() {
+                    return Err(Status::permission_denied(
+                        "Restricted caller cannot execute on non-readonly transaction",
+                    ));
+                }
+                let slot = guard.exec_slot.clone();
+                let ih = guard.interrupt_handle.clone();
+                (RoLease::Txn(guard, tl), slot, ih)
+            }
+            None => {
+                let engine = self.engine.clone();
+                let raw = await_with_deadline(
+                    deadline,
+                    tokio::task::spawn_blocking(move || engine.open_raw_connection()),
+                    "Query timed out opening read-only execution connection",
+                )
+                .await?
+                .map_err(|e| Status::internal(format!("Raw connection join error: {e}")))?
+                .map_err(Status::internal)?;
+                let slot = Arc::new(Mutex::new(ExecSlot::default()));
+                let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
+                (RoLease::PooledRaw(raw), slot, ih)
+            }
+        };
+
+        let epoch = {
+            let mut g = slot.lock().unwrap();
+            g.epoch = g.epoch.wrapping_add(1);
+            g.in_duckdb = true;
+            g.epoch
+        };
+
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            let wd_slot = slot.clone();
+            let wd_ih = interrupt_handle.clone();
+            let wd_metrics = self.metrics.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = done_rx => {}
+                    _ = tokio::time::sleep(rem) => {
+                        if let Ok(g) = wd_slot.lock() {
+                            if g.epoch == epoch && g.in_duckdb {
+                                wd_metrics.query_timeouts_total.inc();
+                                wd_ih.interrupt();
+                            }
                         }
-                        continue;
                     }
-                    return Err(Status::invalid_argument(format!(
-                        "Read-only SQL validation failed: {err_msg}"
-                    )));
+                }
+            });
+        }
+
+        let worker_slot = slot.clone();
+        let worker_terminal_err = terminal_err.clone();
+        let worker_completed_ok = completed_ok.clone();
+        let audit = self.audit.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let _permit: QueryPermit = permit;
+            let _active_guard = ExecActiveDrop {
+                slot: worker_slot,
+                epoch,
+            };
+            let lease = lease;
+
+            let mut schema_tx = Some(schema_tx);
+            let result: Result<(), Status> = (|| {
+                let (raw, _ro_guard): (&RawConn, Option<ReadOnlyTxnRollbackGuard<'_>>) =
+                    match &lease {
+                        RoLease::PooledRaw(r) => {
+                            let guard = ReadOnlyTxnRollbackGuard::begin(r)
+                                .map_err(Status::internal)?;
+                            (r, Some(guard))
+                        }
+                        RoLease::Txn(t, _) => match &t.backend {
+                            TxnBackend::ReadOnly(r) => (r, None),
+                            TxnBackend::ReadWrite(_) => {
+                                return Err(Status::permission_denied(
+                                    "Restricted caller cannot execute on non-readonly transaction",
+                                ));
+                            }
+                        },
+                    };
+
+                // Single-connection, frozen-snapshot native verify + prepare.
+                // Any rejection returns BEFORE `stream_exec_starts` is incremented (0 execution!).
+                let verified =
+                    prepare_and_verify_readonly(raw, &sql_owned, &cls_clone).map_err(|err_msg| {
+                        if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
+                            Status::permission_denied(msg.trim())
+                        } else if err_msg.contains("VARIANT column") {
+                            Status::invalid_argument(err_msg)
+                        } else {
+                            Status::invalid_argument(format!(
+                                "Read-only SQL validation failed: {err_msg}"
+                            ))
+                        }
+                    })?;
+
+                let empty_row: Vec<duckdb::types::Value> = Vec::new();
+                let exec_rows: Vec<&[duckdb::types::Value]> = if param_rows.is_empty() {
+                    vec![empty_row.as_slice()]
+                } else {
+                    param_rows.iter().map(|r| r.as_slice()).collect()
+                };
+
+                // Execute THE EXACT SAME verified prepared statement handle inside the SAME
+                // kernel-enforced `BEGIN TRANSACTION READ ONLY` transaction!
+                audit.stream_exec_starts.fetch_add(1, Ordering::AcqRel);
+
+                'rows: for row in exec_rows {
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            return Err(Status::deadline_exceeded(
+                                "Query streaming deadline exceeded",
+                            ));
+                        }
+                    }
+
+                    let mut stream = verified
+                        .bind_and_execute_streaming(row)
+                        .map_err(|e| map_raw_duckdb_err(e, deadline))?;
+
+                    let schema = stream.schema();
+                    if let Some(tx) = schema_tx.take() {
+                        if tx.send(Ok(schema)).is_err() {
+                            return Ok(());
+                        }
+                    }
+
+                    for batch_res in &mut stream {
+                        match batch_res {
+                            Ok(batch) => {
+                                let send_wait = deadline
+                                    .map(|dl| dl.saturating_duration_since(Instant::now()))
+                                    .unwrap_or(Duration::from_secs(300));
+                                if send_wait.is_zero() {
+                                    let st = Status::deadline_exceeded(
+                                        "Query streaming deadline exceeded",
+                                    );
+                                    if let Ok(mut g) = worker_terminal_err.lock() {
+                                        *g = Some(st.clone());
+                                    }
+                                    let _ = batch_tx.try_send(Err(st));
+                                    break 'rows;
+                                }
+                                match rt_handle
+                                    .block_on(batch_tx.send_timeout(Ok(batch), send_wait))
+                                {
+                                    Ok(()) => {}
+                                    Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => {
+                                        tracing::warn!(
+                                            "Slow Flight consumer timed out; terminating stream with DEADLINE_EXCEEDED"
+                                        );
+                                        let st = Status::deadline_exceeded(
+                                            "Slow Flight consumer timed out while draining query results",
+                                        );
+                                        if let Ok(mut g) = worker_terminal_err.lock() {
+                                            *g = Some(st);
+                                        }
+                                        break 'rows;
+                                    }
+                                    Err(tokio::sync::mpsc::error::SendTimeoutError::Closed(_)) => {
+                                        break 'rows;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let st = map_raw_duckdb_err(e, deadline);
+                                if let Ok(mut g) = worker_terminal_err.lock() {
+                                    *g = Some(st.clone());
+                                }
+                                let _ = rt_handle
+                                    .block_on(batch_tx.send_timeout(Err(st), Duration::from_secs(5)));
+                                break 'rows;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+
+            if let Err(st) = result {
+                if let Some(tx) = schema_tx.take() {
+                    let _ = tx.send(Err(st));
+                } else {
+                    if let Ok(mut g) = worker_terminal_err.lock() {
+                        *g = Some(st.clone());
+                    }
+                    let _ = rt_handle
+                        .block_on(batch_tx.send_timeout(Err(st), Duration::from_secs(5)));
                 }
             }
-        }
-        Err(Status::invalid_argument(
-            "Read-only SQL validation failed after catalog refresh",
-        ))
+
+            worker_completed_ok.store(true, Ordering::Release);
+            let _ = done_tx.send(());
+            drop(lease);
+        });
+
+        let schema = await_with_deadline(
+            deadline,
+            schema_rx,
+            "Query timed out before producing result schema",
+        )
+        .await?
+        .map_err(|_| Status::internal("Query worker terminated before producing schema"))??;
+
+        let stream = InterruptibleBatchStream {
+            rx: batch_rx,
+            terminal_err,
+            completed_ok,
+            slot,
+            interrupt_handle,
+            epoch,
+            finished: false,
+        };
+        Ok((schema, Box::pin(stream)))
     }
 
     async fn execute_stream_once(
@@ -734,7 +1171,7 @@ impl Executor {
                 })?;
                 let active_guard = PoolActiveGuard::new(self.metrics.clone());
                 let slot = obj.exec_slot();
-                let ih = obj.interrupt_handle();
+                let ih = ExecInterruptHandle::DuckDb(obj.interrupt_handle());
                 (Lease::Pooled(obj, active_guard), slot, ih)
             }
         };
@@ -771,6 +1208,7 @@ impl Executor {
         let worker_slot = slot.clone();
         let worker_terminal_err = terminal_err.clone();
         let worker_completed_ok = completed_ok.clone();
+        let audit = self.audit.clone();
         tokio::task::spawn_blocking(move || {
             let _permit: QueryPermit = permit;
             let _active_guard = ExecActiveDrop {
@@ -788,12 +1226,20 @@ impl Executor {
                         }
                         p.conn()
                     }
-                    Lease::Txn(t, _) => &t.conn,
+                    Lease::Txn(t, _) => match &t.backend {
+                        TxnBackend::ReadWrite(c) => c,
+                        TxnBackend::ReadOnly(_) => {
+                            return Err(Status::permission_denied(
+                                "Read-only transaction must execute via verified read-only path",
+                            ));
+                        }
+                    },
                 };
 
                 let mut stmt = conn
                     .prepare(&sql_owned)
                     .map_err(|e| map_duckdb_err(e, deadline))?;
+                audit.stream_exec_starts.fetch_add(1, Ordering::AcqRel);
 
                 // P1-08: Execute EVERY bound parameter row (or a single empty-param execution).
                 let empty_row: Vec<duckdb::types::Value> = Vec::new();
@@ -1041,6 +1487,7 @@ impl Executor {
             let coord = self.coordinator.as_ref().ok_or_else(|| {
                 Status::internal("CatalogCoordinator not initialized for multi-instance mode")
             })?;
+            self.audit.update_exec_starts.fetch_add(1, Ordering::AcqRel);
             return await_with_deadline(
                 deadline,
                 coord.execute_catalog_ddl(sql),
@@ -1104,6 +1551,11 @@ impl Executor {
                 }
                 let slot = guard.exec_slot.clone();
                 let ih = guard.interrupt_handle.clone();
+                if guard.is_readonly() {
+                    return Err(Status::permission_denied(
+                        "Update operations are not permitted inside a read-only transaction",
+                    ));
+                }
                 (Lease::Txn(guard, tl), slot, ih)
             }
             ConnTarget::Pooled => {
@@ -1120,7 +1572,7 @@ impl Executor {
                 })?;
                 let active_guard = PoolActiveGuard::new(self.metrics.clone());
                 let slot = obj.exec_slot();
-                let ih = obj.interrupt_handle();
+                let ih = ExecInterruptHandle::DuckDb(obj.interrupt_handle());
                 (Lease::Pooled(obj, active_guard), slot, ih)
             }
         };
@@ -1154,6 +1606,7 @@ impl Executor {
         }
 
         let worker_slot = slot.clone();
+        let audit = self.audit.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<i64, Status> {
             let _permit: QueryPermit = permit;
             let _ddl_guard = ddl_guard;
@@ -1171,8 +1624,17 @@ impl Executor {
                         }
                         p.conn()
                     }
-                    Lease::Txn(t, _) => &t.conn,
+                    Lease::Txn(t, _) => match &t.backend {
+                        TxnBackend::ReadWrite(c) => c,
+                        TxnBackend::ReadOnly(_) => {
+                            return Err(Status::permission_denied(
+                                "Update operations are not permitted inside a read-only transaction",
+                            ));
+                        }
+                    },
                 };
+
+                audit.update_exec_starts.fetch_add(1, Ordering::AcqRel);
 
                 if !param_rows.is_empty() {
                     let mut stmt = conn
@@ -1246,6 +1708,27 @@ fn map_duckdb_err(err: duckdb::Error, deadline: Option<Instant>) -> Status {
     Status::from(FlightSqlError::DuckDb(err))
 }
 
+fn map_raw_duckdb_err(msg: String, deadline: Option<Instant>) -> Status {
+    if msg.contains("INTERRUPT") || msg.contains("Interrupted") {
+        if deadline.map(|dl| Instant::now() >= dl).unwrap_or(false) {
+            return Status::from(FlightSqlError::DeadlineExceeded(
+                "Query exceeded execution timeout".to_string(),
+            ));
+        }
+        return Status::cancelled("Query interrupted");
+    }
+    if let Some(rest) = msg.strip_prefix("PERMISSION_DENIED:") {
+        return Status::permission_denied(rest.trim());
+    }
+    if msg.contains("Cannot write to database") && msg.contains("read-only") {
+        return Status::permission_denied(msg);
+    }
+    if msg.contains("VARIANT column") {
+        return Status::invalid_argument(msg);
+    }
+    Status::internal(msg)
+}
+
 /// Parse gRPC standard `grpc-timeout` metadata header (e.g. `600S`, `5000m`, `10M`, `1H`).
 pub fn parse_grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Option<Duration> {
     let raw = metadata.get("grpc-timeout")?.to_str().ok()?.trim();
@@ -1291,7 +1774,7 @@ mod tests {
             terminal_err,
             completed_ok,
             slot,
-            interrupt_handle: ih,
+            interrupt_handle: ExecInterruptHandle::DuckDb(ih),
             epoch: 1,
             finished: false,
         };
@@ -1300,5 +1783,373 @@ mod tests {
         let tail = stream.next().await.expect("must emit terminal error instead of OK EOF");
         assert_eq!(tail.err().unwrap().code(), tonic::Code::Internal);
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_p0_01_four_entries_zero_execution_and_side_effect_blocking() {
+        use crate::flight::transaction::TransactionManager;
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+
+        let mut cfg = EngineConfig::default();
+        cfg.has_admin_password = true;
+        let engine = Arc::new(Engine::open(cfg).unwrap());
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch(
+                "CREATE SEQUENCE p0_seq START 1;
+                 CREATE TABLE p0_tbl (x INT);
+                 INSERT INTO p0_tbl VALUES (1);
+                 CREATE VIEW v_safe AS SELECT 42 AS a;
+                 CREATE VIEW v_inner_seq AS SELECT nextval('p0_seq') AS n;
+                 CREATE VIEW v_outer_seq AS SELECT n + 1 AS m FROM v_inner_seq;
+                 CREATE MACRO bad_seq_macro() AS nextval('p0_seq');
+                 CREATE MACRO bad_log_macro() AS write_log('pwn');",
+            )
+            .unwrap();
+        }
+
+        let metrics = MetricsState::new().metrics;
+        let gate = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
+        let executor = Arc::new(Executor::new(engine.clone(), gate, metrics.clone(), None, None));
+        let txns = TransactionManager::new(60, metrics);
+
+        let forbidden_sqls = [
+            "PIVOT (SELECT 'A' AS k, 1 AS v) ON k USING SUM(v)",
+            "SELECT * FROM nonexistent_view_p0_01",
+            "WITH cte AS (SELECT 1 AS x) INSERT INTO p0_tbl SELECT x FROM cte",
+            "SELECT 1; CREATE VIEW smuggled_v AS SELECT 1",
+            "CREATE TEMP TABLE t_nonadmin (x INT)",
+            "CREATE VIEW v_nonadmin AS SELECT 1",
+            "EXPLAIN ANALYZE SELECT 1",
+            "EXPLAIN (FORMAT JSON, ANALYZE) SELECT 1",
+            "SELECT nextval('p0_seq')",
+            "SELECT * FROM v_outer_seq",
+            "SELECT bad_seq_macro()",
+            "SELECT bad_log_macro()",
+            "SELECT setval('p0_seq', 99)",
+            "SELECT write_log('should_never_run')",
+            "SELECT sleep_ms(50)",
+            "SELECT setseed(0.5)",
+            "INSERT INTO p0_tbl VALUES (2)",
+        ];
+
+        // 1. Entry: Prepare (Pooled) — ALL rejected with 0 probe/spool/stream/update starts
+        for sql in forbidden_sqls {
+            assert!(
+                executor
+                    .prepare_statement(sql, ConnTarget::Pooled, "u1", "user", None)
+                    .await
+                    .is_err(),
+                "Prepare MUST reject restricted SQL: {sql}"
+            );
+        }
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+
+        // 2. Entry: DoGet (`execute_stream`, Pooled) — ALL rejected with 0 execution starts
+        for sql in forbidden_sqls {
+            assert!(
+                executor
+                    .execute_stream(sql, ConnTarget::Pooled, &[], "user", None)
+                    .await
+                    .is_err(),
+                "DoGet MUST reject restricted SQL: {sql}"
+            );
+        }
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+
+        // 3. Entry: Txn (`BeginTransaction` launches READ ONLY `RawConn`)
+        let tid = txns.begin(engine.clone(), "u1", "user").await.unwrap();
+        for sql in forbidden_sqls {
+            let lease_p = txns.get(&tid, "u1", "user").unwrap();
+            assert!(
+                executor
+                    .prepare_statement(sql, ConnTarget::Txn(lease_p), "u1", "user", None)
+                    .await
+                    .is_err(),
+                "Txn Prepare MUST reject restricted SQL: {sql}"
+            );
+            let lease_g = txns.get(&tid, "u1", "user").unwrap();
+            assert!(
+                executor
+                    .execute_stream(sql, ConnTarget::Txn(lease_g), &[], "user", None)
+                    .await
+                    .is_err(),
+                "Txn DoGet MUST reject restricted SQL: {sql}"
+            );
+        }
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+
+        // 4. Entry: ExecuteUpdate (both Pooled and Txn) — ALL rejected with 0 update starts
+        for sql in [
+            "INSERT INTO p0_tbl VALUES (99)",
+            "CREATE VIEW v_nope AS SELECT 1",
+            "CREATE TEMP TABLE t_nope (a INT)",
+            "DROP VIEW v_safe",
+        ] {
+            assert_eq!(
+                executor
+                    .execute_update(sql, ConnTarget::Pooled, &[], "user", None)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            let lease_u = txns.get(&tid, "u1", "user").unwrap();
+            assert_eq!(
+                executor
+                    .execute_update(sql, ConnTarget::Txn(lease_u), &[], "user", None)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+
+        txns.end(&tid, false, "u1", "user").await.unwrap();
+
+        // Valid Prepare + DoGet inside a fresh restricted READ ONLY transaction:
+        // Prepare uses zero-execution C API introspection (`txn_probe_starts == 0`), DoGet streams `42`!
+        let tid_ok = txns.begin(engine.clone(), "u1", "user").await.unwrap();
+        let lease_ok_p = txns.get(&tid_ok, "u1", "user").unwrap();
+        let prep_ok = executor
+            .prepare_statement("SELECT * FROM v_safe", ConnTarget::Txn(lease_ok_p), "u1", "user", None)
+            .await
+            .unwrap();
+        assert_eq!(prep_ok.dataset_schema.fields().len(), 1);
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+
+        let lease_ok_g = txns.get(&tid_ok, "u1", "user").unwrap();
+        let (_schema, mut stream) = executor
+            .execute_stream("SELECT * FROM v_safe", ConnTarget::Txn(lease_ok_g), &[], "user", None)
+            .await
+            .unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert!(stream.next().await.is_none());
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 1, 0));
+
+        txns.end(&tid_ok, true, "u1", "user").await.unwrap();
+
+        // Final side-effect proof: table still has 1 row and sequence p0_seq was NEVER advanced (first nextval == 1)!
+        let conn = engine.open_dedicated_connection().unwrap();
+        let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM p0_tbl", [], |r| r.get(0)).unwrap();
+        let first_seq: i64 = conn.query_row("SELECT nextval('p0_seq')", [], |r| r.get(0)).unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(first_seq, 1, "P0-01 VIOLATED: sequence advanced during rejected restricted requests!");
+    }
+
+    #[tokio::test]
+    async fn test_p0_01_catalog_refresh_retry_re_verifies_before_execution() {
+        use std::collections::BTreeMap;
+        use crate::catalog::memory_store::MemoryCatalogStore;
+        use crate::catalog::syncer::CatalogSyncer;
+        use crate::catalog::{CatalogState, ViewRecord};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+
+        let mut cfg = EngineConfig::default();
+        cfg.has_admin_password = true;
+        let engine = Arc::new(Engine::open(cfg).unwrap());
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch("CREATE SEQUENCE retry_seq START 1;").unwrap();
+        }
+
+        let store = Arc::new(MemoryCatalogStore::new());
+        let state = Arc::new(CatalogState::new());
+        let metrics = MetricsState::new().metrics;
+        let syncer = Arc::new(CatalogSyncer::new(
+            store.clone(),
+            engine.clone(),
+            state,
+            metrics.clone(),
+        ));
+        let gate = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
+        let executor = Arc::new(Executor::new(
+            engine.clone(),
+            gate,
+            metrics,
+            None,
+            Some(syncer),
+        ));
+
+        // Stage a view containing `nextval('retry_seq')` ONLY in the authoritative store (not yet synced locally)
+        store.insert_raw_record(ViewRecord {
+            view_name: "v_late_side_effect".into(),
+            view_sql: "CREATE VIEW v_late_side_effect AS SELECT nextval('retry_seq') AS n".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 1,
+        });
+
+        // Attempt 0 sees missing object -> triggers `sync_now()` -> Attempt 1 MUST re-verify on the
+        // new frozen READ ONLY snapshot and REJECT with PERMISSION_DENIED and 0 stream executions!
+        let err = executor
+            .execute_stream(
+                "SELECT * FROM v_late_side_effect",
+                ConnTarget::Pooled,
+                &[],
+                "user",
+                None,
+            )
+            .await
+            .err()
+            .expect("Post-sync side-effecting view MUST be rejected");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+
+        // Verify sequence was NEVER advanced
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            let first_seq: i64 = conn
+                .query_row("SELECT nextval('retry_seq')", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(first_seq, 1);
+        }
+
+        // Positive post-sync retry: a safe view added in the store syncs, re-verifies, and executes cleanly!
+        store.insert_raw_record(ViewRecord {
+            view_name: "v_late_safe".into(),
+            view_sql: "CREATE VIEW v_late_safe AS SELECT 99 AS val".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 2,
+        });
+        let (_schema, mut stream) = executor
+            .execute_stream("SELECT * FROM v_late_safe", ConnTarget::Pooled, &[], "user", None)
+            .await
+            .unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert!(stream.next().await.is_none());
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn test_p0_01_positive_readonly_and_admin_analytical_compatibility() {
+        use arrow::array::Int32Array;
+        use arrow_schema::{DataType, Field, Schema};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+
+        let mut cfg = EngineConfig::default();
+        cfg.has_admin_password = true;
+        let engine = Arc::new(Engine::open(cfg).unwrap());
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch(
+                "CREATE SEQUENCE kernel_seq START 1;
+                 CREATE VIEW v_k_seq AS SELECT nextval('kernel_seq') AS n;
+                 CREATE VIEW v_pos AS SELECT 10 AS x;",
+            )
+            .unwrap();
+        }
+
+        // Direct kernel-level defense-in-depth proof: BEGIN TRANSACTION READ ONLY itself blocks
+        // `nextval` inside a nested view even without AST inspection!
+        {
+            let raw = engine.open_raw_connection().unwrap();
+            let _ro = ReadOnlyTxnRollbackGuard::begin(&raw).unwrap();
+            let err = raw.exec_ignore("SELECT * FROM v_k_seq").unwrap_err();
+            assert!(
+                err.contains("read-only"),
+                "Expected DuckDB kernel READ ONLY txn error, got: {err}"
+            );
+        }
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            let first_val: i64 = conn
+                .query_row("SELECT nextval('kernel_seq')", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(first_val, 1);
+        }
+
+        let metrics = MetricsState::new().metrics;
+        let gate = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
+        let executor = Arc::new(Executor::new(engine, gate, metrics, None, None));
+
+        // Valid restricted queries (including safe volatile random()/uuid(), EXPLAIN, PRAGMA version)
+        for ok_sql in [
+            "SELECT 1 AS a",
+            "SELECT * FROM v_pos",
+            "EXPLAIN SELECT * FROM v_pos",
+            "PRAGMA version",
+            "SELECT random() AS r, uuid() AS u",
+        ] {
+            executor
+                .prepare_statement(ok_sql, ConnTarget::Pooled, "u1", "user", None)
+                .await
+                .unwrap_or_else(|e| panic!("Restricted Prepare failed for '{ok_sql}': {e}"));
+            let (_s, mut st) = executor
+                .execute_stream(ok_sql, ConnTarget::Pooled, &[], "user", None)
+                .await
+                .unwrap_or_else(|e| panic!("Restricted DoGet failed for '{ok_sql}': {e}"));
+            let b = st.next().await.unwrap().unwrap();
+            assert!(b.num_rows() >= 1);
+            while let Some(item) = st.next().await {
+                item.unwrap();
+            }
+        }
+
+        // Parameterized restricted query bound directly onto the verified C API handle
+        let param_schema = Arc::new(Schema::new(vec![
+            Field::new("0", DataType::Int32, false),
+            Field::new("1", DataType::Int32, false),
+        ]));
+        let param_batch = RecordBatch::try_new(
+            param_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![10])),
+                Arc::new(Int32Array::from(vec![32])),
+            ],
+        )
+        .unwrap();
+        let (_s, mut st) = executor
+            .execute_stream(
+                "SELECT CAST(? AS INTEGER) + CAST(? AS INTEGER) AS total",
+                ConnTarget::Pooled,
+                &[param_batch],
+                "user",
+                None,
+            )
+            .await
+            .unwrap();
+        let b = st.next().await.unwrap().unwrap();
+        let arr = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(arr.value(0), 42);
+        assert!(st.next().await.is_none());
+
+        // Admin analytical compatibility preserved (PIVOT, UNPIVOT, SUMMARIZE, SHOW, TEMP TABLE)
+        for admin_sql in [
+            "PIVOT (SELECT 'A' AS k, 1 AS v) ON k USING SUM(v)",
+            "UNPIVOT (SELECT 1 AS a, 2 AS b) ON a, b",
+            "SUMMARIZE SELECT 1 AS x",
+            "SHOW TABLES",
+        ] {
+            let prep = executor
+                .prepare_statement(admin_sql, ConnTarget::Pooled, "admin", "admin", None)
+                .await
+                .unwrap_or_else(|e| panic!("Admin Prepare failed for '{admin_sql}': {e}"));
+            assert!(
+                !prep.dataset_schema.fields().is_empty(),
+                "Admin Prepare returned empty schema for '{admin_sql}'"
+            );
+        }
+        executor
+            .execute_update(
+                "CREATE TEMP TABLE admin_tmp (x INT)",
+                ConnTarget::Pooled,
+                &[],
+                "admin",
+                None,
+            )
+            .await
+            .unwrap();
     }
 }

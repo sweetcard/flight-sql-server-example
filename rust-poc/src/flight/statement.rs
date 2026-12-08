@@ -350,11 +350,22 @@ pub async fn do_put_statement_update(
 ) -> Result<i64, Status> {
     let (sub, role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
+    do_put_statement_update_inner(executor, txns, ticket, &sub, &role, client_timeout).await
+}
+
+async fn do_put_statement_update_inner(
+    executor: &Executor,
+    txns: &TransactionManager,
+    ticket: CommandStatementUpdate,
+    sub: &str,
+    role: &str,
+    client_timeout: Option<Duration>,
+) -> Result<i64, Status> {
     let txn_id = ticket.transaction_id.as_ref().map(|b| b.to_vec());
-    let target = resolve_target(txns, txn_id.as_deref(), &sub, &role)?;
+    let target = resolve_target(txns, txn_id.as_deref(), sub, role)?;
 
     executor
-        .execute_update(&ticket.query, target, &[], &role, client_timeout)
+        .execute_update(&ticket.query, target, &[], role, client_timeout)
         .await
 }
 
@@ -853,5 +864,151 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn test_p0_01_flight_router_four_entries_zero_execution() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+
+        let mut cfg = EngineConfig::default();
+        cfg.has_admin_password = true;
+        let engine = Arc::new(Engine::open(cfg).unwrap());
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch(
+                "CREATE SEQUENCE fr_seq START 1;
+                 CREATE TABLE fr_tbl (id INT);
+                 INSERT INTO fr_tbl VALUES (1);
+                 CREATE VIEW fr_bad_v AS SELECT nextval('fr_seq') AS n;
+                 CREATE VIEW fr_ok_v AS SELECT 7 AS v;",
+            )
+            .unwrap();
+        }
+
+        let metrics = MetricsState::new().metrics;
+        let gate = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
+        let executor = Executor::new(engine.clone(), gate, metrics.clone(), None, None);
+        let txns = TransactionManager::new(60, metrics.clone());
+        let prepared_store = PreparedStore::new(60, metrics);
+        let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+
+        let user_auth = AuthResult {
+            username: "u1".to_string(),
+            role: "user".to_string(),
+        };
+
+        let tid = txns.begin(engine.clone(), "u1", "user").await.unwrap();
+
+        let blocked_sqls = [
+            "PIVOT (SELECT 'A' AS k, 1 AS v) ON k USING SUM(v)",
+            "SELECT * FROM fr_bad_v",
+            "SELECT write_log('blocked')",
+            "CREATE TEMP TABLE fr_tmp (x INT)",
+            "INSERT INTO fr_tbl VALUES (2)",
+        ];
+
+        for sql in blocked_sqls {
+            // Entry 1a: Flight GetFlightInfoStatement (pooled & txn)
+            for txn_opt in [None, Some(tid.clone())] {
+                let mut req = Request::new(FlightDescriptor::default());
+                req.extensions_mut().insert(user_auth.clone());
+                let cmd = CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: txn_opt.clone().map(Into::into),
+                };
+                assert!(
+                    get_flight_info_statement(&executor, &txns, &signer, cmd, req)
+                        .await
+                        .is_err(),
+                    "GetFlightInfoStatement must reject '{sql}'"
+                );
+
+                // Entry 1b: Flight CreatePreparedStatement (pooled & txn)
+                let mut act_req = Request::new(Action::default());
+                act_req.extensions_mut().insert(user_auth.clone());
+                let prep_cmd = ActionCreatePreparedStatementRequest {
+                    query: sql.to_string(),
+                    transaction_id: txn_opt.clone().map(Into::into),
+                };
+                assert!(
+                    do_action_create_prepared_statement(
+                        &executor,
+                        &txns,
+                        &prepared_store,
+                        &signer,
+                        prep_cmd,
+                        act_req
+                    )
+                    .await
+                    .is_err(),
+                    "CreatePreparedStatement must reject '{sql}'"
+                );
+
+                // Entry 2: Flight DoGetStatement (even with a valid signed ticket!)
+                let signed = signer
+                    .sign_handle(
+                        *uuid::Uuid::new_v4().as_bytes(),
+                        HandleKind::Statement,
+                        Some(sql),
+                        None,
+                        txn_opt.clone(),
+                        false,
+                        None,
+                        "u1",
+                        "user",
+                        300,
+                    )
+                    .unwrap();
+                let mut dg_req = Request::new(Ticket::default());
+                dg_req.extensions_mut().insert(user_auth.clone());
+                let dg_ticket = TicketStatementQuery {
+                    statement_handle: signed.into(),
+                };
+                assert!(
+                    do_get_statement(&executor, &txns, &signer, dg_ticket, dg_req)
+                        .await
+                        .is_err(),
+                    "DoGetStatement must reject '{sql}'"
+                );
+            }
+        }
+
+        // Entry 4: Flight DoPutStatementUpdate (pooled & txn)
+        for txn_opt in [None, Some(tid.clone())] {
+            let upd_cmd = CommandStatementUpdate {
+                query: "INSERT INTO fr_tbl VALUES (3)".to_string(),
+                transaction_id: txn_opt.map(Into::into),
+            };
+            let err = do_put_statement_update_inner(&executor, &txns, upd_cmd, "u1", "user", None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        }
+
+        // ZERO probe, ZERO spool, ZERO stream, ZERO update execution starts across ALL 4 Flight entries!
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+
+        // Valid Txn Prepare via Flight router still incurs 0 txn_probe_starts!
+        let mut ok_req = Request::new(FlightDescriptor::default());
+        ok_req.extensions_mut().insert(user_auth.clone());
+        let ok_cmd = CommandStatementQuery {
+            query: "SELECT * FROM fr_ok_v".to_string(),
+            transaction_id: Some(tid.clone().into()),
+        };
+        assert!(get_flight_info_statement(&executor, &txns, &signer, ok_cmd, ok_req)
+            .await
+            .is_ok());
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+
+        txns.end(&tid, true, "u1", "user").await.unwrap();
+
+        // Sequence untouched (first nextval == 1) and table still has 1 row
+        let conn = engine.open_dedicated_connection().unwrap();
+        let seq_val: i64 = conn.query_row("SELECT nextval('fr_seq')", [], |r| r.get(0)).unwrap();
+        let tbl_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM fr_tbl", [], |r| r.get(0)).unwrap();
+        assert_eq!(seq_val, 1);
+        assert_eq!(tbl_cnt, 1);
     }
 }

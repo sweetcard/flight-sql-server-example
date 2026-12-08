@@ -9,6 +9,8 @@ use arrow_schema::{DataType, Field, Schema};
 use crate::engine::classify::{
     c_stmt_type_is_query, c_stmt_type_is_strictly_readonly, SqlClassification, StatementKind,
 };
+#[cfg(test)]
+use crate::engine::readonly_exec::prepare_and_verify_readonly;
 use crate::engine::{quote_ident, RawConn};
 
 /// Result of zero-side-effect C API statement introspection.
@@ -54,76 +56,19 @@ impl Drop for LogicalTypeGuard {
 }
 
 /// Native DuckDB C API fail-closed read-only verification (closes P0-01 across Prepare AND Execute).
-/// Guarantees:
-/// - Rejects 0 or >1 extracted statements in read-only / non-admin mode (zero multi-statement smuggling).
-/// - Fails closed if DuckDB prepare fails on anything other than an explicit safe unpreparable query.
-/// - Strictly verifies DuckDB's native `duckdb_statement_type` is read-only.
+/// Delegates to `readonly_exec::prepare_and_verify_readonly`:
+/// - Rejects `EXPLAIN ANALYZE` / `EXPLAIN (... ANALYZE ...)`.
+/// - Rejects 0 or >1 extracted statements (zero multi-statement smuggling).
+/// - Strictly fails closed on ANY DuckDB prepare failure (zero text-matching fallback).
+/// - Verifies native `duckdb_statement_type` AND dynamically inspects the SQL AST + recursively
+///   expanded views/macros against `duckdb_functions() WHERE has_side_effects = true`.
+#[cfg(test)]
 pub fn verify_native_readonly(
     raw_conn: &RawConn,
     sql: &str,
     cls: &SqlClassification,
 ) -> Result<(), String> {
-    let c_sql = CString::new(sql).map_err(|e| format!("SQL contains NUL byte: {e}"))?;
-    let mut extracted_ptr: libduckdb_sys::duckdb_extracted_statements = ptr::null_mut();
-    let stmt_count = unsafe {
-        libduckdb_sys::duckdb_extract_statements(raw_conn.as_ptr(), c_sql.as_ptr(), &mut extracted_ptr)
-    };
-    let _extracted = ExtractedGuard(extracted_ptr);
-
-    if stmt_count == 0 {
-        let err_msg = unsafe {
-            let err_ptr = libduckdb_sys::duckdb_extract_statements_error(extracted_ptr);
-            if err_ptr.is_null() {
-                "Failed to parse SQL statement".to_string()
-            } else {
-                CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
-            }
-        };
-        return Err(err_msg);
-    }
-
-    if stmt_count > 1 {
-        return Err(
-            "PERMISSION_DENIED: Multi-statement SQL batches are not permitted in read-only / non-admin mode"
-                .to_string(),
-        );
-    }
-
-    let mut prepared_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
-    let prep_state = unsafe {
-        libduckdb_sys::duckdb_prepare_extracted_statement(
-            raw_conn.as_ptr(),
-            extracted_ptr,
-            0,
-            &mut prepared_ptr,
-        )
-    };
-    let _prepared = PreparedGuard(prepared_ptr);
-
-    if prep_state != libduckdb_sys::DuckDBSuccess || prepared_ptr.is_null() {
-        // P0-01 strict fail-closed: NEVER admit a restricted read-only / non-admin statement
-        // without a successful native DuckDB prepared statement whose type is verified read-only!
-        let err_msg = unsafe {
-            let err_ptr = libduckdb_sys::duckdb_prepare_error(prepared_ptr);
-            if err_ptr.is_null() {
-                "Unknown DuckDB prepare error".to_string()
-            } else {
-                CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
-            }
-        };
-        return Err(err_msg);
-    }
-
-    let c_type = unsafe { libduckdb_sys::duckdb_prepared_statement_type(prepared_ptr) };
-    let is_safe_pragma = c_type
-        == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_PRAGMA
-        && cls.statements.first() == Some(&StatementKind::Query);
-    if !c_stmt_type_is_strictly_readonly(c_type) && !is_safe_pragma {
-        return Err(
-            "PERMISSION_DENIED: Non-read-only SQL statement rejected by native parser".to_string(),
-        );
-    }
-    Ok(())
+    prepare_and_verify_readonly(raw_conn, sql, cls).map(|_| ())
 }
 
 /// Introspect both dataset_schema and parameter_schema using DuckDB's native C API

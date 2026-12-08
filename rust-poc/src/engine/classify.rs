@@ -71,10 +71,10 @@ fn classify_single_statement(stmt: &str) -> (StatementKind, bool, bool) {
         "SELECT" | "VALUES" | "TABLE" | "FROM" | "DESCRIBE" | "DESC" | "SHOW" | "SUMMARIZE"
         | "PIVOT" | "UNPIVOT" => StatementKind::Query,
 
-        // EXPLAIN ANALYZE actually executes its inner statement (which could be DML/COPY);
-        // treat EXPLAIN ANALYZE as non-readonly unless inner statement is proven read-only.
+        // EXPLAIN ANALYZE (including parenthesized `EXPLAIN (ANALYZE) ...` / `EXPLAIN (FORMAT JSON, ANALYZE) ...`)
+        // actually executes its inner statement; classify as non-readonly so restricted callers cannot run it.
         "EXPLAIN" => {
-            if t1 == "ANALYZE" {
+            if is_explain_analyze(stmt) {
                 StatementKind::PragmaOrCall
             } else {
                 StatementKind::Query
@@ -309,9 +309,9 @@ pub fn check_policy(
             ));
         }
 
-        // P0-01: Admin role separation applies to EVERY statement in the batch (default-deny for unknown/PRAGMA/CALL)
+        // P0-01: Admin role separation applies to EVERY statement in the batch (strictly read-only Query for non-admin)
         if has_admin_password && role != "admin" {
-            if !matches!(stmt_kind, StatementKind::Query | StatementKind::TempDdl) {
+            if stmt_kind != StatementKind::Query {
                 return Err(FlightSqlError::PermissionDenied(
                     "Admin privileges required for DDL/DML/COPY/SECRET/PRAGMA/SET operations"
                         .to_string(),
@@ -462,6 +462,31 @@ fn parse_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
 
 fn is_only_comments(sql: &str) -> bool {
     leading_keywords(sql, 1).is_empty()
+}
+
+/// Return `true` if a statement is `EXPLAIN ANALYZE ...` or `EXPLAIN (... ANALYZE ...) ...`.
+/// Fails closed if `EXPLAIN (` does not close within the leading option token window.
+pub fn is_explain_analyze(sql: &str) -> bool {
+    let tokens = leading_keywords(sql, 24);
+    if tokens.first().map(|s| s.as_str()) != Some("EXPLAIN") {
+        return false;
+    }
+    match tokens.get(1).map(|s| s.as_str()) {
+        Some("ANALYZE") => true,
+        Some("(") => {
+            for tok in tokens.iter().skip(2) {
+                if tok == ")" {
+                    return false;
+                }
+                if tok == "ANALYZE" {
+                    return true;
+                }
+            }
+            // Unclosed or overly long EXPLAIN (...) option list: fail closed
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Extract up to `max_tokens` leading SQL keywords/tokens (uppercased), skipping comments and whitespace.
@@ -689,6 +714,17 @@ mod tests {
         let safe_pragma = classify_sql("PRAGMA version");
         assert_eq!(safe_pragma.kind, StatementKind::Query);
         assert!(check_policy(&safe_pragma, true, RunMode::MultiInstance, "user", true, false).is_ok());
+
+        // EXPLAIN (ANALYZE) and non-admin TEMP DDL MUST be blocked (P0-01)
+        let exp_an = classify_sql("EXPLAIN (FORMAT JSON, ANALYZE) SELECT 1");
+        assert_eq!(exp_an.kind, StatementKind::PragmaOrCall);
+        assert!(check_policy(&exp_an, true, RunMode::SingleNode, "user", false, false).is_err());
+        assert!(check_policy(&exp_an, false, RunMode::SingleNode, "user", true, false).is_err());
+
+        let tmp_ddl = classify_sql("CREATE TEMP TABLE t_nonadmin (x INT)");
+        assert_eq!(tmp_ddl.kind, StatementKind::TempDdl);
+        assert!(check_policy(&tmp_ddl, false, RunMode::SingleNode, "user", true, false).is_err());
+        assert!(check_policy(&tmp_ddl, false, RunMode::SingleNode, "admin", true, false).is_ok());
     }
 
     #[test]

@@ -96,12 +96,23 @@ impl TransactionManager {
         }
 
         let txn_id = uuid::Uuid::new_v4().to_string().into_bytes();
+        let readonly_txn = engine.config.readonly
+            || (engine.config.has_admin_password && owner_role != "admin");
 
         let txn_conn = tokio::task::spawn_blocking(move || -> Result<TxnConn, String> {
-            let conn = engine.open_dedicated_connection()?;
-            conn.execute_batch("BEGIN TRANSACTION")
-                .map_err(|e| format!("BEGIN TRANSACTION failed: {e}"))?;
-            Ok(TxnConn::new(conn))
+            if readonly_txn {
+                // P0-01: Kernel-enforced READ ONLY transaction backed by RawConn for single-handle
+                // zero-TOCTOU prepare + verify + streaming execution!
+                let raw = engine.open_raw_connection()?;
+                raw.exec_ignore("BEGIN TRANSACTION READ ONLY")
+                    .map_err(|e| format!("BEGIN TRANSACTION READ ONLY failed: {e}"))?;
+                Ok(TxnConn::new_readonly(raw))
+            } else {
+                let conn = engine.open_dedicated_connection()?;
+                conn.execute_batch("BEGIN TRANSACTION")
+                    .map_err(|e| format!("BEGIN TRANSACTION failed: {e}"))?;
+                Ok(TxnConn::new(conn))
+            }
         })
         .await
         .map_err(|e| Status::internal(format!("Begin transaction join error: {e}")))?
@@ -220,8 +231,8 @@ impl TransactionManager {
             tracing::info!(txn_id = %hex_encode(&tid_owned), action = %sql_owned, "Ending transaction");
 
             let sql_exec = sql_owned.clone();
-            let join_res = tokio::task::spawn_blocking(move || guard.conn.execute_batch(&sql_exec))
-                .await;
+            let join_res =
+                tokio::task::spawn_blocking(move || guard.exec_control_sql(&sql_exec)).await;
 
             // P1-10: ALWAYS reclaim map entry & active gauge even if blocking task join failed!
             if txns_map.remove(&tid_owned).is_some() {
@@ -299,7 +310,7 @@ impl TransactionManager {
                     let conn_arc = entry.connection;
                     tokio::task::spawn_blocking(move || {
                         if let Ok(guard) = conn_arc.try_lock() {
-                            let _ = guard.conn.execute_batch("ROLLBACK");
+                            let _ = guard.exec_control_sql("ROLLBACK");
                         }
                     });
                 }

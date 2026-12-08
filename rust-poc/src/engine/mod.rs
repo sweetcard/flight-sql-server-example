@@ -2,6 +2,7 @@ pub mod classify;
 pub mod executor;
 pub mod params;
 pub mod pool;
+pub mod readonly_exec;
 pub mod schema;
 pub mod spool;
 
@@ -55,7 +56,7 @@ impl SharedDb {
         if r != libduckdb_sys::DuckDBSuccess || conn.is_null() {
             return Err("Failed to open raw DuckDB C API connection".to_string());
         }
-        Ok(RawConn(conn))
+        Ok(RawConn::from_ptr(conn))
     }
 }
 
@@ -69,19 +70,58 @@ impl Drop for SharedDb {
     }
 }
 
-/// RAII wrapper for a raw `libduckdb_sys::duckdb_connection`.
-pub struct RawConn(libduckdb_sys::duckdb_connection);
+/// Thread-safe, disconnect-safe interrupt handle for a `RawConn`.
+/// Clears the underlying pointer under mutex in `RawConn::drop` before `duckdb_disconnect`,
+/// guaranteeing `duckdb_interrupt` is never called on a freed connection.
+#[derive(Clone)]
+pub struct RawInterruptHandle {
+    cell: Arc<std::sync::Mutex<Option<usize>>>,
+}
+
+impl RawInterruptHandle {
+    pub fn interrupt(&self) {
+        if let Ok(guard) = self.cell.lock() {
+            if let Some(addr) = *guard {
+                let ptr = addr as libduckdb_sys::duckdb_connection;
+                if !ptr.is_null() {
+                    unsafe { libduckdb_sys::duckdb_interrupt(ptr) };
+                }
+            }
+        }
+    }
+}
+
+/// RAII wrapper for a raw `libduckdb_sys::duckdb_connection` with safe interrupt coordination.
+pub struct RawConn {
+    ptr: libduckdb_sys::duckdb_connection,
+    interrupt_cell: Arc<std::sync::Mutex<Option<usize>>>,
+}
+
+unsafe impl Send for RawConn {}
 
 impl RawConn {
-    pub fn as_ptr(&self) -> libduckdb_sys::duckdb_connection {
-        self.0
+    fn from_ptr(ptr: libduckdb_sys::duckdb_connection) -> Self {
+        Self {
+            ptr,
+            interrupt_cell: Arc::new(std::sync::Mutex::new(Some(ptr as usize))),
+        }
     }
 
-    /// Execute a simple SQL statement with no result needed (used for `USE "<cat>"`).
+    pub fn as_ptr(&self) -> libduckdb_sys::duckdb_connection {
+        self.ptr
+    }
+
+    pub fn interrupt_handle(&self) -> RawInterruptHandle {
+        RawInterruptHandle {
+            cell: Arc::clone(&self.interrupt_cell),
+        }
+    }
+
+    /// Execute a simple SQL statement with no result needed (used for `USE`, `BEGIN TRANSACTION READ ONLY`, `ROLLBACK`).
     pub fn exec_ignore(&self, sql: &str) -> Result<(), String> {
         let c_sql = CString::new(sql).map_err(|e| e.to_string())?;
         let mut res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
-        let state = unsafe { libduckdb_sys::duckdb_query(self.0, c_sql.as_ptr(), &mut res) };
+        let state = unsafe { libduckdb_sys::duckdb_query(self.ptr, c_sql.as_ptr(), &mut res) };
         let err = if state != libduckdb_sys::DuckDBSuccess {
             unsafe {
                 let p = libduckdb_sys::duckdb_result_error(&mut res);
@@ -107,9 +147,12 @@ impl RawConn {
 
 impl Drop for RawConn {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if let Ok(mut guard) = self.interrupt_cell.lock() {
+            *guard = None;
+        }
+        if !self.ptr.is_null() {
             unsafe {
-                libduckdb_sys::duckdb_disconnect(&mut self.0);
+                libduckdb_sys::duckdb_disconnect(&mut self.ptr);
             }
         }
     }
@@ -349,7 +392,8 @@ impl Engine {
         Ok(conn)
     }
 
-    /// Open a raw C API connection with default catalog selected (for zero-side-effect schema introspection).
+    /// Open a raw C API connection with default catalog & timezone selected
+    /// (used for zero-side-effect schema introspection and single-handle read-only execution).
     pub fn open_raw_connection(&self) -> Result<RawConn, String> {
         let raw = self.shared_db.raw_connect()?;
         let is_memory = self.config.database_filename.trim().is_empty()
@@ -358,6 +402,10 @@ impl Engine {
             if let Some(ref cat) = self.config.default_catalog {
                 let _ = raw.exec_ignore(&format!("USE {}", quote_ident(cat)));
             }
+        }
+        if !self.config.sandbox_enabled && !self.config.timezone.trim().is_empty() {
+            let tz_esc = escape_sql_literal(self.config.timezone.trim());
+            let _ = raw.exec_ignore(&format!("SET TimeZone = '{tz_esc}'"));
         }
         Ok(raw)
     }

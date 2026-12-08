@@ -199,6 +199,7 @@ pub async fn get_flight_info_statement(
             Some(&query.query),
             prep.spooled_key,
             txn_id,
+            false,
             &sub,
             &role,
             3600,
@@ -313,6 +314,7 @@ pub async fn do_action_create_prepared_statement(
         .await?;
 
     let id = *uuid::Uuid::new_v4().as_bytes();
+    let has_params = !prep.parameter_schema.fields().is_empty();
     // Idle TTL is enforced by PreparedStore (`last_used` refreshed on every access);
     // HMAC handle signature carries a generous max lifetime (at least 24h) so actively-used
     // prepared statements never fail with TicketExpired while still preventing indefinite replay.
@@ -324,6 +326,7 @@ pub async fn do_action_create_prepared_statement(
             Some(&query.query),
             prep.spooled_key.clone(),
             txn_id.clone(),
+            has_params,
             &sub,
             &role,
             handle_max_lifetime,
@@ -445,6 +448,11 @@ pub async fn get_flight_info_prepared_statement(
     } else if executor.engine.config.run_mode == RunMode::MultiInstance
         && payload.txn_id.is_none()
     {
+        if payload.has_params {
+            return Err(Status::unavailable(
+                "Parameterized prepared statement moved across replicas; please re-bind and retry",
+            ));
+        }
         let sql = payload
             .decode_sql()
             .map_err(Status::from)?
@@ -514,6 +522,11 @@ pub async fn do_get_prepared_statement(
     } else if executor.engine.config.run_mode == RunMode::MultiInstance
         && payload.txn_id.is_none()
     {
+        if payload.has_params {
+            return Err(Status::unavailable(
+                "Parameterized prepared statement moved across replicas; please re-bind and retry",
+            ));
+        }
         let sql = payload
             .decode_sql()
             .map_err(Status::from)?
@@ -573,6 +586,11 @@ pub async fn do_put_prepared_statement_update(
     } else if executor.engine.config.run_mode == RunMode::MultiInstance
         && payload.txn_id.is_none()
     {
+        if batches.is_empty() && payload.has_params {
+            return Err(Status::unavailable(
+                "Parameterized prepared statement moved across replicas; please re-bind and retry",
+            ));
+        }
         let sql = payload
             .decode_sql()
             .map_err(Status::from)?

@@ -298,6 +298,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     health_state.set_ready(true);
     tracing::info!("Server ready on {}", addr);
 
+    // Periodic glibc heap trim on Linux to return freed multi-thread arena pages back to OS
+    spawn_memory_trim_task(shutdown.clone());
+
     router
         .serve_with_incoming_shutdown(incoming, shutdown.cancelled_owned())
         .await?;
@@ -306,3 +309,25 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Server shut down gracefully");
     Ok(())
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn spawn_memory_trim_task(shutdown: tokio_util::sync::CancellationToken) {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await; // skip immediate tick
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    let _ = tokio::task::spawn_blocking(|| unsafe { malloc_trim(0) }).await;
+                }
+                _ = shutdown.cancelled() => break,
+            }
+        }
+    });
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn spawn_memory_trim_task(_shutdown: tokio_util::sync::CancellationToken) {}

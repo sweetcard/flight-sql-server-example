@@ -31,6 +31,9 @@ pub struct SignedHandlePayload {
     pub spool_key: Option<Vec<u8>>,
     /// Optional transaction ID (if bound to a transaction on this pod).
     pub txn_id: Option<Vec<u8>>,
+    /// True if the prepared statement declares bind parameters (`?` / `$1`), so cross-pod
+    /// stateless fallback returns retryable `UNAVAILABLE` instead of executing with 0 params.
+    pub has_params: bool,
     pub sub: String,
     pub role: String,
     pub exp: u64,
@@ -65,6 +68,7 @@ impl TicketSigner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_handle(
         &self,
         id: [u8; 16],
@@ -72,6 +76,7 @@ impl TicketSigner {
         sql: Option<&str>,
         spool_key: Option<Vec<u8>>,
         txn_id: Option<Vec<u8>>,
+        has_params: bool,
         sub: &str,
         role: &str,
         ttl_secs: u64,
@@ -95,6 +100,7 @@ impl TicketSigner {
             sql_gz,
             spool_key,
             txn_id,
+            has_params,
             sub: sub.to_string(),
             role: role.to_string(),
             exp: now_secs().saturating_add(ttl_secs.max(1)),
@@ -187,13 +193,27 @@ mod tests {
         let s1 = TicketSigner::new(key1.clone(), None);
         let id = *uuid::Uuid::new_v4().as_bytes();
         let raw = s1
-            .sign_handle(id, HandleKind::Prepared, Some("SELECT '四川'"), None, None, "root", "admin", 60)
+            .sign_handle(
+                id,
+                HandleKind::Prepared,
+                Some("SELECT '四川' WHERE ? = 1"),
+                None,
+                None,
+                true,
+                "root",
+                "admin",
+                60,
+            )
             .unwrap();
 
         let s2 = TicketSigner::new(key2, Some(key1));
         let p = s2.verify_handle(&raw).unwrap();
         assert_eq!(p.id, id);
-        assert_eq!(p.decode_sql().unwrap().as_deref(), Some("SELECT '四川'"));
+        assert_eq!(
+            p.decode_sql().unwrap().as_deref(),
+            Some("SELECT '四川' WHERE ? = 1")
+        );
+        assert!(p.has_params);
         assert_eq!(p.role, "admin");
 
         // Tampering rejected

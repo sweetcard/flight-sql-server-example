@@ -65,6 +65,8 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
 ENV DUCKDB_EXTENSION_DIR="/opt/flight_sql/extensions"
 ENV DUCKDB_TIMEZONE="Asia/Shanghai"
 ENV DUCKDB_TEMP_DIRECTORY="/tmp/duckdb_spill"
+ENV JWT_TTL_SECS="86400"
+ENV MALLOC_ARENA_MAX="4"
 USER flight
 
 # Offline self-test at image build time: verifies all extensions, Arrow 1.0 lock, and sandbox

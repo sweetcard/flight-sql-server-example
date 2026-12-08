@@ -240,7 +240,8 @@ impl Engine {
         let _ = conn.execute_batch(&format!("SET GLOBAL TimeZone = '{tz_esc}'"));
         let _ = conn.execute_batch(&format!("SET TimeZone = '{tz_esc}'"));
 
-        // 5. Resource limits & spill directory
+        // 5. Resource limits, allocator background flush & spill directory
+        let _ = conn.execute_batch("SET GLOBAL allocator_background_threads = true");
         if !config.memory_limit.trim().is_empty() {
             let ml = escape_sql_literal(config.memory_limit.trim());
             conn.execute_batch(&format!("SET GLOBAL memory_limit = '{ml}'"))

@@ -118,8 +118,8 @@ pub struct ServerConfig {
     #[arg(long, env = "SECRET_KEY_PREVIOUS", default_value = "")]
     pub secret_key_previous: String,
 
-    /// JWT token TTL in seconds (default 3600s).
-    #[arg(long, env = "JWT_TTL_SECS", default_value = "3600")]
+    /// JWT token TTL in seconds (default 86400s / 24h; must exceed JDBC/Druid phyTimeoutMillis, e.g. 4h).
+    #[arg(long, env = "JWT_TTL_SECS", default_value = "86400")]
     pub jwt_ttl_secs: u64,
 
     /// HTTP/2 max connection age in seconds for L4 LB rebalancing (0 = disabled, default 300s).
@@ -617,7 +617,7 @@ mod tests {
             log_format: "text".to_string(),
             admin_password: "".to_string(),
             secret_key_previous: "".to_string(),
-            jwt_ttl_secs: 3600,
+            jwt_ttl_secs: 86400,
             max_connection_age_secs: 300,
             run_mode: "standalone".to_string(),
             catalog_mysql_url: "".to_string(),

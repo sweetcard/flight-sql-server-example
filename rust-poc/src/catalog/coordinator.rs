@@ -237,7 +237,16 @@ impl CatalogCoordinator {
             .map_err(|e| FlightSqlError::Internal(format!("DDL apply join error: {e}")))?
             .map_err(FlightSqlError::Internal)?;
 
-            self.state.advance_revision(latest_rev);
+            // NOTE: Do NOT advance `self.state.applied_revision` to `latest_rev` here when
+            // peer pods may have committed intermediate revisions between `applied_revision`
+            // and `latest_rev`. Only advance when `latest_rev == prev + 1` (zero gap);
+            // otherwise let CatalogSyncer pull all intermediate revisions gap-free.
+            let _ = self.state.applied_revision.compare_exchange(
+                latest_rev - 1,
+                latest_rev,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
             for m in &mutations {
                 match m {
                     CatalogMutation::UpsertView { view_name, .. }

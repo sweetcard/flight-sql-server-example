@@ -158,6 +158,18 @@ impl CatalogCoordinator {
             }
 
             let _ = conn.execute_batch("ROLLBACK");
+
+            // If `DROP VIEW [IF EXISTS] <name>` produced an empty local diff (e.g. the view was
+            // quarantined as a broken poison-pill view and never existed in local `:memory:`),
+            // still emit DeleteView so CatalogStore tombstones it and heals the quarantine across all pods.
+            if muts.is_empty() {
+                if let Some(dropped_name) = parse_drop_view_target(&sql_owned) {
+                    muts.push(CatalogMutation::DeleteView {
+                        view_name: dropped_name,
+                    });
+                }
+            }
+
             Ok(muts)
         })
         .await
@@ -238,6 +250,53 @@ impl CatalogCoordinator {
         }
 
         Ok(0)
+    }
+}
+
+/// Extract the unqualified view name from `DROP VIEW [IF EXISTS] [cat.][sch.]<name>`.
+fn parse_drop_view_target(sql: &str) -> Option<String> {
+    let tokens = crate::engine::classify::leading_keywords(sql, 8);
+    if tokens.first().map(|s| s.as_str()) != Some("DROP") {
+        return None;
+    }
+    let mut idx = 1usize;
+    if matches!(tokens.get(idx).map(|s| s.as_str()), Some("TEMP" | "TEMPORARY")) {
+        return None;
+    }
+    if tokens.get(idx).map(|s| s.as_str()) != Some("VIEW") {
+        return None;
+    }
+    idx += 1;
+    if tokens.get(idx).map(|s| s.as_str()) == Some("IF")
+        && tokens.get(idx + 1).map(|s| s.as_str()) == Some("EXISTS")
+    {
+        idx += 2;
+    }
+    // Consume optional dot-separated qualifiers (catalog.schema.view_name) and keep the final identifier
+    let mut last_ident: Option<&str> = None;
+    while let Some(tok) = tokens.get(idx).map(|s| s.as_str()) {
+        if tok == "." {
+            idx += 1;
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("CASCADE") || tok.eq_ignore_ascii_case("RESTRICT") || tok == ";" {
+            break;
+        }
+        last_ident = Some(tok);
+        idx += 1;
+    }
+    let raw = last_ident?;
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        Some(raw[1..raw.len() - 1].replace("\"\"", "\""))
+    } else {
+        // leading_keywords uppercases unquoted tokens; extract original-case unquoted ident from SQL
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let last_word = trimmed
+            .split_whitespace()
+            .rev()
+            .find(|w| !w.eq_ignore_ascii_case("CASCADE") && !w.eq_ignore_ascii_case("RESTRICT"))?;
+        let unqual = last_word.rsplit('.').next().unwrap_or(last_word);
+        Some(unqual.trim_matches('"').to_string())
     }
 }
 

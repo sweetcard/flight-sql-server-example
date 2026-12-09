@@ -1821,10 +1821,10 @@ mod tests {
                  CREATE TABLE p0_tbl (x INT);
                  INSERT INTO p0_tbl VALUES (1);
                  CREATE VIEW v_safe AS SELECT 42 AS a;
-                 CREATE VIEW " v_ws_ok " AS SELECT 7 AS y;
+                 CREATE VIEW \" v_ws_ok \" AS SELECT 7 AS y;
                  CREATE VIEW v_inner_seq AS SELECT nextval('p0_seq') AS n;
                  CREATE VIEW v_outer_seq AS SELECT n + 1 AS m FROM v_inner_seq;
-                 CREATE VIEW " v_ws_seq " AS SELECT nextval('p0_seq') AS n;
+                 CREATE VIEW \" v_ws_seq \" AS SELECT nextval('p0_seq') AS n;
                  ATTACH ':memory:' AS amb_cat;
                  CREATE SCHEMA memory.amb_cat;
                  CREATE VIEW amb_cat.main.v_amb AS SELECT 1 AS ok;
@@ -2002,15 +2002,15 @@ mod tests {
         {
             let raw = engine.open_raw_connection().unwrap();
             assert!(
-                crate::engine::schema::introspect_table_schema(&raw, "main", "v_outer_seq").is_err(),
+                crate::engine::schema::introspect_table_schema(&raw, None, Some("main"), "v_outer_seq").is_err(),
                 "introspect_table_schema MUST reject unsafe v_outer_seq"
             );
             assert!(
-                crate::engine::schema::introspect_table_schema(&raw, "main", " v_ws_seq ").is_err(),
+                crate::engine::schema::introspect_table_schema(&raw, None, Some("main"), " v_ws_seq ").is_err(),
                 "introspect_table_schema MUST reject unsafe whitespace-named view"
             );
             let ok_schema =
-                crate::engine::schema::introspect_table_schema(&raw, "main", " v_ws_ok ").unwrap();
+                crate::engine::schema::introspect_table_schema(&raw, None, Some("main"), " v_ws_ok ").unwrap();
             assert_eq!(ok_schema.fields().len(), 1);
             assert_eq!(ok_schema.field(0).name(), "y");
         }
@@ -2176,7 +2176,7 @@ mod tests {
                  CREATE TABLE t_pos (id INT);
                  CREATE VIEW v_k_seq AS SELECT nextval('kernel_seq') AS n;
                  CREATE VIEW v_pos AS SELECT 10 AS x;
-                 CREATE VIEW " v_ws_ok " AS SELECT 77 AS y;",
+                 CREATE VIEW \" v_ws_ok \" AS SELECT 77 AS y;",
             )
             .unwrap();
         }

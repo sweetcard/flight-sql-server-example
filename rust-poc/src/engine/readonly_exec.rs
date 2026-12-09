@@ -2111,8 +2111,7 @@ mod tests {
 
     #[test]
     fn test_p0_01_visited_views_tuple_dedup_prevents_dot_boundary_collision() {
-        use crate::config::EngineConfig;
-        use crate::engine::Engine;
+        use crate::engine::{Engine, EngineConfig};
 
         let engine = Engine::open(EngineConfig::default()).unwrap();
         let raw = engine.open_raw_connection().unwrap();

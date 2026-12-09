@@ -478,6 +478,16 @@ pub async fn do_put_prepared_statement_query(
 ) -> Result<DoPutPreparedStatementResult, Status> {
     let (req_sub, req_role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
+    // Arrow Flight SQL JDBC 16.0.0 (`grpc-java`) ignores `DoPutPreparedStatementResult.prepared_statement_handle`
+    // AND leaks a 256-byte ArrowBuf per PreparedStatement if `app_metadata` is non-empty.
+    // Omit `prepared_statement_handle` for `grpc-java` clients (0-byte PutResult, 0 leaked bytes)
+    // while continuing to return the updated 128-bit `bind_id` handle for ADBC/PyArrow clients.
+    let is_grpc_java = request
+        .metadata()
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(|ua| ua.contains("grpc-java"))
+        .unwrap_or(false);
     let payload = signer
         .verify_handle(&query.prepared_statement_handle)
         .map_err(Status::from)?;
@@ -515,6 +525,11 @@ pub async fn do_put_prepared_statement_query(
                 .metrics
                 .spool_bytes
                 .set(executor.engine.spool.total_bytes() as i64);
+        }
+        if is_grpc_java {
+            return Ok(DoPutPreparedStatementResult {
+                prepared_statement_handle: None,
+            });
         }
         let handle_max_lifetime = prepared_store.ttl_secs().max(86_400);
         let updated_handle = signer
@@ -567,6 +582,11 @@ pub async fn do_put_prepared_statement_query(
                 last_used: Instant::now(),
             },
         );
+        if is_grpc_java {
+            return Ok(DoPutPreparedStatementResult {
+                prepared_statement_handle: None,
+            });
+        }
         let handle_max_lifetime = prepared_store.ttl_secs().max(86_400);
         let updated_handle = signer
             .sign_handle(
@@ -904,6 +924,10 @@ mod tests {
         let blocked_sqls = [
             "PIVOT (SELECT 'A' AS k, 1 AS v) ON k USING SUM(v)",
             "SELECT * FROM fr_bad_v",
+            "SELECT * FROM duckdb_logs",
+            "PRAGMA table_info('fr_bad_v')",
+            "SELECT * FROM pragma_table_info('fr_bad_v')",
+            "SELECT * FROM pragma_table_info('duckdb_logs')",
             "SELECT * FROM range(sleep_ms(10))",
             "SELECT * FROM query('SELECT 1')",
             "SELECT * FROM query_table('fr_ok_v')",

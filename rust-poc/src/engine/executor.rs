@@ -1824,6 +1824,7 @@ mod tests {
                  CREATE VIEW v_inner_seq AS SELECT nextval('p0_seq') AS n;
                  CREATE VIEW v_outer_seq AS SELECT n + 1 AS m FROM v_inner_seq;
                  CREATE VIEW v_hidden_query_tf AS SELECT * FROM query('SELECT nextval(''p0_seq'') AS n');
+                 CREATE VIEW v_sleep_rebind AS SELECT * FROM range(CASE WHEN sleep_ms(100) IS NULL THEN 1 ELSE 1 END);
                  CREATE MACRO bad_seq_macro() AS nextval('p0_seq');
                  CREATE MACRO bad_log_macro() AS write_log('pwn');
                  CREATE MACRO bad_tbl_macro() AS TABLE SELECT * FROM query('SELECT 1 AS z');
@@ -1853,6 +1854,20 @@ mod tests {
             "SELECT nextval('p0_seq')",
             "SELECT * FROM v_outer_seq",
             "SELECT * FROM v_hidden_query_tf",
+            "SELECT * FROM duckdb_logs",
+            "SELECT * FROM system.main.duckdb_logs",
+            "SELECT assert_true(true)",
+            "SELECT * FROM histogram_values('p0_tbl', 'x')",
+            "PRAGMA table_info('v_outer_seq')",
+            "PRAGMA storage_info('v_outer_seq')",
+            "PRAGMA table_info('v_hidden_query_tf')",
+            "PRAGMA table_info('v_sleep_rebind')",
+            "PRAGMA table_info('duckdb_logs')",
+            "SELECT * FROM pragma_table_info('v_outer_seq')",
+            "SELECT * FROM pragma_storage_info('v_outer_seq')",
+            "SELECT * FROM pragma_table_info('v_hidden_query_tf')",
+            "SELECT * FROM pragma_table_info('v_sleep_rebind')",
+            "SELECT * FROM pragma_table_info('duckdb_logs')",
             "WITH c AS (SELECT * FROM v_outer_seq) SELECT * FROM c",
             "SELECT bad_seq_macro()",
             "SELECT bad_log_macro()",
@@ -2111,6 +2126,7 @@ mod tests {
             let conn = engine.open_dedicated_connection().unwrap();
             conn.execute_batch(
                 "CREATE SEQUENCE kernel_seq START 1;
+                 CREATE TABLE t_pos (id INT);
                  CREATE VIEW v_k_seq AS SELECT nextval('kernel_seq') AS n;
                  CREATE VIEW v_pos AS SELECT 10 AS x;",
             )
@@ -2141,13 +2157,19 @@ mod tests {
         let executor = Arc::new(Executor::new(engine, gate, metrics, None, None));
 
         // Valid restricted queries (including safe volatile random()/uuid(), EXPLAIN, PRAGMA version,
-        // PRAGMA table_info('v_pos'), allowlisted constant-arg range(1, 4))
+        // PRAGMA table_info('v_pos'), pragma_table_info('v_pos'), safe internal catalog views,
+        // allowlisted constant-arg range(1, 4))
         for ok_sql in [
             "SELECT 1 AS a",
             "SELECT * FROM v_pos",
             "EXPLAIN SELECT * FROM v_pos",
             "PRAGMA version",
             "PRAGMA table_info('v_pos')",
+            "SELECT * FROM pragma_table_info('v_pos')",
+            "SELECT * FROM information_schema.tables",
+            "SELECT * FROM information_schema.columns",
+            "SELECT * FROM duckdb_views",
+            "SELECT * FROM pg_tables",
             "SELECT * FROM range(1, 4)",
             "SELECT random() AS r, uuid() AS u",
         ] {

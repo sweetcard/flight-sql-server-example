@@ -526,15 +526,26 @@ pub fn prepare_and_verify_readonly<'a>(
 
     // Step 2: PRE-BIND Authorization BEFORE `duckdb_prepare_extracted_statement`!
     // Guarantees DuckDB's Binder (`bind_table_function.cpp` / `EvaluateScalar` / `query_function.cpp`)
-    // is NEVER entered for any unauthorized statement, side-effecting argument, or disallowed table function.
+    // and metadata `FORCE_REBIND` (`pragma_table_info.cpp`) are NEVER entered for any unauthorized
+    // statement, internal view (`duckdb_logs`), side-effecting argument, or disallowed table function.
     let lead = leading_keywords(sql, 2);
     let first_kw = lead.first().map(|s| s.as_str()).unwrap_or("");
     let is_verified_pragma = if first_kw == "PRAGMA" {
-        if !is_strict_safe_pragma_syntax(sql, cls) {
-            return Err(
-                "PERMISSION_DENIED: Only whitelisted read-only metadata PRAGMAs with constant arguments are permitted"
-                    .to_string(),
-            );
+        let parsed_pragma = parse_strict_safe_pragma(sql, cls).ok_or_else(|| {
+            "PERMISSION_DENIED: Only whitelisted read-only metadata PRAGMAs with constant arguments are permitted"
+                .to_string()
+        })?;
+        // P0-01: `PRAGMA table_info('v')` / `PRAGMA storage_info('v')` call `FORCE_REBIND` on
+        // target views during result fetch (`pragma_table_info.cpp:251-287`). Authorize the target
+        // object (including internal views!) recursively BEFORE entering DuckDB's binder!
+        if matches!(parsed_pragma.name.as_str(), "TABLE_INFO" | "STORAGE_INFO") {
+            let target = parsed_pragma.target_arg.ok_or_else(|| {
+                format!(
+                    "PERMISSION_DENIED: PRAGMA {} requires a constant target object name",
+                    parsed_pragma.name
+                )
+            })?;
+            verify_target_object_no_side_effects(raw, &target)?;
         }
         true
     } else if first_kw == "EXPLAIN" {
@@ -590,67 +601,198 @@ pub fn prepare_and_verify_readonly<'a>(
     Ok(VerifiedPreparedStmt { raw, prepared })
 }
 
-/// Strictly verify a read-only metadata PRAGMA syntactically BEFORE calling DuckDB's binder.
+struct ParsedSafePragma {
+    name: String,
+    target_arg: Option<String>,
+}
+
+/// Strictly parse a read-only metadata PRAGMA syntactically BEFORE calling DuckDB's binder.
 /// Accepts ONLY:
 /// - Bare whitelisted PRAGMA (`PRAGMA version`, `PRAGMA show_tables`, etc.), OR
 /// - Single-argument whitelisted PRAGMA whose parenthesized argument is strictly ONE
 ///   syntactically valid single-quoted SQL string literal (no `||`, no comma, no second literal)
-///   or ONE plain identifier.
-fn is_strict_safe_pragma_syntax(sql: &str, cls: &SqlClassification) -> bool {
+///   or ONE plain identifier, returning the unquoted target name for pre-bind dependency verification.
+fn parse_strict_safe_pragma(sql: &str, cls: &SqlClassification) -> Option<ParsedSafePragma> {
     if cls.statements.first() != Some(&StatementKind::Query) || sql.contains('=') {
-        return false;
+        return None;
     }
     let toks = leading_keywords(sql, 6);
     if toks.first().map(|s| s.as_str()) != Some("PRAGMA") {
-        return false;
+        return None;
     }
+    let name = toks.get(1)?.clone();
     match toks.len() {
-        2 => true,
-        3 if toks[2] == ";" => true,
+        2 => Some(ParsedSafePragma {
+            name,
+            target_arg: None,
+        }),
+        3 if toks[2] == ";" => Some(ParsedSafePragma {
+            name,
+            target_arg: None,
+        }),
         _ => {
-            // Find the exact opening '(' after `PRAGMA <name>` (must be token index 2)
             if toks.get(2).map(|s| s.as_str()) != Some("(") {
-                return false;
+                return None;
             }
-            let Some(open) = sql.find('(') else {
-                return false;
-            };
-            let Some(close) = sql.rfind(')') else {
-                return false;
-            };
+            let open = sql.find('(')?;
+            let close = sql.rfind(')')?;
             if close <= open {
-                return false;
+                return None;
             }
             let tail = sql[close + 1..].trim().trim_end_matches(';').trim();
             if !tail.is_empty() {
-                return false;
+                return None;
             }
             let inner = sql[open + 1..close].trim();
-            is_single_sql_string_literal(inner) || is_plain_sql_identifier(inner)
+            if let Some(unquoted) = parse_single_sql_string_literal(inner) {
+                Some(ParsedSafePragma {
+                    name,
+                    target_arg: Some(unquoted),
+                })
+            } else if is_plain_sql_identifier(inner) {
+                Some(ParsedSafePragma {
+                    name,
+                    target_arg: Some(inner.to_string()),
+                })
+            } else {
+                None
+            }
         }
     }
 }
 
-/// Returns `true` iff `s` is strictly a SINGLE SQL single-quoted string literal (`'...'` with
-/// `''` as the only internal quote escape) and NOTHING follows the closing quote.
-fn is_single_sql_string_literal(s: &str) -> bool {
+/// Parses strictly a SINGLE SQL single-quoted string literal (`'...'` with `''` as the only
+/// internal quote escape) and returns its unescaped text iff NOTHING follows the closing quote.
+fn parse_single_sql_string_literal(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'\'' {
-        return false;
+        return None;
     }
+    let mut out = String::with_capacity(s.len().saturating_sub(2));
     let mut i = 1usize;
     while i < bytes.len() {
         if bytes[i] == b'\'' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                out.push('\'');
                 i += 2;
                 continue;
             }
             // Closing quote MUST be the exact final byte of `s`!
-            return i + 1 == bytes.len();
+            return if i + 1 == bytes.len() {
+                Some(out)
+            } else {
+                None
+            };
         }
-        i += 1;
+        let ch = s[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    false
+    None
+}
+
+/// Split an object name (`v`, `main.v`, `memory.main."my.v"`) into `(catalog, schema, table)`.
+fn parse_qualified_object_name(raw_name: &str) -> Result<(String, String, String), String> {
+    let s = raw_name.trim();
+    if s.is_empty() {
+        return Err("PERMISSION_DENIED: Empty target object name in metadata query".to_string());
+    }
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut part = String::new();
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        part.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    let ch = s[i..].chars().next().ok_or_else(|| {
+                        "PERMISSION_DENIED: Invalid UTF-8 in target object name".to_string()
+                    })?;
+                    part.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed || part.is_empty() {
+                return Err(format!(
+                    "PERMISSION_DENIED: Malformed quoted object name '{raw_name}'"
+                ));
+            }
+            parts.push(part);
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len {
+                if bytes[i] == b'.' {
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "PERMISSION_DENIED: Unexpected token in target object name '{raw_name}'"
+                    ));
+                }
+            }
+        } else {
+            let start = i;
+            while i < len && bytes[i] != b'.' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let part = s[start..i].trim();
+            if part.is_empty() {
+                return Err(format!(
+                    "PERMISSION_DENIED: Malformed object name '{raw_name}'"
+                ));
+            }
+            parts.push(part.to_string());
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len {
+                if bytes[i] == b'.' {
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "PERMISSION_DENIED: Unexpected token in target object name '{raw_name}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    match parts.len() {
+        1 => Ok((String::new(), String::new(), parts.remove(0))),
+        2 => {
+            let sch = parts.remove(0);
+            let tbl = parts.remove(0);
+            Ok((String::new(), sch, tbl))
+        }
+        3 => {
+            let cat = parts.remove(0);
+            let sch = parts.remove(0);
+            let tbl = parts.remove(0);
+            Ok((cat, sch, tbl))
+        }
+        _ => Err(format!(
+            "PERMISSION_DENIED: Invalid qualified object name '{raw_name}'"
+        )),
+    }
 }
 
 fn is_plain_sql_identifier(s: &str) -> bool {
@@ -762,23 +904,26 @@ struct ViewEntry {
     database_name: String,
     schema_name: String,
     view_name: String,
-    sql: String,
+    /// `None` if DuckDB's `duckdb_views()` reports NULL SQL -> fail closed if referenced!
+    sql: Option<String>,
 }
 
 #[derive(Clone)]
 struct MacroEntry {
     function_type: String,
     macro_definition: String,
+    is_internal: bool,
 }
 
-/// Inspect the SQL AST (via `json_serialize_sql`) AND recursively expand all referenced
-/// views (`duckdb_views()`) and user macros (`duckdb_functions()`) on `raw` inside the
-/// current frozen snapshot. Fails closed on any forbidden side-effecting function, unparseable
-/// AST, or excessive nesting depth.
+/// Inspect the SQL AST (via `json_serialize_sql`) AND recursively expand ALL referenced
+/// views (both user AND built-in `internal` views from `duckdb_views()`, closing the
+/// `duckdb_logs` internal-view gap) and macros (`duckdb_functions()`) on `raw` inside the
+/// current frozen snapshot. Fails closed on any forbidden side-effecting function,
+/// disallowed table function, NULL view definition, unparseable AST, or excessive depth.
 fn verify_ast_no_side_effects(raw: &RawConn, sql: &str) -> Result<(), String> {
     let forbidden_fns = load_forbidden_side_effect_functions(raw)?;
-    let views = load_non_internal_views(raw)?;
-    let macros = load_non_internal_macros(raw)?;
+    let views = load_all_views(raw)?;
+    let macros = load_all_macros(raw)?;
 
     let mut visited_views: HashSet<String> = HashSet::new();
     let mut visited_macros: HashSet<String> = HashSet::new();
@@ -786,6 +931,29 @@ fn verify_ast_no_side_effects(raw: &RawConn, sql: &str) -> Result<(), String> {
     inspect_select_sql_recursive(
         raw,
         sql,
+        &forbidden_fns,
+        &views,
+        &macros,
+        &mut visited_views,
+        &mut visited_macros,
+        0,
+    )
+}
+
+/// Authorize a target object referenced by `PRAGMA table_info('target')` / `PRAGMA storage_info('target')`
+/// BEFORE DuckDB's binder or metadata `FORCE_REBIND` runs (`pragma_table_info.cpp:251-287`).
+fn verify_target_object_no_side_effects(raw: &RawConn, raw_target: &str) -> Result<(), String> {
+    let (cat, sch, tbl) = parse_qualified_object_name(raw_target)?;
+    let forbidden_fns = load_forbidden_side_effect_functions(raw)?;
+    let views = load_all_views(raw)?;
+    let macros = load_all_macros(raw)?;
+
+    let mut visited_views: HashSet<String> = HashSet::new();
+    let mut visited_macros: HashSet<String> = HashSet::new();
+
+    verify_referenced_views_recursive(
+        raw,
+        &[(cat, sch, tbl)],
         &forbidden_fns,
         &views,
         &macros,
@@ -865,7 +1033,30 @@ fn inspect_select_sql_recursive(
         }
     }
 
-    // Recursively inspect every referenced view in the SAME frozen snapshot
+    // Recursively inspect every referenced view (both user AND internal views!) in the SAME snapshot
+    verify_referenced_views_recursive(
+        raw,
+        &referenced_tables,
+        forbidden_fns,
+        views,
+        macros,
+        visited_views,
+        visited_macros,
+        depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_referenced_views_recursive(
+    raw: &RawConn,
+    referenced_tables: &[(String, String, String)],
+    forbidden_fns: &HashSet<String>,
+    views: &[ViewEntry],
+    macros: &HashMap<String, Vec<MacroEntry>>,
+    visited_views: &mut HashSet<String>,
+    visited_macros: &mut HashSet<String>,
+    depth: usize,
+) -> Result<(), String> {
     for (cat, sch, tbl) in referenced_tables {
         let tbl_lc = tbl.to_ascii_lowercase();
         let sch_lc = sch.to_ascii_lowercase();
@@ -888,7 +1079,13 @@ fn inspect_select_sql_recursive(
                 v.view_name.to_ascii_lowercase()
             );
             if visited_views.insert(key) {
-                let body = extract_view_select_body(&v.sql).ok_or_else(|| {
+                let view_sql = v.sql.as_deref().ok_or_else(|| {
+                    format!(
+                        "PERMISSION_DENIED: Referenced view '{}.{}.{}' has no verifiable SQL definition",
+                        v.database_name, v.schema_name, v.view_name
+                    )
+                })?;
+                let body = extract_view_select_body(view_sql).ok_or_else(|| {
                     format!(
                         "PERMISSION_DENIED: Cannot extract SELECT body of referenced view '{}'",
                         v.view_name
@@ -943,7 +1140,7 @@ fn walk_ast_value(
             //    functions, ZERO subqueries, ZERO runtime parameters (`?`/`$1`), eliminating both
             //    bind-time `EvaluateScalar` and execute-time table-function parameter re-binding!
             if map.get("type").and_then(|v| v.as_str()) == Some("TABLE_FUNCTION") {
-                verify_table_function_node(map, macros, referenced_fns)?;
+                verify_table_function_node(map, macros, referenced_tables, referenced_fns)?;
             }
 
             // Check function calls (scalar, aggregate, window, table functions)
@@ -1038,6 +1235,7 @@ fn walk_ast_value(
 fn verify_table_function_node(
     tf_map: &serde_json::Map<String, serde_json::Value>,
     macros: &HashMap<String, Vec<MacroEntry>>,
+    referenced_tables: &mut Vec<(String, String, String)>,
     referenced_fns: &mut Vec<String>,
 ) -> Result<(), String> {
     let func_obj = tf_map
@@ -1055,13 +1253,13 @@ fn verify_table_function_node(
     let lc = fn_name.to_ascii_lowercase();
 
     let is_allowlisted = SAFE_READONLY_TABLE_FUNCTIONS.contains(&lc.as_str());
-    let is_registered_table_macro = macros.get(&lc).map_or(false, |entries| {
+    let is_registered_user_table_macro = macros.get(&lc).map_or(false, |entries| {
         entries
             .iter()
-            .any(|m| m.function_type.eq_ignore_ascii_case("table_macro"))
+            .any(|m| !m.is_internal && m.function_type.eq_ignore_ascii_case("table_macro"))
     });
 
-    if !is_allowlisted && !is_registered_table_macro {
+    if !is_allowlisted && !is_registered_user_table_macro {
         return Err(format!(
             "PERMISSION_DENIED: Table function '{fn_name}' is not permitted in read-only / non-admin mode"
         ));
@@ -1094,24 +1292,107 @@ fn verify_table_function_node(
         ));
     }
 
-    if is_registered_table_macro {
-        referenced_fns.push(lc);
+    if is_registered_user_table_macro {
+        referenced_fns.push(lc.clone());
     }
+
+    // Strictly validate function serialization shape (`arguments` or legacy `children`, fail closed on missing/malformed!)
+    let args = extract_strict_function_args(func_obj, fn_name)?;
 
     // Strictly verify EVERY argument of this `TABLE_FUNCTION` is a pure constant expression
     // (no scalar function evaluation, no subquery, no runtime parameter `?`/`$1`).
-    if let Some(args) = func_obj.get("arguments").and_then(|v| v.as_array()) {
-        for arg in args {
-            let expr = arg
-                .get("expression")
-                .or_else(|| Some(arg))
-                .ok_or_else(|| {
-                    "PERMISSION_DENIED: Missing TABLE_FUNCTION argument expression".to_string()
-                })?;
-            verify_pure_constant_table_arg(expr, fn_name, 0)?;
+    for arg in args {
+        let expr = arg
+            .get("expression")
+            .or_else(|| Some(arg))
+            .ok_or_else(|| {
+                "PERMISSION_DENIED: Missing TABLE_FUNCTION argument expression".to_string()
+            })?;
+        verify_pure_constant_table_arg(expr, fn_name, 0)?;
+    }
+
+    // P0-01: `pragma_table_info('target')` / `pragma_storage_info('target')` call `FORCE_REBIND`
+    // on target views during result fetch (`pragma_table_info.cpp:251-287`). Extract the target
+    // object name and add it to `referenced_tables` so its view definition is recursively authorized
+    // BEFORE DuckDB's binder is entered!
+    if matches!(lc.as_str(), "pragma_table_info" | "pragma_storage_info") {
+        if args.len() != 1 {
+            return Err(format!(
+                "PERMISSION_DENIED: Table function '{fn_name}' requires exactly one constant string target argument"
+            ));
+        }
+        let expr = args[0].get("expression").unwrap_or(&args[0]);
+        let target_str = extract_constant_string_literal(expr).ok_or_else(|| {
+            format!(
+                "PERMISSION_DENIED: Table function '{fn_name}' target must be a constant string literal"
+            )
+        })?;
+        let qualified = parse_qualified_object_name(&target_str)?;
+        referenced_tables.push(qualified);
+    }
+
+    Ok(())
+}
+
+/// Strictly extract a function AST node's argument array supporting DuckDB's modern `"arguments"`
+/// shape AND legacy `"children"` storage-compatibility shape.
+/// Fails closed if BOTH keys are present, NEITHER key is present, or the value is not a JSON array!
+fn extract_strict_function_args<'a>(
+    func_obj: &'a serde_json::Map<String, serde_json::Value>,
+    fn_name: &str,
+) -> Result<&'a [serde_json::Value], String> {
+    let has_arguments = func_obj.contains_key("arguments");
+    let has_children = func_obj.contains_key("children");
+    match (has_arguments, has_children) {
+        (true, true) => Err(format!(
+            "PERMISSION_DENIED: Ambiguous function AST for '{fn_name}' containing both arguments and children"
+        )),
+        (false, false) => Err(format!(
+            "PERMISSION_DENIED: Malformed function AST for '{fn_name}' missing arguments/children array"
+        )),
+        (true, false) => func_obj
+            .get("arguments")
+            .and_then(|v| v.as_array())
+            .map(|v| v.as_slice())
+            .ok_or_else(|| {
+                format!(
+                    "PERMISSION_DENIED: Malformed non-array 'arguments' in function AST for '{fn_name}'"
+                )
+            }),
+        (false, true) => func_obj
+            .get("children")
+            .and_then(|v| v.as_array())
+            .map(|v| v.as_slice())
+            .ok_or_else(|| {
+                format!(
+                    "PERMISSION_DENIED: Malformed non-array 'children' in function AST for '{fn_name}'"
+                )
+            }),
+    }
+}
+
+/// Extract the string text from a `VALUE_CONSTANT` AST node (`literal.kind == "STRING"` or legacy `value.type == VARCHAR`).
+fn extract_constant_string_literal(expr: &serde_json::Value) -> Option<String> {
+    let obj = expr.as_object()?;
+    if obj.get("class").and_then(|v| v.as_str()) != Some("CONSTANT")
+        || obj.get("type").and_then(|v| v.as_str()) != Some("VALUE_CONSTANT")
+    {
+        return None;
+    }
+    if let Some(lit) = obj.get("literal").and_then(|v| v.as_object()) {
+        if lit.get("kind").and_then(|v| v.as_str()) == Some("STRING") {
+            return lit.get("text").and_then(|v| v.as_str()).map(|s| s.to_string());
         }
     }
-    Ok(())
+    // Legacy storage compatibility shape: {"value": {"type": {"id": "VARCHAR"}, "is_null": false, "value": "..."}}
+    if let Some(val_obj) = obj.get("value").and_then(|v| v.as_object()) {
+        if !val_obj.get("is_null").and_then(|v| v.as_bool()).unwrap_or(true) {
+            if let Some(s) = val_obj.get("value").and_then(|v| v.as_str()) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Recursively verify that a `TABLE_FUNCTION` argument expression contains ONLY pure constants,
@@ -1172,11 +1453,10 @@ fn verify_pure_constant_table_arg(
                     "PERMISSION_DENIED: Function '{fn_name}' is not permitted inside table function '{tf_name}' arguments in read-only / non-admin mode"
                 ));
             }
-            if let Some(args) = obj.get("arguments").and_then(|v| v.as_array()) {
-                for a in args {
-                    let sub = a.get("expression").unwrap_or(a);
-                    verify_pure_constant_table_arg(sub, tf_name, depth + 1)?;
-                }
+            let args = extract_strict_function_args(obj, &fn_name)?;
+            for a in args {
+                let sub = a.get("expression").unwrap_or(a);
+                verify_pure_constant_table_arg(sub, tf_name, depth + 1)?;
             }
             Ok(())
         }
@@ -1313,26 +1593,26 @@ fn load_forbidden_side_effect_functions(raw: &RawConn) -> Result<HashSet<String>
     Ok(set)
 }
 
-fn load_non_internal_views(raw: &RawConn) -> Result<Vec<ViewEntry>, String> {
+/// Load ALL views (both user AND built-in `internal` views such as `duckdb_logs`,
+/// `information_schema.*`, `pg_catalog.*`) from `duckdb_views()` in the current frozen snapshot.
+/// Preserves `sql: None` so any referenced view lacking verifiable SQL fails closed!
+fn load_all_views(raw: &RawConn) -> Result<Vec<ViewEntry>, String> {
     let rows = query_string_rows_raw(
         raw,
-        "SELECT database_name, schema_name, view_name, sql FROM duckdb_views() WHERE NOT internal",
+        "SELECT database_name, schema_name, view_name, sql FROM duckdb_views()",
         &[],
     )?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         if row.len() >= 4 {
-            if let (Some(db), Some(sch), Some(name), Some(sql)) = (
-                row[0].as_ref(),
-                row[1].as_ref(),
-                row[2].as_ref(),
-                row[3].as_ref(),
-            ) {
+            if let (Some(db), Some(sch), Some(name)) =
+                (row[0].as_ref(), row[1].as_ref(), row[2].as_ref())
+            {
                 out.push(ViewEntry {
                     database_name: db.clone(),
                     schema_name: sch.clone(),
                     view_name: name.clone(),
-                    sql: sql.clone(),
+                    sql: row[3].clone(),
                 });
             }
         }
@@ -1340,21 +1620,29 @@ fn load_non_internal_views(raw: &RawConn) -> Result<Vec<ViewEntry>, String> {
     Ok(out)
 }
 
-fn load_non_internal_macros(raw: &RawConn) -> Result<HashMap<String, Vec<MacroEntry>>, String> {
+/// Load ALL macros (both user and internal, preserving `is_internal`) so scalar macros like
+/// built-in `assert_true` (which calls `error(...)`) are inspected while internal table macros
+/// (like `histogram_values` calling `query_table`) stay default-denied as `TABLE_FUNCTION`s.
+fn load_all_macros(raw: &RawConn) -> Result<HashMap<String, Vec<MacroEntry>>, String> {
     let rows = query_string_rows_raw(
         raw,
-        "SELECT lower(function_name), function_type, macro_definition FROM duckdb_functions() WHERE NOT internal AND macro_definition IS NOT NULL",
+        "SELECT lower(function_name), function_type, macro_definition, CAST(internal AS VARCHAR) FROM duckdb_functions() WHERE macro_definition IS NOT NULL",
         &[],
     )?;
     let mut map: HashMap<String, Vec<MacroEntry>> = HashMap::new();
     for row in rows {
-        if row.len() >= 3 {
+        if row.len() >= 4 {
             if let (Some(name), Some(ftype), Some(def)) =
                 (row[0].as_ref(), row[1].as_ref(), row[2].as_ref())
             {
+                let is_internal = row[3]
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case("true"))
+                    .unwrap_or(true);
                 map.entry(name.clone()).or_default().push(MacroEntry {
                     function_type: ftype.clone(),
                     macro_definition: def.clone(),
+                    is_internal,
                 });
             }
         }
@@ -1584,4 +1872,88 @@ fn export_logical_types_to_arrow_schema(
     let schema = Schema::try_from(&ffi_schema)
         .map_err(|e| format!("Failed to import DuckDB Arrow schema: {e}"))?;
     Ok((Arc::new(schema), ffi_schema))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_p0_01_strict_function_args_serialization_shapes() {
+        // Modern 0-arg `arguments: []` -> Ok([])
+        let ok_empty = json!({"function_name": "duckdb_views", "arguments": []});
+        assert_eq!(
+            extract_strict_function_args(ok_empty.as_object().unwrap(), "duckdb_views")
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Modern non-empty `arguments: [...]` -> Ok(1)
+        let ok_args = json!({"function_name": "range", "arguments": [{"expression": {"class": "CONSTANT", "type": "VALUE_CONSTANT"}}]});
+        assert_eq!(
+            extract_strict_function_args(ok_args.as_object().unwrap(), "range")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Legacy storage-compat `children: [...]` -> Ok(1)
+        let ok_children = json!({"function_name": "range", "children": [{"class": "CONSTANT", "type": "VALUE_CONSTANT"}]});
+        assert_eq!(
+            extract_strict_function_args(ok_children.as_object().unwrap(), "range")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Missing both `arguments` and `children` -> fail closed
+        let missing = json!({"function_name": "range"});
+        assert!(
+            extract_strict_function_args(missing.as_object().unwrap(), "range")
+                .unwrap_err()
+                .starts_with("PERMISSION_DENIED:")
+        );
+
+        // Non-array `arguments` (null / object / string) -> fail closed
+        for bad in [
+            json!({"function_name": "range", "arguments": null}),
+            json!({"function_name": "range", "arguments": {}}),
+            json!({"function_name": "range", "children": "bad"}),
+        ] {
+            assert!(
+                extract_strict_function_args(bad.as_object().unwrap(), "range")
+                    .unwrap_err()
+                    .starts_with("PERMISSION_DENIED:")
+            );
+        }
+
+        // Ambiguous both `arguments` and `children` -> fail closed
+        let both = json!({"function_name": "range", "arguments": [], "children": []});
+        assert!(
+            extract_strict_function_args(both.as_object().unwrap(), "range")
+                .unwrap_err()
+                .starts_with("PERMISSION_DENIED:")
+        );
+    }
+
+    #[test]
+    fn test_p0_01_parse_qualified_object_name() {
+        assert_eq!(
+            parse_qualified_object_name("v_safe").unwrap(),
+            ("".into(), "".into(), "v_safe".into())
+        );
+        assert_eq!(
+            parse_qualified_object_name("main.v_safe").unwrap(),
+            ("".into(), "main".into(), "v_safe".into())
+        );
+        assert_eq!(
+            parse_qualified_object_name("system.main.\"duckdb_logs\"").unwrap(),
+            ("system".into(), "main".into(), "duckdb_logs".into())
+        );
+        assert!(parse_qualified_object_name("").is_err());
+        assert!(parse_qualified_object_name("a.b.c.d").is_err());
+        assert!(parse_qualified_object_name("\"unclosed").is_err());
+    }
 }

@@ -904,6 +904,11 @@ mod tests {
         let blocked_sqls = [
             "PIVOT (SELECT 'A' AS k, 1 AS v) ON k USING SUM(v)",
             "SELECT * FROM fr_bad_v",
+            "SELECT * FROM range(sleep_ms(10))",
+            "SELECT * FROM query('SELECT 1')",
+            "SELECT * FROM query_table('fr_ok_v')",
+            "SELECT * FROM read_parquet(?)",
+            "EXPLAIN SELECT * FROM range(sleep_ms(10))",
             "SELECT write_log('blocked')",
             "CREATE TEMP TABLE fr_tmp (x INT)",
             "INSERT INTO fr_tbl VALUES (2)",
@@ -987,10 +992,10 @@ mod tests {
             assert_eq!(err.code(), tonic::Code::PermissionDenied);
         }
 
-        // ZERO probe, ZERO spool, ZERO stream, ZERO update execution starts across ALL 4 Flight entries!
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+        // ZERO binder entry, ZERO probe, ZERO spool, ZERO stream, ZERO update starts across ALL 4 Flight entries!
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0, 0));
 
-        // Valid Txn Prepare via Flight router still incurs 0 txn_probe_starts!
+        // Valid Txn Prepare via Flight router enters binder once (`1`) and incurs 0 txn_probe_starts!
         let mut ok_req = Request::new(FlightDescriptor::default());
         ok_req.extensions_mut().insert(user_auth.clone());
         let ok_cmd = CommandStatementQuery {
@@ -1000,7 +1005,7 @@ mod tests {
         assert!(get_flight_info_statement(&executor, &txns, &signer, ok_cmd, ok_req)
             .await
             .is_ok());
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 0, 0));
 
         txns.end(&tid, true, "u1", "user").await.unwrap();
 

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch, StringArray, StructArray};
@@ -53,6 +54,85 @@ const ALWAYS_FORBIDDEN_FUNCTIONS: &[&str] = &[
     "import_database",
     "checkpoint",
     "force_checkpoint",
+];
+
+/// Strict default-deny allowlist of read-only, non-subplan-generating table functions permitted
+/// in restricted (`readonly` / non-admin) mode.
+///
+/// Explicitly EXCLUDES dynamic SQL/table subplan generators (`query`, `query_table`), secret
+/// accessors (`duckdb_secrets`, `which_secret`), raw file/log readers (`read_text`, `read_blob`,
+/// `duckdb_logs`), and any unknown/extension table functions whose `has_side_effects` is NULL.
+/// User-defined `table_macro`s are separately verified by recursively inspecting their body!
+const SAFE_READONLY_TABLE_FUNCTIONS: &[&str] = &[
+    // External lake readers (kernel-sandboxed to `s3://` when sandbox_enabled=true)
+    "read_parquet",
+    "parquet_scan",
+    "parquet_metadata",
+    "parquet_schema",
+    "parquet_file_metadata",
+    "parquet_kv_metadata",
+    "read_csv",
+    "read_csv_auto",
+    "csv_scan",
+    "read_json",
+    "read_json_auto",
+    "read_ndjson",
+    "read_ndjson_auto",
+    "read_json_objects",
+    "iceberg_scan",
+    "iceberg_metadata",
+    "iceberg_snapshots",
+    "read_avro",
+    "read_xlsx",
+    "glob",
+    // Pure in-memory generators
+    "range",
+    "generate_series",
+    "repeat",
+    "unnest",
+    // Read-only system metadata catalog functions (non-secret, non-subplan)
+    "duckdb_tables",
+    "duckdb_views",
+    "duckdb_columns",
+    "duckdb_schemas",
+    "duckdb_databases",
+    "duckdb_types",
+    "duckdb_functions",
+    "duckdb_constraints",
+    "duckdb_indexes",
+    "duckdb_sequences",
+    "duckdb_extensions",
+    "duckdb_settings",
+    "duckdb_memory",
+    "duckdb_temporary_files",
+    "duckdb_optimizers",
+    "duckdb_keywords",
+    "duckdb_dependencies",
+    "pragma_version",
+    "pragma_database_list",
+    "pragma_table_info",
+    "pragma_storage_info",
+    "pragma_database_size",
+    "pragma_show_tables",
+    "pragma_show_tables_expanded",
+    "pragma_collations",
+    "pragma_platform",
+    "pragma_user_agent",
+    "pragma_metadata_info",
+    "sqlite_master",
+];
+
+/// Pure container/sign constructors permitted inside `TABLE_FUNCTION` arguments so literal lists
+/// (`read_parquet(['s3://a.parquet', 's3://b.parquet'])`), structs, or negative numbers work
+/// while preventing DuckDB's binder (`bind_table_function.cpp` / `EvaluateScalar`) from evaluating
+/// arbitrary user scalar functions, subqueries, or runtime parameters during bind.
+const SAFE_TABLE_FUNC_CONST_CONSTRUCTORS: &[&str] = &[
+    "list_value",
+    "struct_pack",
+    "row",
+    "map",
+    "-",
+    "+",
 ];
 
 struct ExtractedGuard(libduckdb_sys::duckdb_extracted_statements);
@@ -385,22 +465,30 @@ impl Iterator for VerifiedArrowStream {
 /// Prepare and strictly verify a read-only SQL statement directly on `raw` (which MUST already
 /// be inside a `BEGIN TRANSACTION READ ONLY` snapshot when executing queries).
 ///
-/// Closes P0-01 completely:
+/// Closes P0-01 completely with strict PRE-BIND authorization:
 /// 1. Rejects `EXPLAIN ANALYZE` / `EXPLAIN (... ANALYZE ...)`.
-/// 2. Rejects 0 or >1 extracted statements (zero multi-statement smuggling).
-/// 3. Strictly requires `duckdb_prepare_extracted_statement == DuckDBSuccess` (ZERO fallback!).
-/// 4. Strictly verifies native `duckdb_prepared_statement_type` is read-only.
-/// 5. Dynamically queries `duckdb_functions() WHERE has_side_effects = true` on `raw` and
-///    inspects the statement AST (via `json_serialize_sql`) plus ALL recursively referenced
-///    views and user macros in the SAME frozen MVCC snapshot to block side-effecting scalar
-///    and table functions (`nextval`, `setval`, `currval`, `write_log`, `sleep_ms`, `setseed`,
-///    `error`, etc.).
-/// 6. Returns `VerifiedPreparedStmt` holding THAT EXACT prepared handle for direct zero-TOCTOU
+/// 2. Pure-parser `duckdb_extract_statements` (ZERO binder, ZERO `EvaluateScalar`): rejects 0 or >1 statements.
+/// 3. **PRE-BIND Authorization (BEFORE `duckdb_prepare_extracted_statement` is EVER called!)**:
+///    - `PRAGMA ...`: must pass strict syntactic whitelist (`is_strict_safe_pragma_syntax`, verifying
+///      zero `=` and at most ONE single-quoted literal or plain identifier argument).
+///    - `EXPLAIN ...`: strips leading `EXPLAIN [(...)]` and runs full `verify_ast_no_side_effects`
+///      on the inner SQL BEFORE binding!
+///    - All other statements: runs full `verify_ast_no_side_effects` (pure parser `json_serialize_sql`,
+///      dynamic `duckdb_functions() WHERE has_side_effects = true` blocklist, **default-deny
+///      `TABLE_FUNCTION` allowlist** excluding `query`/`query_table`, **constant-only `TABLE_FUNCTION`
+///      arguments** preventing bind-time `EvaluateScalar` & parameter re-binding, plus recursive
+///      expansion of all referenced views & user scalar/table macros in the SAME frozen snapshot)
+///      BEFORE `duckdb_prepare_extracted_statement`!
+/// 4. ONLY AFTER pre-bind authorization succeeds: increments optional `binder_counter`, invokes
+///    `duckdb_prepare_extracted_statement` (ZERO fallback on failure), and verifies native
+///    `duckdb_prepared_statement_type` is strictly read-only.
+/// 5. Returns `VerifiedPreparedStmt` holding THAT EXACT prepared handle for direct zero-TOCTOU
 ///    schema introspection or streaming execution.
 pub fn prepare_and_verify_readonly<'a>(
     raw: &'a RawConn,
     sql: &str,
     cls: &SqlClassification,
+    binder_counter: Option<&AtomicU64>,
 ) -> Result<VerifiedPreparedStmt<'a>, String> {
     if is_explain_analyze(sql) {
         return Err(
@@ -409,6 +497,7 @@ pub fn prepare_and_verify_readonly<'a>(
         );
     }
 
+    // Step 1: Pure parser split (NEVER invokes Binder or EvaluateScalar)
     let c_sql = CString::new(sql).map_err(|e| format!("SQL contains NUL byte: {e}"))?;
     let mut extracted_ptr: libduckdb_sys::duckdb_extracted_statements = ptr::null_mut();
     let stmt_count = unsafe {
@@ -435,6 +524,36 @@ pub fn prepare_and_verify_readonly<'a>(
         );
     }
 
+    // Step 2: PRE-BIND Authorization BEFORE `duckdb_prepare_extracted_statement`!
+    // Guarantees DuckDB's Binder (`bind_table_function.cpp` / `EvaluateScalar` / `query_function.cpp`)
+    // is NEVER entered for any unauthorized statement, side-effecting argument, or disallowed table function.
+    let lead = leading_keywords(sql, 2);
+    let first_kw = lead.first().map(|s| s.as_str()).unwrap_or("");
+    let is_verified_pragma = if first_kw == "PRAGMA" {
+        if !is_strict_safe_pragma_syntax(sql, cls) {
+            return Err(
+                "PERMISSION_DENIED: Only whitelisted read-only metadata PRAGMAs with constant arguments are permitted"
+                    .to_string(),
+            );
+        }
+        true
+    } else if first_kw == "EXPLAIN" {
+        let inner = extract_explain_inner_sql(sql).ok_or_else(|| {
+            "PERMISSION_DENIED: Unable to extract inner statement from EXPLAIN for pre-bind verification"
+                .to_string()
+        })?;
+        verify_ast_no_side_effects(raw, inner)?;
+        false
+    } else {
+        verify_ast_no_side_effects(raw, sql)?;
+        false
+    };
+
+    // Step 3: Native DuckDB Binder — ONLY reached after pre-bind authorization passed!
+    if let Some(counter) = binder_counter {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+
     let mut prepared_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
     let prep_state = unsafe {
         libduckdb_sys::duckdb_prepare_extracted_statement(
@@ -459,42 +578,26 @@ pub fn prepare_and_verify_readonly<'a>(
     }
 
     let c_type = unsafe { libduckdb_sys::duckdb_prepared_statement_type(prepared.0) };
-    let is_safe_pragma = is_strict_safe_pragma(sql, cls, c_type);
+    let is_safe_pragma = is_verified_pragma
+        && (c_type == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_PRAGMA
+            || c_type == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_SELECT);
     if !c_stmt_type_is_strictly_readonly(c_type) && !is_safe_pragma {
         return Err(
             "PERMISSION_DENIED: Non-read-only SQL statement rejected by native parser".to_string(),
         );
     }
 
-    // Dynamic bound-operation side-effect inspection in the SAME frozen snapshot on `raw`:
-    // - Non-ANALYZE EXPLAIN never executes expressions.
-    // - Whitelisted read-only PRAGMA has already been restricted to SAFE_READONLY_PRAGMAS
-    //   with zero expressions (no `=`, no nested function calls).
-    // - All SELECT / RELATION / LOGICAL_PLAN statements MUST pass AST + recursive view & macro inspection.
-    if c_type != libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_EXPLAIN
-        && !is_safe_pragma
-    {
-        verify_ast_no_side_effects(raw, sql)?;
-    }
-
     Ok(VerifiedPreparedStmt { raw, prepared })
 }
 
-/// Strictly verify a read-only metadata PRAGMA (e.g. `PRAGMA version` or `PRAGMA table_info('t')`).
-/// Note: DuckDB 2.0.1 reports `DUCKDB_STATEMENT_TYPE_SELECT` for some table-returning PRAGMAs
-/// such as `PRAGMA version`, while `json_serialize_sql` rejects `PRAGMA ...`.
-/// Ensures zero `=` assignment and zero function-call expressions in arguments.
-fn is_strict_safe_pragma(
-    sql: &str,
-    cls: &SqlClassification,
-    c_type: libduckdb_sys::duckdb_statement_type,
-) -> bool {
+/// Strictly verify a read-only metadata PRAGMA syntactically BEFORE calling DuckDB's binder.
+/// Accepts ONLY:
+/// - Bare whitelisted PRAGMA (`PRAGMA version`, `PRAGMA show_tables`, etc.), OR
+/// - Single-argument whitelisted PRAGMA whose parenthesized argument is strictly ONE
+///   syntactically valid single-quoted SQL string literal (no `||`, no comma, no second literal)
+///   or ONE plain identifier.
+fn is_strict_safe_pragma_syntax(sql: &str, cls: &SqlClassification) -> bool {
     if cls.statements.first() != Some(&StatementKind::Query) || sql.contains('=') {
-        return false;
-    }
-    let type_ok = c_type == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_PRAGMA
-        || c_type == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_SELECT;
-    if !type_ok {
         return false;
     }
     let toks = leading_keywords(sql, 6);
@@ -502,28 +605,155 @@ fn is_strict_safe_pragma(
         return false;
     }
     match toks.len() {
-        // Bare `PRAGMA version` / `PRAGMA show_tables` / `PRAGMA database_list` etc. (or trailing `;`)
         2 => true,
         3 if toks[2] == ";" => true,
-        // `PRAGMA table_info('foo')` — single literal argument only, no nested parens/functions
         _ => {
-            if let Some(open) = sql.find('(') {
-                if let Some(close) = sql.rfind(')') {
-                    let tail = sql[close + 1..].trim().trim_end_matches(';').trim();
-                    let inner = sql[open + 1..close].trim();
-                    let is_single_quoted = inner.len() >= 2
-                        && inner.starts_with('\'')
-                        && inner.ends_with('\'')
-                        && !inner[1..inner.len() - 1].contains('(');
-                    let is_plain_ident = !inner.is_empty()
-                        && inner
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'"' || b == b'.');
-                    return tail.is_empty() && (is_single_quoted || is_plain_ident);
-                }
+            // Find the exact opening '(' after `PRAGMA <name>` (must be token index 2)
+            if toks.get(2).map(|s| s.as_str()) != Some("(") {
+                return false;
             }
-            false
+            let Some(open) = sql.find('(') else {
+                return false;
+            };
+            let Some(close) = sql.rfind(')') else {
+                return false;
+            };
+            if close <= open {
+                return false;
+            }
+            let tail = sql[close + 1..].trim().trim_end_matches(';').trim();
+            if !tail.is_empty() {
+                return false;
+            }
+            let inner = sql[open + 1..close].trim();
+            is_single_sql_string_literal(inner) || is_plain_sql_identifier(inner)
         }
+    }
+}
+
+/// Returns `true` iff `s` is strictly a SINGLE SQL single-quoted string literal (`'...'` with
+/// `''` as the only internal quote escape) and NOTHING follows the closing quote.
+fn is_single_sql_string_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\'' {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            // Closing quote MUST be the exact final byte of `s`!
+            return i + 1 == bytes.len();
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_plain_sql_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+}
+
+/// Strip leading `EXPLAIN` and optional parenthesized option list `EXPLAIN (FORMAT JSON, ...)`
+/// (respecting comments) to return the inner SQL statement for pre-bind AST verification.
+fn extract_explain_inner_sql(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let skip_ws_comments = |mut pos: usize| -> usize {
+        while pos < len {
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos + 1 < len && bytes[pos] == b'-' && bytes[pos + 1] == b'-' {
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                pos += 2;
+                let mut depth = 1usize;
+                while pos < len && depth > 0 {
+                    if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                        depth += 1;
+                        pos += 2;
+                    } else if pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        depth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        pos
+    };
+
+    i = skip_ws_comments(i);
+    let start = i;
+    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if !sql[start..i].eq_ignore_ascii_case("EXPLAIN") {
+        return None;
+    }
+    i = skip_ws_comments(i);
+
+    // Optional `EXPLAIN (...)` option list
+    if i < len && bytes[i] == b'(' {
+        let mut depth = 0usize;
+        while i < len {
+            match bytes[i] {
+                b'\'' => {
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'\'' {
+                            if i + 1 < len && bytes[i + 1] == b'\'' {
+                                i += 2;
+                            } else {
+                                i += 1;
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'(' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        i = skip_ws_comments(i);
+    }
+
+    let inner = sql[i..].trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner)
     }
 }
 
@@ -605,6 +835,7 @@ fn inspect_select_sql_recursive(
         &parsed,
         &empty_ctes,
         forbidden_fns,
+        macros,
         &mut referenced_tables,
         &mut referenced_fns,
     )?;
@@ -684,16 +915,37 @@ fn walk_ast_value(
     val: &serde_json::Value,
     active_ctes: &HashSet<String>,
     forbidden_fns: &HashSet<String>,
+    macros: &HashMap<String, Vec<MacroEntry>>,
     referenced_tables: &mut Vec<(String, String, String)>,
     referenced_fns: &mut Vec<String>,
 ) -> Result<(), String> {
     match val {
         serde_json::Value::Array(arr) => {
             for item in arr {
-                walk_ast_value(item, active_ctes, forbidden_fns, referenced_tables, referenced_fns)?;
+                walk_ast_value(
+                    item,
+                    active_ctes,
+                    forbidden_fns,
+                    macros,
+                    referenced_tables,
+                    referenced_fns,
+                )?;
             }
         }
         serde_json::Value::Object(map) => {
+            // Default-deny authorization for ALL `TABLE_FUNCTION` nodes BEFORE DuckDB's binder runs!
+            // 1. Only static allowlisted read-only table functions OR registered non-internal
+            //    `table_macro`s (whose bodies are recursively verified) are permitted.
+            //    This blocks `query(...)`, `query_table(...)`, `duckdb_secrets()`, `read_text()`,
+            //    `duckdb_logs()`, and every unknown table function whose `has_side_effects` is NULL.
+            // 2. Arguments to `TABLE_FUNCTION` MUST be pure constant literals / named constants /
+            //    pure container constructors (`list_value`/`struct_pack`) — ZERO arbitrary scalar
+            //    functions, ZERO subqueries, ZERO runtime parameters (`?`/`$1`), eliminating both
+            //    bind-time `EvaluateScalar` and execute-time table-function parameter re-binding!
+            if map.get("type").and_then(|v| v.as_str()) == Some("TABLE_FUNCTION") {
+                verify_table_function_node(map, macros, referenced_fns)?;
+            }
+
             // Check function calls (scalar, aggregate, window, table functions)
             if map.get("class").and_then(|v| v.as_str()) == Some("FUNCTION") {
                 if let Some(fn_name) = map.get("function_name").and_then(|v| v.as_str()) {
@@ -750,6 +1002,7 @@ fn walk_ast_value(
                             entry,
                             &extended,
                             forbidden_fns,
+                            macros,
                             referenced_tables,
                             referenced_fns,
                         )?;
@@ -766,12 +1019,171 @@ fn walk_ast_value(
                 if k == "cte_map" {
                     continue; // Already walked above with exact scoping
                 }
-                walk_ast_value(v, child_ctes, forbidden_fns, referenced_tables, referenced_fns)?;
+                walk_ast_value(
+                    v,
+                    child_ctes,
+                    forbidden_fns,
+                    macros,
+                    referenced_tables,
+                    referenced_fns,
+                )?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Strictly authorize a `TABLE_FUNCTION` AST node BEFORE DuckDB's binder is invoked.
+fn verify_table_function_node(
+    tf_map: &serde_json::Map<String, serde_json::Value>,
+    macros: &HashMap<String, Vec<MacroEntry>>,
+    referenced_fns: &mut Vec<String>,
+) -> Result<(), String> {
+    let func_obj = tf_map
+        .get("function")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            "PERMISSION_DENIED: Malformed TABLE_FUNCTION AST node rejected fail-closed".to_string()
+        })?;
+    let fn_name = func_obj
+        .get("function_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            "PERMISSION_DENIED: Unnamed TABLE_FUNCTION rejected fail-closed".to_string()
+        })?;
+    let lc = fn_name.to_ascii_lowercase();
+
+    let is_allowlisted = SAFE_READONLY_TABLE_FUNCTIONS.contains(&lc.as_str());
+    let is_registered_table_macro = macros.get(&lc).map_or(false, |entries| {
+        entries
+            .iter()
+            .any(|m| m.function_type.eq_ignore_ascii_case("table_macro"))
+    });
+
+    if !is_allowlisted && !is_registered_table_macro {
+        return Err(format!(
+            "PERMISSION_DENIED: Table function '{fn_name}' is not permitted in read-only / non-admin mode"
+        ));
+    }
+
+    // Disallow unknown catalog/schema overrides on built-in table functions
+    let schema = func_obj
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let catalog = func_obj
+        .get("catalog")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !catalog.is_empty()
+        && !catalog.eq_ignore_ascii_case("system")
+        && !catalog.eq_ignore_ascii_case("memory")
+    {
+        return Err(format!(
+            "PERMISSION_DENIED: Cross-catalog table function '{catalog}.{schema}.{fn_name}' is not permitted in read-only / non-admin mode"
+        ));
+    }
+    if !schema.is_empty()
+        && !schema.eq_ignore_ascii_case("main")
+        && !schema.eq_ignore_ascii_case("pg_catalog")
+        && !schema.eq_ignore_ascii_case("information_schema")
+    {
+        return Err(format!(
+            "PERMISSION_DENIED: Non-main schema table function '{schema}.{fn_name}' is not permitted in read-only / non-admin mode"
+        ));
+    }
+
+    if is_registered_table_macro {
+        referenced_fns.push(lc);
+    }
+
+    // Strictly verify EVERY argument of this `TABLE_FUNCTION` is a pure constant expression
+    // (no scalar function evaluation, no subquery, no runtime parameter `?`/`$1`).
+    if let Some(args) = func_obj.get("arguments").and_then(|v| v.as_array()) {
+        for arg in args {
+            let expr = arg
+                .get("expression")
+                .or_else(|| Some(arg))
+                .ok_or_else(|| {
+                    "PERMISSION_DENIED: Missing TABLE_FUNCTION argument expression".to_string()
+                })?;
+            verify_pure_constant_table_arg(expr, fn_name, 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Recursively verify that a `TABLE_FUNCTION` argument expression contains ONLY pure constants,
+/// named-argument assignments (`name = const`), `CAST(const AS type)`, or pure container
+/// constructors (`list_value`, `struct_pack`, `row`, `map`, unary `-`/`+`) — NEVER arbitrary
+/// scalar function calls, subqueries, column references, or runtime parameters!
+fn verify_pure_constant_table_arg(
+    expr: &serde_json::Value,
+    tf_name: &str,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Err(format!(
+            "PERMISSION_DENIED: Table function '{tf_name}' argument nesting exceeded limit"
+        ));
+    }
+    let obj = expr.as_object().ok_or_else(|| {
+        format!("PERMISSION_DENIED: Non-object argument in table function '{tf_name}'")
+    })?;
+    let expr_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let expr_class = obj.get("class").and_then(|v| v.as_str()).unwrap_or("");
+
+    match (expr_class, expr_type) {
+        ("CONSTANT", "VALUE_CONSTANT") => Ok(()),
+        // Named parameter syntax `key = value` (e.g. `union_by_name = true`)
+        ("COMPARISON", "COMPARE_EQUAL") => {
+            let lhs_ok = obj
+                .get("left")
+                .and_then(|v| v.get("type"))
+                .and_then(|v| v.as_str())
+                == Some("COLUMN_REF");
+            if !lhs_ok {
+                return Err(format!(
+                    "PERMISSION_DENIED: Non-constant comparison in table function '{tf_name}' argument"
+                ));
+            }
+            let rhs = obj.get("right").ok_or_else(|| {
+                format!("PERMISSION_DENIED: Missing RHS in named argument of table function '{tf_name}'")
+            })?;
+            verify_pure_constant_table_arg(rhs, tf_name, depth + 1)
+        }
+        // `CAST(literal AS type)`
+        ("CAST", "OPERATOR_CAST") => {
+            let child = obj.get("child").ok_or_else(|| {
+                format!("PERMISSION_DENIED: Missing child in CAST argument of table function '{tf_name}'")
+            })?;
+            verify_pure_constant_table_arg(child, tf_name, depth + 1)
+        }
+        // Pure container / unary sign constructors (`['a', 'b']`, `{'k': 1}`, `-5`)
+        ("FUNCTION", "FUNCTION") => {
+            let fn_name = obj
+                .get("function_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !SAFE_TABLE_FUNC_CONST_CONSTRUCTORS.contains(&fn_name.as_str()) {
+                return Err(format!(
+                    "PERMISSION_DENIED: Function '{fn_name}' is not permitted inside table function '{tf_name}' arguments in read-only / non-admin mode"
+                ));
+            }
+            if let Some(args) = obj.get("arguments").and_then(|v| v.as_array()) {
+                for a in args {
+                    let sub = a.get("expression").unwrap_or(a);
+                    verify_pure_constant_table_arg(sub, tf_name, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "PERMISSION_DENIED: Dynamic/non-constant expression ({expr_class}/{expr_type}) is not permitted inside table function '{tf_name}' arguments in read-only / non-admin mode"
+        )),
+    }
 }
 
 /// Extract the `SELECT ...` body after `CREATE [OR REPLACE] [TEMP] VIEW <name> [(cols)] AS`.

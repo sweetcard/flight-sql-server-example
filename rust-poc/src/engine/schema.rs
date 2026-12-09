@@ -68,7 +68,7 @@ pub fn verify_native_readonly(
     sql: &str,
     cls: &SqlClassification,
 ) -> Result<(), String> {
-    prepare_and_verify_readonly(raw_conn, sql, cls).map(|_| ())
+    prepare_and_verify_readonly(raw_conn, sql, cls, None).map(|_| ())
 }
 
 /// Introspect both dataset_schema and parameter_schema using DuckDB's native C API

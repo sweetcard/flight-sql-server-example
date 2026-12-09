@@ -89,11 +89,12 @@ impl TxnConn {
     }
 }
 
-/// Zero-overhead atomic execution counters across all 4 execution entry points
-/// (transaction probe, unpreparable spool, query stream start, update execution start)
-/// enabling direct proof of zero downstream execution on rejected restricted requests (P0-01).
+/// Zero-overhead atomic execution & binder counters across all 5 observation points
+/// (native binder entry, transaction probe, unpreparable spool, query stream start, update start)
+/// enabling direct proof of zero binder entry AND zero downstream execution on rejected restricted requests (P0-01).
 #[derive(Debug, Default)]
 pub struct ExecAuditCounters {
+    pub binder_prepare_starts: AtomicU64,
     pub txn_probe_starts: AtomicU64,
     pub spool_exec_starts: AtomicU64,
     pub stream_exec_starts: AtomicU64,
@@ -102,8 +103,9 @@ pub struct ExecAuditCounters {
 
 impl ExecAuditCounters {
     #[cfg(test)]
-    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+    pub fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
         (
+            self.binder_prepare_starts.load(Ordering::Acquire),
             self.txn_probe_starts.load(Ordering::Acquire),
             self.spool_exec_starts.load(Ordering::Acquire),
             self.stream_exec_starts.load(Ordering::Acquire),
@@ -527,6 +529,7 @@ impl Executor {
                     let tl_hold = txn_lease.clone();
                     let sql_owned = sql.to_string();
                     let cls_clone = cls.clone();
+                    let audit = self.audit.clone();
                     await_with_deadline(
                         deadline,
                         tokio::task::spawn_blocking(move || {
@@ -540,7 +543,12 @@ impl Executor {
                                     );
                                 }
                             };
-                            let verified = prepare_and_verify_readonly(raw, &sql_owned, &cls_clone)?;
+                            let verified = prepare_and_verify_readonly(
+                                raw,
+                                &sql_owned,
+                                &cls_clone,
+                                Some(&audit.binder_prepare_starts),
+                            )?;
                             verified.introspect_schemas()
                         }),
                         "Read-only transaction prepare timed out",
@@ -552,12 +560,18 @@ impl Executor {
                     let engine = self.engine.clone();
                     let sql_owned = sql.to_string();
                     let cls_clone = cls.clone();
+                    let audit = self.audit.clone();
                     await_with_deadline(
                         deadline,
                         tokio::task::spawn_blocking(move || {
                             let raw = engine.open_raw_connection()?;
                             let _ro_txn = ReadOnlyTxnRollbackGuard::begin(&raw)?;
-                            let verified = prepare_and_verify_readonly(&raw, &sql_owned, &cls_clone)?;
+                            let verified = prepare_and_verify_readonly(
+                                &raw,
+                                &sql_owned,
+                                &cls_clone,
+                                Some(&audit.binder_prepare_starts),
+                            )?;
                             verified.introspect_schemas()
                         }),
                         "Read-only SQL prepare timed out",
@@ -968,10 +982,16 @@ impl Executor {
                         },
                     };
 
-                // Single-connection, frozen-snapshot native verify + prepare.
-                // Any rejection returns BEFORE `stream_exec_starts` is incremented (0 execution!).
-                let verified =
-                    prepare_and_verify_readonly(raw, &sql_owned, &cls_clone).map_err(|err_msg| {
+                // Single-connection, frozen-snapshot PRE-BIND authorization + native prepare.
+                // Any pre-bind rejection returns BEFORE `binder_prepare_starts` OR `stream_exec_starts`
+                // is incremented (ZERO binder entry, ZERO EvaluateScalar, ZERO execution!).
+                let verified = prepare_and_verify_readonly(
+                    raw,
+                    &sql_owned,
+                    &cls_clone,
+                    Some(&audit.binder_prepare_starts),
+                )
+                .map_err(|err_msg| {
                         if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
                             Status::permission_denied(msg.trim())
                         } else if err_msg.contains("VARIANT column") {
@@ -1803,8 +1823,11 @@ mod tests {
                  CREATE VIEW v_safe AS SELECT 42 AS a;
                  CREATE VIEW v_inner_seq AS SELECT nextval('p0_seq') AS n;
                  CREATE VIEW v_outer_seq AS SELECT n + 1 AS m FROM v_inner_seq;
+                 CREATE VIEW v_hidden_query_tf AS SELECT * FROM query('SELECT nextval(''p0_seq'') AS n');
                  CREATE MACRO bad_seq_macro() AS nextval('p0_seq');
-                 CREATE MACRO bad_log_macro() AS write_log('pwn');",
+                 CREATE MACRO bad_log_macro() AS write_log('pwn');
+                 CREATE MACRO bad_tbl_macro() AS TABLE SELECT * FROM query('SELECT 1 AS z');
+                 CREATE MACRO safe_tbl_macro() AS TABLE SELECT 123 AS m;",
             )
             .unwrap();
         }
@@ -1814,19 +1837,34 @@ mod tests {
         let executor = Arc::new(Executor::new(engine.clone(), gate, metrics.clone(), None, None));
         let txns = TransactionManager::new(60, metrics);
 
-        let forbidden_sqls = [
+        // Pre-bind rejected SQLs: ALL MUST be blocked BEFORE DuckDB's binder (`binder_prepare_starts == 0`)
+        // AND with ZERO probe/spool/stream/update starts!
+        let prebind_forbidden_sqls = [
             "PIVOT (SELECT 'A' AS k, 1 AS v) ON k USING SUM(v)",
-            "SELECT * FROM nonexistent_view_p0_01",
             "WITH cte AS (SELECT 1 AS x) INSERT INTO p0_tbl SELECT x FROM cte",
             "SELECT 1; CREATE VIEW smuggled_v AS SELECT 1",
             "CREATE TEMP TABLE t_nonadmin (x INT)",
             "CREATE VIEW v_nonadmin AS SELECT 1",
             "EXPLAIN ANALYZE SELECT 1",
             "EXPLAIN (FORMAT JSON, ANALYZE) SELECT 1",
+            "EXPLAIN SELECT * FROM range(sleep_ms(50))",
+            "EXPLAIN SELECT * FROM query('SELECT 1')",
+            "EXPLAIN SELECT * FROM v_outer_seq",
             "SELECT nextval('p0_seq')",
             "SELECT * FROM v_outer_seq",
+            "SELECT * FROM v_hidden_query_tf",
+            "WITH c AS (SELECT * FROM v_outer_seq) SELECT * FROM c",
             "SELECT bad_seq_macro()",
             "SELECT bad_log_macro()",
+            "SELECT * FROM bad_tbl_macro()",
+            "SELECT * FROM range(sleep_ms(50))",
+            "SELECT * FROM read_parquet(write_log('pwn'))",
+            "SELECT * FROM query('SELECT 1')",
+            "SELECT * FROM query_table('v_safe')",
+            "SELECT * FROM read_parquet(?)",
+            "SELECT * FROM range(?)",
+            "PRAGMA table_info('v_safe' || '')",
+            "PRAGMA table_info('v_safe', 'extra')",
             "SELECT setval('p0_seq', 99)",
             "SELECT write_log('should_never_run')",
             "SELECT sleep_ms(50)",
@@ -1834,40 +1872,40 @@ mod tests {
             "INSERT INTO p0_tbl VALUES (2)",
         ];
 
-        // 1. Entry: Prepare (Pooled) — ALL rejected with 0 probe/spool/stream/update starts
-        for sql in forbidden_sqls {
+        // 1. Entry: Prepare (Pooled) — ALL pre-bind rejected with (0, 0, 0, 0, 0) (ZERO binder entry!)
+        for sql in prebind_forbidden_sqls {
             assert!(
                 executor
                     .prepare_statement(sql, ConnTarget::Pooled, "u1", "user", None)
                     .await
                     .is_err(),
-                "Prepare MUST reject restricted SQL: {sql}"
+                "Prepare MUST reject restricted SQL before binder: {sql}"
             );
         }
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0, 0));
 
-        // 2. Entry: DoGet (`execute_stream`, Pooled) — ALL rejected with 0 execution starts
-        for sql in forbidden_sqls {
+        // 2. Entry: DoGet (`execute_stream`, Pooled) — ALL pre-bind rejected with (0, 0, 0, 0, 0)
+        for sql in prebind_forbidden_sqls {
             assert!(
                 executor
                     .execute_stream(sql, ConnTarget::Pooled, &[], "user", None)
                     .await
                     .is_err(),
-                "DoGet MUST reject restricted SQL: {sql}"
+                "DoGet MUST reject restricted SQL before binder: {sql}"
             );
         }
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0, 0));
 
         // 3. Entry: Txn (`BeginTransaction` launches READ ONLY `RawConn`)
         let tid = txns.begin(engine.clone(), "u1", "user").await.unwrap();
-        for sql in forbidden_sqls {
+        for sql in prebind_forbidden_sqls {
             let lease_p = txns.get(&tid, "u1", "user").unwrap();
             assert!(
                 executor
                     .prepare_statement(sql, ConnTarget::Txn(lease_p), "u1", "user", None)
                     .await
                     .is_err(),
-                "Txn Prepare MUST reject restricted SQL: {sql}"
+                "Txn Prepare MUST reject restricted SQL before binder: {sql}"
             );
             let lease_g = txns.get(&tid, "u1", "user").unwrap();
             assert!(
@@ -1875,12 +1913,20 @@ mod tests {
                     .execute_stream(sql, ConnTarget::Txn(lease_g), &[], "user", None)
                     .await
                     .is_err(),
-                "Txn DoGet MUST reject restricted SQL: {sql}"
+                "Txn DoGet MUST reject restricted SQL before binder: {sql}"
             );
         }
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+        // Still (0, 0, 0, 0, 0): not a single forbidden query reached DuckDB's binder OR execution!
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0, 0));
 
-        // 4. Entry: ExecuteUpdate (both Pooled and Txn) — ALL rejected with 0 update starts
+        // Missing-object check: syntactically clean query reaches binder once, fails with Catalog Error, 0 stream starts
+        assert!(executor
+            .execute_stream("SELECT * FROM nonexistent_view_p0_01", ConnTarget::Pooled, &[], "user", None)
+            .await
+            .is_err());
+        assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 0, 0));
+
+        // 4. Entry: ExecuteUpdate (both Pooled and Txn) — ALL rejected with 0 binder/update starts
         for sql in [
             "INSERT INTO p0_tbl VALUES (99)",
             "CREATE VIEW v_nope AS SELECT 1",
@@ -1905,22 +1951,19 @@ mod tests {
                 tonic::Code::PermissionDenied
             );
         }
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 0, 0));
 
-        txns.end(&tid, false, "u1", "user").await.unwrap();
-
-        // Valid Prepare + DoGet inside a fresh restricted READ ONLY transaction:
-        // Prepare uses zero-execution C API introspection (`txn_probe_starts == 0`), DoGet streams `42`!
-        let tid_ok = txns.begin(engine.clone(), "u1", "user").await.unwrap();
-        let lease_ok_p = txns.get(&tid_ok, "u1", "user").unwrap();
+        // Note: `tid` remained completely un-aborted because all pre-bind rejections happened BEFORE binder!
+        // Valid Prepare + DoGet inside the SAME restricted READ ONLY transaction:
+        let lease_ok_p = txns.get(&tid, "u1", "user").unwrap();
         let prep_ok = executor
             .prepare_statement("SELECT * FROM v_safe", ConnTarget::Txn(lease_ok_p), "u1", "user", None)
             .await
             .unwrap();
         assert_eq!(prep_ok.dataset_schema.fields().len(), 1);
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (2, 0, 0, 0, 0));
 
-        let lease_ok_g = txns.get(&tid_ok, "u1", "user").unwrap();
+        let lease_ok_g = txns.get(&tid, "u1", "user").unwrap();
         let (_schema, mut stream) = executor
             .execute_stream("SELECT * FROM v_safe", ConnTarget::Txn(lease_ok_g), &[], "user", None)
             .await
@@ -1928,9 +1971,32 @@ mod tests {
         let batch = stream.next().await.unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert!(stream.next().await.is_none());
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 1, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (3, 0, 0, 1, 0));
 
-        txns.end(&tid_ok, true, "u1", "user").await.unwrap();
+        // Valid safe table_macro & CTE shadowing forbidden view name `v_outer_seq` both succeed!
+        let lease_m = txns.get(&tid, "u1", "user").unwrap();
+        let (_s, mut st_m) = executor
+            .execute_stream("SELECT * FROM safe_tbl_macro()", ConnTarget::Txn(lease_m), &[], "user", None)
+            .await
+            .unwrap();
+        assert_eq!(st_m.next().await.unwrap().unwrap().num_rows(), 1);
+        assert!(st_m.next().await.is_none());
+
+        let lease_cte = txns.get(&tid, "u1", "user").unwrap();
+        let (_s, mut st_cte) = executor
+            .execute_stream(
+                "WITH v_outer_seq AS (SELECT 1 AS a) SELECT * FROM v_outer_seq",
+                ConnTarget::Txn(lease_cte),
+                &[],
+                "user",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_cte.next().await.unwrap().unwrap().num_rows(), 1);
+        assert!(st_cte.next().await.is_none());
+
+        txns.end(&tid, true, "u1", "user").await.unwrap();
 
         // Final side-effect proof: table still has 1 row and sequence p0_seq was NEVER advanced (first nextval == 1)!
         let conn = engine.open_dedicated_connection().unwrap();
@@ -1986,8 +2052,8 @@ mod tests {
             revision: 1,
         });
 
-        // Attempt 0 sees missing object -> triggers `sync_now()` -> Attempt 1 MUST re-verify on the
-        // new frozen READ ONLY snapshot and REJECT with PERMISSION_DENIED and 0 stream executions!
+        // Attempt 0 sees missing object (1 binder call -> Catalog Error) -> triggers `sync_now()` ->
+        // Attempt 1 MUST reject BEFORE binder (binder_prepare_starts remains 1, stream_exec_starts == 0)!
         let err = executor
             .execute_stream(
                 "SELECT * FROM v_late_side_effect",
@@ -2000,7 +2066,7 @@ mod tests {
             .err()
             .expect("Post-sync side-effecting view MUST be rejected");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 0, 0));
 
         // Verify sequence was NEVER advanced
         {
@@ -2028,7 +2094,7 @@ mod tests {
         let batch = stream.next().await.unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert!(stream.next().await.is_none());
-        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 1, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (3, 0, 0, 1, 0));
     }
 
     #[tokio::test]
@@ -2074,12 +2140,15 @@ mod tests {
         let gate = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
         let executor = Arc::new(Executor::new(engine, gate, metrics, None, None));
 
-        // Valid restricted queries (including safe volatile random()/uuid(), EXPLAIN, PRAGMA version)
+        // Valid restricted queries (including safe volatile random()/uuid(), EXPLAIN, PRAGMA version,
+        // PRAGMA table_info('v_pos'), allowlisted constant-arg range(1, 4))
         for ok_sql in [
             "SELECT 1 AS a",
             "SELECT * FROM v_pos",
             "EXPLAIN SELECT * FROM v_pos",
             "PRAGMA version",
+            "PRAGMA table_info('v_pos')",
+            "SELECT * FROM range(1, 4)",
             "SELECT random() AS r, uuid() AS u",
         ] {
             executor
@@ -2097,22 +2166,24 @@ mod tests {
             }
         }
 
-        // Parameterized restricted query bound directly onto the verified C API handle
+        // Multi-type parameterized restricted query bound directly onto the verified C API handle
         let param_schema = Arc::new(Schema::new(vec![
             Field::new("0", DataType::Int32, false),
             Field::new("1", DataType::Int32, false),
+            Field::new("2", DataType::Utf8, false),
         ]));
         let param_batch = RecordBatch::try_new(
             param_schema,
             vec![
                 Arc::new(Int32Array::from(vec![10])),
                 Arc::new(Int32Array::from(vec![32])),
+                Arc::new(arrow::array::StringArray::from(vec!["ok"])),
             ],
         )
         .unwrap();
         let (_s, mut st) = executor
             .execute_stream(
-                "SELECT CAST(? AS INTEGER) + CAST(? AS INTEGER) AS total",
+                "SELECT CAST(? AS INTEGER) + CAST(? AS INTEGER) AS total, CAST(? AS VARCHAR) AS tag",
                 ConnTarget::Pooled,
                 &[param_batch],
                 "user",
@@ -2122,7 +2193,13 @@ mod tests {
             .unwrap();
         let b = st.next().await.unwrap().unwrap();
         let arr = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        let tag_arr = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
         assert_eq!(arr.value(0), 42);
+        assert_eq!(tag_arr.value(0), "ok");
         assert!(st.next().await.is_none());
 
         // Admin analytical compatibility preserved (PIVOT, UNPIVOT, SUMMARIZE, SHOW, TEMP TABLE)

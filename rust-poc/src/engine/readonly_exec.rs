@@ -695,24 +695,23 @@ fn parse_single_sql_string_literal(s: &str) -> Option<String> {
     None
 }
 
-/// Split an object name (`v`, `main.v`, `memory.main."my.v"`) into `(catalog, schema, table)`.
+/// Split an object name (`v`, `main.v`, `memory.main."my.v"`, ` v_ws `) into `(catalog, schema, table)`,
+/// matching DuckDB 2.0.1's `QualifiedName::TryParse` / `TryParseComponents` (`src/parser/qualified_name.cpp`)
+/// verbatim:
+/// - NEVER trims whitespace around or inside unquoted/quoted components (preserving exact DuckDB identity);
+/// - Quoted components (`"..."`) unescape `""` -> `"` and MUST be followed by `.` or EOF;
+/// - Unquoted components preserve every byte verbatim until `.` or EOF and reject embedded `"`;
+/// - Empty components (`.v`, `a..b`), trailing dot (`v.`), empty input, or >3 components fail closed.
 fn parse_qualified_object_name(raw_name: &str) -> Result<(String, String, String), String> {
-    let s = raw_name.trim();
-    if s.is_empty() {
+    if raw_name.is_empty() {
         return Err("PERMISSION_DENIED: Empty target object name in metadata query".to_string());
     }
-    let bytes = s.as_bytes();
+    let bytes = raw_name.as_bytes();
     let len = bytes.len();
     let mut parts: Vec<String> = Vec::new();
     let mut i = 0usize;
 
     while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
         if bytes[i] == b'"' {
             i += 1;
             let mut part = String::new();
@@ -728,7 +727,7 @@ fn parse_qualified_object_name(raw_name: &str) -> Result<(String, String, String
                         break;
                     }
                 } else {
-                    let ch = s[i..].chars().next().ok_or_else(|| {
+                    let ch = raw_name[i..].chars().next().ok_or_else(|| {
                         "PERMISSION_DENIED: Invalid UTF-8 in target object name".to_string()
                     })?;
                     part.push(ch);
@@ -740,42 +739,38 @@ fn parse_qualified_object_name(raw_name: &str) -> Result<(String, String, String
                     "PERMISSION_DENIED: Malformed quoted object name '{raw_name}'"
                 ));
             }
+            if i < len && bytes[i] != b'.' {
+                return Err(format!(
+                    "PERMISSION_DENIED: Unexpected character after quoted identifier in '{raw_name}'"
+                ));
+            }
             parts.push(part);
-            while i < len && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < len {
-                if bytes[i] == b'.' {
-                    i += 1;
-                } else {
-                    return Err(format!(
-                        "PERMISSION_DENIED: Unexpected token in target object name '{raw_name}'"
-                    ));
-                }
-            }
         } else {
             let start = i;
-            while i < len && bytes[i] != b'.' && !bytes[i].is_ascii_whitespace() {
+            while i < len && bytes[i] != b'.' {
+                if bytes[i] == b'"' {
+                    return Err(format!(
+                        "PERMISSION_DENIED: Unexpected quote inside unquoted object name '{raw_name}'"
+                    ));
+                }
                 i += 1;
             }
-            let part = s[start..i].trim();
+            let part = &raw_name[start..i];
             if part.is_empty() {
                 return Err(format!(
-                    "PERMISSION_DENIED: Malformed object name '{raw_name}'"
+                    "PERMISSION_DENIED: Malformed empty component in object name '{raw_name}'"
                 ));
             }
             parts.push(part.to_string());
-            while i < len && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < len {
-                if bytes[i] == b'.' {
-                    i += 1;
-                } else {
-                    return Err(format!(
-                        "PERMISSION_DENIED: Unexpected token in target object name '{raw_name}'"
-                    ));
-                }
+        }
+
+        if i < len {
+            // Must be '.' here
+            i += 1;
+            if i == len {
+                return Err(format!(
+                    "PERMISSION_DENIED: Trailing dot in target object name '{raw_name}'"
+                ));
             }
         }
     }
@@ -930,7 +925,7 @@ fn verify_ast_no_side_effects(raw: &RawConn, sql: &str) -> Result<(), String> {
     let views = load_all_views(raw)?;
     let macros = load_all_macros(raw)?;
 
-    let mut visited_views: HashSet<String> = HashSet::new();
+    let mut visited_views: HashSet<(String, String, String)> = HashSet::new();
     let mut visited_macros: HashSet<String> = HashSet::new();
 
     inspect_select_sql_recursive(
@@ -953,7 +948,7 @@ fn verify_target_object_no_side_effects(raw: &RawConn, raw_target: &str) -> Resu
     let views = load_all_views(raw)?;
     let macros = load_all_macros(raw)?;
 
-    let mut visited_views: HashSet<String> = HashSet::new();
+    let mut visited_views: HashSet<(String, String, String)> = HashSet::new();
     let mut visited_macros: HashSet<String> = HashSet::new();
 
     verify_referenced_views_recursive(
@@ -989,7 +984,7 @@ fn verify_all_user_views_no_side_effects(raw: &RawConn) -> Result<(), String> {
         })
         .collect();
 
-    let mut visited_views: HashSet<String> = HashSet::new();
+    let mut visited_views: HashSet<(String, String, String)> = HashSet::new();
     let mut visited_macros: HashSet<String> = HashSet::new();
 
     verify_referenced_views_recursive(
@@ -1011,7 +1006,7 @@ fn inspect_select_sql_recursive(
     forbidden_fns: &HashSet<String>,
     views: &[ViewEntry],
     macros: &HashMap<String, Vec<MacroEntry>>,
-    visited_views: &mut HashSet<String>,
+    visited_views: &mut HashSet<(String, String, String)>,
     visited_macros: &mut HashSet<String>,
     depth: usize,
 ) -> Result<(), String> {
@@ -1095,7 +1090,7 @@ fn verify_referenced_views_recursive(
     forbidden_fns: &HashSet<String>,
     views: &[ViewEntry],
     macros: &HashMap<String, Vec<MacroEntry>>,
-    visited_views: &mut HashSet<String>,
+    visited_views: &mut HashSet<(String, String, String)>,
     visited_macros: &mut HashSet<String>,
     depth: usize,
 ) -> Result<(), String> {
@@ -1129,11 +1124,10 @@ fn verify_referenced_views_recursive(
                     continue;
                 }
             }
-            let key = format!(
-                "{}.{}.{}",
+            let key = (
                 v.database_name.to_ascii_lowercase(),
                 v.schema_name.to_ascii_lowercase(),
-                v.view_name.to_ascii_lowercase()
+                v.view_name.to_ascii_lowercase(),
             );
             if visited_views.insert(key) {
                 let view_sql = v.sql.as_deref().ok_or_else(|| {
@@ -2027,6 +2021,7 @@ mod tests {
 
     #[test]
     fn test_p0_01_parse_qualified_object_name() {
+        // Standard 1/2/3-part names & escaped quotes
         assert_eq!(
             parse_qualified_object_name("v_safe").unwrap(),
             ("".into(), "".into(), "v_safe".into())
@@ -2039,8 +2034,159 @@ mod tests {
             parse_qualified_object_name("system.main.\"duckdb_logs\"").unwrap(),
             ("system".into(), "main".into(), "duckdb_logs".into())
         );
-        assert!(parse_qualified_object_name("").is_err());
-        assert!(parse_qualified_object_name("a.b.c.d").is_err());
-        assert!(parse_qualified_object_name("\"unclosed").is_err());
+        assert_eq!(
+            parse_qualified_object_name("memory.main.\"a.b\"").unwrap(),
+            ("memory".into(), "main".into(), "a.b".into())
+        );
+        assert_eq!(
+            parse_qualified_object_name("\"a\"\"b\"").unwrap(),
+            ("".into(), "".into(), "a\"b".into())
+        );
+
+        // DuckDB `QualifiedName::Parse` verbatim boundary-whitespace preservation!
+        assert_eq!(
+            parse_qualified_object_name(" v_ws ").unwrap(),
+            ("".into(), "".into(), " v_ws ".into())
+        );
+        assert_eq!(
+            parse_qualified_object_name("\" v_ws \"").unwrap(),
+            ("".into(), "".into(), " v_ws ".into())
+        );
+        assert_eq!(
+            parse_qualified_object_name("main. v_ws ").unwrap(),
+            ("".into(), "main".into(), " v_ws ".into())
+        );
+        assert_eq!(
+            parse_qualified_object_name("memory.main. v_ws ").unwrap(),
+            ("memory".into(), "main".into(), " v_ws ".into())
+        );
+
+        // Malformed / fail-closed shapes
+        for bad in [
+            "",
+            "a.b.c.d",
+            "\"unclosed",
+            "\"\"",
+            " \"v\"",
+            "\"v\" ",
+            "v.",
+            ".v",
+            "a..b",
+            "a\"b",
+        ] {
+            assert!(
+                parse_qualified_object_name(bad).is_err(),
+                "Expected PERMISSION_DENIED for malformed target '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_p0_01_extract_constant_string_literal_strict_varchar() {
+        let ok_modern = json!({
+            "class": "CONSTANT",
+            "type": "VALUE_CONSTANT",
+            "value": {"type": {"id": "VARCHAR"}, "is_null": false, "value": " v_ws "}
+        });
+        assert_eq!(
+            extract_constant_string_literal(&ok_modern).as_deref(),
+            Some(" v_ws ")
+        );
+
+        // Legacy non-VARCHAR shape MUST be rejected (return None)
+        let bad_int = json!({
+            "class": "CONSTANT",
+            "type": "VALUE_CONSTANT",
+            "value": {"type": {"id": "INTEGER"}, "is_null": false, "value": "123"}
+        });
+        assert!(extract_constant_string_literal(&bad_int).is_none());
+
+        let bad_null = json!({
+            "class": "CONSTANT",
+            "type": "VALUE_CONSTANT",
+            "value": {"type": {"id": "VARCHAR"}, "is_null": true, "value": "v"}
+        });
+        assert!(extract_constant_string_literal(&bad_null).is_none());
+    }
+
+    #[test]
+    fn test_p0_01_visited_views_tuple_dedup_prevents_dot_boundary_collision() {
+        use crate::config::EngineConfig;
+        use crate::engine::Engine;
+
+        let engine = Engine::open(EngineConfig::default()).unwrap();
+        let raw = engine.open_raw_connection().unwrap();
+        let forbidden = load_forbidden_side_effect_functions(&raw).unwrap();
+        let macros: HashMap<String, Vec<MacroEntry>> = HashMap::new();
+
+        // Two distinct views whose dot-joined string "a.b.c.d" would collide:
+        //   (db="a", sch="b.c", view="d") -> SAFE
+        //   (db="a.b", sch="c", view="d") -> SAFE
+        let two_safe = vec![
+            ViewEntry {
+                database_name: "a".into(),
+                schema_name: "b.c".into(),
+                view_name: "d".into(),
+                sql: Some("CREATE VIEW d AS SELECT 1 AS x".into()),
+                is_internal: false,
+            },
+            ViewEntry {
+                database_name: "a.b".into(),
+                schema_name: "c".into(),
+                view_name: "d".into(),
+                sql: Some("CREATE VIEW d AS SELECT 2 AS x".into()),
+                is_internal: false,
+            },
+        ];
+        let refs = vec![
+            ("a".into(), "b.c".into(), "d".into()),
+            ("a.b".into(), "c".into(), "d".into()),
+        ];
+        let mut visited_views: HashSet<(String, String, String)> = HashSet::new();
+        let mut visited_macros: HashSet<String> = HashSet::new();
+        verify_referenced_views_recursive(
+            &raw,
+            &refs,
+            &forbidden,
+            &two_safe,
+            &macros,
+            &mut visited_views,
+            &mut visited_macros,
+            0,
+        )
+        .unwrap();
+        // Both distinct component tuples MUST be visited once each!
+        assert_eq!(visited_views.len(), 2);
+        assert!(visited_views.contains(&("a".into(), "b.c".into(), "d".into())));
+        assert!(visited_views.contains(&("a.b".into(), "c".into(), "d".into())));
+
+        // Now make the SECOND colliding-dot entry unsafe (`nextval`) -> MUST NOT be skipped!
+        let second_unsafe = vec![
+            two_safe[0].clone(),
+            ViewEntry {
+                database_name: "a.b".into(),
+                schema_name: "c".into(),
+                view_name: "d".into(),
+                sql: Some("CREATE VIEW d AS SELECT nextval('seq') AS x".into()),
+                is_internal: false,
+            },
+        ];
+        let mut visited_views2: HashSet<(String, String, String)> = HashSet::new();
+        let mut visited_macros2: HashSet<String> = HashSet::new();
+        let err = verify_referenced_views_recursive(
+            &raw,
+            &refs,
+            &forbidden,
+            &second_unsafe,
+            &macros,
+            &mut visited_views2,
+            &mut visited_macros2,
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("PERMISSION_DENIED:"),
+            "Colliding-dot second view MUST be inspected and blocked, got: {err}"
+        );
     }
 }

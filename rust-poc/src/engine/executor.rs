@@ -1821,8 +1821,14 @@ mod tests {
                  CREATE TABLE p0_tbl (x INT);
                  INSERT INTO p0_tbl VALUES (1);
                  CREATE VIEW v_safe AS SELECT 42 AS a;
+                 CREATE VIEW " v_ws_ok " AS SELECT 7 AS y;
                  CREATE VIEW v_inner_seq AS SELECT nextval('p0_seq') AS n;
                  CREATE VIEW v_outer_seq AS SELECT n + 1 AS m FROM v_inner_seq;
+                 CREATE VIEW " v_ws_seq " AS SELECT nextval('p0_seq') AS n;
+                 ATTACH ':memory:' AS amb_cat;
+                 CREATE SCHEMA memory.amb_cat;
+                 CREATE VIEW amb_cat.main.v_amb AS SELECT 1 AS ok;
+                 CREATE VIEW memory.amb_cat.v_amb AS SELECT nextval('p0_seq') AS bad;
                  CREATE VIEW v_hidden_query_tf AS SELECT * FROM query('SELECT nextval(''p0_seq'') AS n');
                  CREATE VIEW v_sleep_rebind AS SELECT * FROM range(CASE WHEN sleep_ms(100) IS NULL THEN 1 ELSE 1 END);
                  CREATE MACRO bad_seq_macro() AS nextval('p0_seq');
@@ -1855,6 +1861,8 @@ mod tests {
             "SELECT * FROM v_outer_seq",
             "SELECT * FROM memory.v_outer_seq",
             "SELECT * FROM main.v_outer_seq",
+            "SELECT * FROM \" v_ws_seq \"",
+            "SELECT * FROM amb_cat.v_amb",
             "SELECT * FROM v_hidden_query_tf",
             "SELECT * FROM duckdb_logs",
             "SELECT * FROM system.duckdb_logs",
@@ -1863,6 +1871,10 @@ mod tests {
             "SELECT * FROM histogram_values('p0_tbl', 'x')",
             "PRAGMA table_info('v_outer_seq')",
             "PRAGMA table_info('memory.v_outer_seq')",
+            "PRAGMA table_info(' v_ws_seq ')",
+            "PRAGMA table_info('\" v_ws_seq \"')",
+            "PRAGMA table_info('main. v_ws_seq ')",
+            "PRAGMA table_info('amb_cat.v_amb')",
             "PRAGMA storage_info('v_outer_seq')",
             "PRAGMA table_info('v_hidden_query_tf')",
             "PRAGMA table_info('v_sleep_rebind')",
@@ -1870,6 +1882,11 @@ mod tests {
             "PRAGMA table_info('system.duckdb_logs')",
             "SELECT * FROM pragma_table_info('v_outer_seq')",
             "SELECT * FROM pragma_table_info('memory.v_outer_seq')",
+            "SELECT * FROM pragma_table_info(' v_ws_seq ')",
+            "SELECT * FROM pragma_table_info('\" v_ws_seq \"')",
+            "SELECT * FROM pragma_table_info('main. v_ws_seq ')",
+            "SELECT * FROM pragma_table_info('memory. v_ws_seq ')",
+            "SELECT * FROM pragma_table_info('amb_cat.v_amb')",
             "SELECT * FROM pragma_storage_info('v_outer_seq')",
             "SELECT * FROM pragma_table_info('v_hidden_query_tf')",
             "SELECT * FROM pragma_table_info('v_sleep_rebind')",
@@ -1979,6 +1996,24 @@ mod tests {
             );
         }
         assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 0, 0));
+
+        // Entry: `CommandGetTables(include_schema=true)` via `schema::introspect_table_schema`
+        // MUST reject unsafe views (including whitespace-named views) BEFORE Binder while allowing safe views!
+        {
+            let raw = engine.open_raw_connection().unwrap();
+            assert!(
+                crate::engine::schema::introspect_table_schema(&raw, "main", "v_outer_seq").is_err(),
+                "introspect_table_schema MUST reject unsafe v_outer_seq"
+            );
+            assert!(
+                crate::engine::schema::introspect_table_schema(&raw, "main", " v_ws_seq ").is_err(),
+                "introspect_table_schema MUST reject unsafe whitespace-named view"
+            );
+            let ok_schema =
+                crate::engine::schema::introspect_table_schema(&raw, "main", " v_ws_ok ").unwrap();
+            assert_eq!(ok_schema.fields().len(), 1);
+            assert_eq!(ok_schema.field(0).name(), "y");
+        }
 
         // Note: `tid` remained completely un-aborted because all pre-bind rejections happened BEFORE binder!
         // Valid Prepare + DoGet inside the SAME restricted READ ONLY transaction:
@@ -2140,7 +2175,8 @@ mod tests {
                 "CREATE SEQUENCE kernel_seq START 1;
                  CREATE TABLE t_pos (id INT);
                  CREATE VIEW v_k_seq AS SELECT nextval('kernel_seq') AS n;
-                 CREATE VIEW v_pos AS SELECT 10 AS x;",
+                 CREATE VIEW v_pos AS SELECT 10 AS x;
+                 CREATE VIEW " v_ws_ok " AS SELECT 77 AS y;",
             )
             .unwrap();
         }
@@ -2173,6 +2209,7 @@ mod tests {
             "SELECT * FROM duckdb_columns()",
             "SELECT * FROM duckdb_columns",
             "SELECT * FROM information_schema.columns",
+            "SELECT * FROM pg_catalog.pg_attribute",
             "PRAGMA show_tables_expanded",
         ] {
             assert!(
@@ -2191,23 +2228,29 @@ mod tests {
             conn.execute_batch("DROP VIEW v_k_seq;").unwrap();
         }
 
-        // Valid restricted queries (including 2-part catalog shorthand `memory.v_pos`, safe volatile
-        // random()/uuid(), EXPLAIN, PRAGMA version, PRAGMA table_info, pragma_table_info,
-        // safe internal catalog views including information_schema.columns & duckdb_columns(),
-        // allowlisted constant-arg range(1, 4))
+        // Valid restricted queries (including 2-part catalog shorthand `memory.v_pos`, boundary-whitespace
+        // safe view `" v_ws_ok "`, safe volatile random()/uuid(), EXPLAIN, PRAGMA version, PRAGMA table_info,
+        // pragma_table_info, ALL 5 column-catalog entries, allowlisted constant-arg range(1, 4))
         for ok_sql in [
             "SELECT 1 AS a",
             "SELECT * FROM v_pos",
             "SELECT * FROM memory.v_pos",
+            "SELECT * FROM \" v_ws_ok \"",
             "EXPLAIN SELECT * FROM v_pos",
             "PRAGMA version",
             "PRAGMA table_info('v_pos')",
             "PRAGMA table_info('memory.v_pos')",
+            "PRAGMA table_info(' v_ws_ok ')",
+            "PRAGMA table_info('\" v_ws_ok \"')",
             "SELECT * FROM pragma_table_info('v_pos')",
             "SELECT * FROM pragma_table_info('memory.v_pos')",
+            "SELECT * FROM pragma_table_info(' v_ws_ok ')",
+            "SELECT * FROM pragma_table_info('\" v_ws_ok \"')",
             "SELECT * FROM information_schema.tables",
             "SELECT * FROM information_schema.columns",
             "SELECT * FROM duckdb_columns()",
+            "SELECT * FROM duckdb_columns",
+            "SELECT * FROM pg_catalog.pg_attribute",
             "SELECT * FROM duckdb_views",
             "PRAGMA show_tables_expanded",
             "SELECT * FROM pg_tables",

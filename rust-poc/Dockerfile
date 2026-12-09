@@ -23,6 +23,9 @@ RUN touch src/main.rs && \
 # ---- Stage 2: Runtime ----
 FROM debian:bookworm-slim
 
+ARG GIT_REVISION="unknown"
+LABEL org.opencontainers.image.revision="${GIT_REVISION}"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl bash unzip \
     && rm -rf /var/lib/apt/lists/*

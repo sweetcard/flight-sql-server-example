@@ -1853,21 +1853,33 @@ mod tests {
             "EXPLAIN SELECT * FROM v_outer_seq",
             "SELECT nextval('p0_seq')",
             "SELECT * FROM v_outer_seq",
+            "SELECT * FROM memory.v_outer_seq",
+            "SELECT * FROM main.v_outer_seq",
             "SELECT * FROM v_hidden_query_tf",
             "SELECT * FROM duckdb_logs",
+            "SELECT * FROM system.duckdb_logs",
             "SELECT * FROM system.main.duckdb_logs",
             "SELECT assert_true(true)",
             "SELECT * FROM histogram_values('p0_tbl', 'x')",
             "PRAGMA table_info('v_outer_seq')",
+            "PRAGMA table_info('memory.v_outer_seq')",
             "PRAGMA storage_info('v_outer_seq')",
             "PRAGMA table_info('v_hidden_query_tf')",
             "PRAGMA table_info('v_sleep_rebind')",
             "PRAGMA table_info('duckdb_logs')",
+            "PRAGMA table_info('system.duckdb_logs')",
             "SELECT * FROM pragma_table_info('v_outer_seq')",
+            "SELECT * FROM pragma_table_info('memory.v_outer_seq')",
             "SELECT * FROM pragma_storage_info('v_outer_seq')",
             "SELECT * FROM pragma_table_info('v_hidden_query_tf')",
             "SELECT * FROM pragma_table_info('v_sleep_rebind')",
             "SELECT * FROM pragma_table_info('duckdb_logs')",
+            "SELECT * FROM pragma_table_info('system.duckdb_logs')",
+            "SELECT * FROM duckdb_columns()",
+            "SELECT * FROM duckdb_columns",
+            "SELECT * FROM information_schema.columns",
+            "SELECT * FROM pg_catalog.pg_attribute",
+            "PRAGMA show_tables_expanded",
             "WITH c AS (SELECT * FROM v_outer_seq) SELECT * FROM c",
             "SELECT bad_seq_macro()",
             "SELECT bad_log_macro()",
@@ -2154,21 +2166,50 @@ mod tests {
 
         let metrics = MetricsState::new().metrics;
         let gate = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
-        let executor = Arc::new(Executor::new(engine, gate, metrics, None, None));
+        let executor = Arc::new(Executor::new(engine.clone(), gate, metrics, None, None));
 
-        // Valid restricted queries (including safe volatile random()/uuid(), EXPLAIN, PRAGMA version,
-        // PRAGMA table_info('v_pos'), pragma_table_info('v_pos'), safe internal catalog views,
+        // While unsafe user view `v_k_seq` exists, column-catalog scans MUST fail closed BEFORE Binder!
+        for col_sql in [
+            "SELECT * FROM duckdb_columns()",
+            "SELECT * FROM duckdb_columns",
+            "SELECT * FROM information_schema.columns",
+            "PRAGMA show_tables_expanded",
+        ] {
+            assert!(
+                executor
+                    .execute_stream(col_sql, ConnTarget::Pooled, &[], "user", None)
+                    .await
+                    .is_err(),
+                "Column catalog scan MUST reject while unsafe user view v_k_seq exists: {col_sql}"
+            );
+        }
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0, 0));
+
+        // Drop `v_k_seq` so all user views in the catalog are authorized; column-catalog scans now succeed!
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch("DROP VIEW v_k_seq;").unwrap();
+        }
+
+        // Valid restricted queries (including 2-part catalog shorthand `memory.v_pos`, safe volatile
+        // random()/uuid(), EXPLAIN, PRAGMA version, PRAGMA table_info, pragma_table_info,
+        // safe internal catalog views including information_schema.columns & duckdb_columns(),
         // allowlisted constant-arg range(1, 4))
         for ok_sql in [
             "SELECT 1 AS a",
             "SELECT * FROM v_pos",
+            "SELECT * FROM memory.v_pos",
             "EXPLAIN SELECT * FROM v_pos",
             "PRAGMA version",
             "PRAGMA table_info('v_pos')",
+            "PRAGMA table_info('memory.v_pos')",
             "SELECT * FROM pragma_table_info('v_pos')",
+            "SELECT * FROM pragma_table_info('memory.v_pos')",
             "SELECT * FROM information_schema.tables",
             "SELECT * FROM information_schema.columns",
+            "SELECT * FROM duckdb_columns()",
             "SELECT * FROM duckdb_views",
+            "PRAGMA show_tables_expanded",
             "SELECT * FROM pg_tables",
             "SELECT * FROM range(1, 4)",
             "SELECT random() AS r, uuid() AS u",

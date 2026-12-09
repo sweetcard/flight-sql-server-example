@@ -9,8 +9,7 @@ use arrow_schema::{DataType, Field, Schema};
 use crate::engine::classify::{
     c_stmt_type_is_query, c_stmt_type_is_strictly_readonly, SqlClassification, StatementKind,
 };
-#[cfg(test)]
-use crate::engine::readonly_exec::prepare_and_verify_readonly;
+use crate::engine::readonly_exec::{prepare_and_verify_readonly, ReadOnlyTxnRollbackGuard};
 use crate::engine::{quote_ident, RawConn};
 
 /// Result of zero-side-effect C API statement introspection.
@@ -359,7 +358,9 @@ pub fn introspect_table_schema(
 
     let sql = format!("SELECT * FROM {qualified} LIMIT 0");
     let cls = crate::engine::classify::classify_sql(&sql);
-    let info = introspect_prepared_schemas(raw_conn, &sql, &cls, true)?;
+    let _ro_txn = ReadOnlyTxnRollbackGuard::begin(raw_conn)?;
+    let verified = prepare_and_verify_readonly(raw_conn, &sql, &cls, None)?;
+    let info = verified.introspect_schemas()?;
     Ok(info.dataset_schema)
 }
 

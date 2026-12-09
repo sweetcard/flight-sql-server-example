@@ -537,7 +537,7 @@ pub fn prepare_and_verify_readonly<'a>(
         })?;
         // P0-01: `PRAGMA table_info('v')` / `PRAGMA storage_info('v')` call `FORCE_REBIND` on
         // target views during result fetch (`pragma_table_info.cpp:251-287`). Authorize the target
-        // object (including internal views!) recursively BEFORE entering DuckDB's binder!
+        // object (including internal views & catalog/schema 2-part shorthand!) BEFORE Binder!
         if matches!(parsed_pragma.name.as_str(), "TABLE_INFO" | "STORAGE_INFO") {
             let target = parsed_pragma.target_arg.ok_or_else(|| {
                 format!(
@@ -546,6 +546,10 @@ pub fn prepare_and_verify_readonly<'a>(
                 )
             })?;
             verify_target_object_no_side_effects(raw, &target)?;
+        } else if parsed_pragma.name == "SHOW_TABLES_EXPANDED" {
+            // `PRAGMA show_tables_expanded` enumerates view column definitions; authorize all
+            // non-internal views in the frozen snapshot BEFORE entering DuckDB's binder.
+            verify_all_user_views_no_side_effects(raw)?;
         }
         true
     } else if first_kw == "EXPLAIN" {
@@ -906,6 +910,7 @@ struct ViewEntry {
     view_name: String,
     /// `None` if DuckDB's `duckdb_views()` reports NULL SQL -> fail closed if referenced!
     sql: Option<String>,
+    is_internal: bool,
 }
 
 #[derive(Clone)]
@@ -963,6 +968,42 @@ fn verify_target_object_no_side_effects(raw: &RawConn, raw_target: &str) -> Resu
     )
 }
 
+/// Authorize EVERY non-internal user view in the current frozen snapshot BEFORE entering
+/// DuckDB's binder (used when column-catalog scans such as `duckdb_columns()`,
+/// `information_schema.columns`, `pg_catalog.pg_attribute`, or `PRAGMA show_tables_expanded`
+/// may invoke `ViewColumnHelper -> entry.BindView(context)` on cold/unbound user views).
+fn verify_all_user_views_no_side_effects(raw: &RawConn) -> Result<(), String> {
+    let forbidden_fns = load_forbidden_side_effect_functions(raw)?;
+    let views = load_all_views(raw)?;
+    let macros = load_all_macros(raw)?;
+
+    let user_view_refs: Vec<(String, String, String)> = views
+        .iter()
+        .filter(|v| !v.is_internal)
+        .map(|v| {
+            (
+                v.database_name.clone(),
+                v.schema_name.clone(),
+                v.view_name.clone(),
+            )
+        })
+        .collect();
+
+    let mut visited_views: HashSet<String> = HashSet::new();
+    let mut visited_macros: HashSet<String> = HashSet::new();
+
+    verify_referenced_views_recursive(
+        raw,
+        &user_view_refs,
+        &forbidden_fns,
+        &views,
+        &macros,
+        &mut visited_views,
+        &mut visited_macros,
+        0,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_select_sql_recursive(
     raw: &RawConn,
@@ -1003,6 +1044,7 @@ fn inspect_select_sql_recursive(
         &parsed,
         &empty_ctes,
         forbidden_fns,
+        views,
         macros,
         &mut referenced_tables,
         &mut referenced_fns,
@@ -1066,11 +1108,26 @@ fn verify_referenced_views_recursive(
             if v.view_name.to_ascii_lowercase() != tbl_lc {
                 continue;
             }
-            if !sch_lc.is_empty() && v.schema_name.to_ascii_lowercase() != sch_lc {
-                continue;
-            }
-            if !cat_lc.is_empty() && v.database_name.to_ascii_lowercase() != cat_lc {
-                continue;
+            // Match DuckDB's exact 1-part / 2-part / 3-part name resolution rules
+            // (`qualified_name.hpp:78-89`, `bind_basetableref.cpp:181-186`, `pragma_table_info.cpp:170-181`):
+            // - 1-part (`cat=="" && sch==""`): match any catalog/schema with this view name.
+            // - 2-part (`cat=="" && !sch.is_empty()`): single qualifier in DuckDB can resolve to
+            //   EITHER a schema (`v.schema_name == sch_lc`) OR a catalog shorthand (`v.database_name == sch_lc`,
+            //   e.g. `system.duckdb_logs` -> `system.main.duckdb_logs` or `memory.v_outer_seq`!).
+            // - 3-part (`!cat.is_empty() && !sch.is_empty()`): match both catalog and schema.
+            if !cat_lc.is_empty() {
+                if v.database_name.to_ascii_lowercase() != cat_lc {
+                    continue;
+                }
+                if !sch_lc.is_empty() && v.schema_name.to_ascii_lowercase() != sch_lc {
+                    continue;
+                }
+            } else if !sch_lc.is_empty() {
+                let matches_schema = v.schema_name.to_ascii_lowercase() == sch_lc;
+                let matches_catalog = v.database_name.to_ascii_lowercase() == sch_lc;
+                if !matches_schema && !matches_catalog {
+                    continue;
+                }
             }
             let key = format!(
                 "{}.{}.{}",
@@ -1108,10 +1165,12 @@ fn verify_referenced_views_recursive(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_ast_value(
     val: &serde_json::Value,
     active_ctes: &HashSet<String>,
     forbidden_fns: &HashSet<String>,
+    views: &[ViewEntry],
     macros: &HashMap<String, Vec<MacroEntry>>,
     referenced_tables: &mut Vec<(String, String, String)>,
     referenced_fns: &mut Vec<String>,
@@ -1123,6 +1182,7 @@ fn walk_ast_value(
                     item,
                     active_ctes,
                     forbidden_fns,
+                    views,
                     macros,
                     referenced_tables,
                     referenced_fns,
@@ -1140,7 +1200,7 @@ fn walk_ast_value(
             //    functions, ZERO subqueries, ZERO runtime parameters (`?`/`$1`), eliminating both
             //    bind-time `EvaluateScalar` and execute-time table-function parameter re-binding!
             if map.get("type").and_then(|v| v.as_str()) == Some("TABLE_FUNCTION") {
-                verify_table_function_node(map, macros, referenced_tables, referenced_fns)?;
+                verify_table_function_node(map, views, macros, referenced_tables, referenced_fns)?;
             }
 
             // Check function calls (scalar, aggregate, window, table functions)
@@ -1199,6 +1259,7 @@ fn walk_ast_value(
                             entry,
                             &extended,
                             forbidden_fns,
+                            views,
                             macros,
                             referenced_tables,
                             referenced_fns,
@@ -1220,6 +1281,7 @@ fn walk_ast_value(
                     v,
                     child_ctes,
                     forbidden_fns,
+                    views,
                     macros,
                     referenced_tables,
                     referenced_fns,
@@ -1234,6 +1296,7 @@ fn walk_ast_value(
 /// Strictly authorize a `TABLE_FUNCTION` AST node BEFORE DuckDB's binder is invoked.
 fn verify_table_function_node(
     tf_map: &serde_json::Map<String, serde_json::Value>,
+    views: &[ViewEntry],
     macros: &HashMap<String, Vec<MacroEntry>>,
     referenced_tables: &mut Vec<(String, String, String)>,
     referenced_fns: &mut Vec<String>,
@@ -1329,6 +1392,20 @@ fn verify_table_function_node(
         })?;
         let qualified = parse_qualified_object_name(&target_str)?;
         referenced_tables.push(qualified);
+    } else if matches!(lc.as_str(), "duckdb_columns" | "pragma_show_tables_expanded") {
+        // P0-01: `duckdb_columns()` (and views wrapping it such as `information_schema.columns`,
+        // `duckdb_columns`, `pg_catalog.pg_attribute`) invokes `ViewColumnHelper -> entry.BindView(context)`
+        // on cold/unbound user views (`duckdb_columns.cpp:183-198,245-253`). Register EVERY
+        // non-internal view in the frozen snapshot for pre-bind recursive authorization!
+        for v in views {
+            if !v.is_internal {
+                referenced_tables.push((
+                    v.database_name.clone(),
+                    v.schema_name.clone(),
+                    v.view_name.clone(),
+                ));
+            }
+        }
     }
 
     Ok(())
@@ -1386,7 +1463,12 @@ fn extract_constant_string_literal(expr: &serde_json::Value) -> Option<String> {
     }
     // Legacy storage compatibility shape: {"value": {"type": {"id": "VARCHAR"}, "is_null": false, "value": "..."}}
     if let Some(val_obj) = obj.get("value").and_then(|v| v.as_object()) {
-        if !val_obj.get("is_null").and_then(|v| v.as_bool()).unwrap_or(true) {
+        let is_varchar = val_obj
+            .get("type")
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str())
+            == Some("VARCHAR");
+        if is_varchar && !val_obj.get("is_null").and_then(|v| v.as_bool()).unwrap_or(true) {
             if let Some(s) = val_obj.get("value").and_then(|v| v.as_str()) {
                 return Some(s.to_string());
             }
@@ -1599,20 +1681,25 @@ fn load_forbidden_side_effect_functions(raw: &RawConn) -> Result<HashSet<String>
 fn load_all_views(raw: &RawConn) -> Result<Vec<ViewEntry>, String> {
     let rows = query_string_rows_raw(
         raw,
-        "SELECT database_name, schema_name, view_name, sql FROM duckdb_views()",
+        "SELECT database_name, schema_name, view_name, sql, CAST(internal AS VARCHAR) FROM duckdb_views()",
         &[],
     )?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        if row.len() >= 4 {
+        if row.len() >= 5 {
             if let (Some(db), Some(sch), Some(name)) =
                 (row[0].as_ref(), row[1].as_ref(), row[2].as_ref())
             {
+                let is_internal = row[4]
+                    .as_deref()
+                    .map(|s| s.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
                 out.push(ViewEntry {
                     database_name: db.clone(),
                     schema_name: sch.clone(),
                     view_name: name.clone(),
                     sql: row[3].clone(),
+                    is_internal,
                 });
             }
         }

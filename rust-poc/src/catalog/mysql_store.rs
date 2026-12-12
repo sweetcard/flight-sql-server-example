@@ -702,21 +702,26 @@ impl CatalogStore for MysqlCatalogStore {
                 .await
                 .map_err(|e| classify_precommit_err("Start TX failed", e))?;
 
-            // Lock all target view rows via the `utf8mb4_bin` `canonical_key` unique index
-            // (exact ASCII-only case folding matching DuckDB; distinguishes accented names like
-            // `cafe` vs `café` and atomically serializes concurrent `MyView` vs `myview`, FA-P1-10).
+            // Lock all target view rows via the `utf8mb4_bin` `canonical_key` unique index,
+            // with backward-compatible fallback for rows inserted directly by external tools
+            // (`migrate_db_to_catalog.py`) with `canonical_key IS NULL` (FA-P1-10).
             let placeholders = vec!["?"; target_canonical.len()].join(",");
             let lock_sql = format!(
                 "SELECT view_name, revision, deleted \
                  FROM engine_catalog_views \
                  WHERE canonical_key IN ({placeholders}) \
-                 ORDER BY canonical_key ASC \
+                    OR (canonical_key IS NULL AND LOWER(view_name) IN ({placeholders})) \
+                 ORDER BY view_name ASC \
                  FOR UPDATE"
             );
-            let lock_params: Vec<mysql_async::Value> = target_canonical
-                .iter()
-                .map(|s| mysql_async::Value::from(s.as_str()))
-                .collect();
+            let mut lock_params: Vec<mysql_async::Value> =
+                Vec::with_capacity(target_canonical.len() * 2);
+            for s in &target_canonical {
+                lock_params.push(mysql_async::Value::from(s.as_str()));
+            }
+            for s in &target_canonical {
+                lock_params.push(mysql_async::Value::from(s.as_str()));
+            }
             let locked_rows: Vec<(String, i64, i8)> = tx
                 .exec(&lock_sql, mysql_async::Params::Positional(lock_params))
                 .await
@@ -939,6 +944,7 @@ impl CatalogStore for MysqlCatalogStore {
                                         (view_name, canonical_key, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
                                      VALUES (?, ?, ?, ?, ?, 0, ?, ?) \
                                      ON DUPLICATE KEY UPDATE \
+                                        canonical_key = COALESCE(canonical_key, VALUES(canonical_key)), \
                                         view_sql = IF(VALUES(revision) > revision, VALUES(view_sql), view_sql), \
                                         view_comment = IF(VALUES(revision) > revision, VALUES(view_comment), view_comment), \
                                         depends_on_json = IF(VALUES(revision) > revision, VALUES(depends_on_json), depends_on_json), \
@@ -1162,6 +1168,7 @@ impl CatalogStore for MysqlCatalogStore {
                                 (view_name, canonical_key, view_sql, view_comment, depends_on_json, deleted, revision, updated_by) \
                              VALUES (?, ?, '', NULL, '[]', 1, ?, ?) \
                              ON DUPLICATE KEY UPDATE \
+                                canonical_key = COALESCE(canonical_key, VALUES(canonical_key)), \
                                 view_sql = IF(VALUES(revision) > revision, '', view_sql), \
                                 deleted = IF(VALUES(revision) > revision, 1, deleted), \
                                 view_comment = IF(VALUES(revision) > revision, NULL, view_comment), \

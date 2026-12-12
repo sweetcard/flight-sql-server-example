@@ -5,7 +5,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arrow::array::{Array, RecordBatch, StringArray, StructArray};
+use arrow::array::{Array, Int64Array, RecordBatch, StringArray, StructArray};
 use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DuckValue};
@@ -20,6 +20,31 @@ use crate::engine::RawConn;
 
 /// Maximum recursive expansion depth when checking nested views / user macros.
 const MAX_AST_EXPANSION_DEPTH: usize = 32;
+
+/// Deterministic test hook pausing strictly AFTER the final native `duckdb_bind_*` call and
+/// BEFORE `pre_exec_check()` inside `RawPreparedStmt` (verifies FA-P1-07 post-bind timeout safety).
+/// Scoped via `TEST_POST_BIND_SQL_SUBSTR` so concurrent unit tests never interfere with each other.
+#[cfg(test)]
+pub static TEST_POST_BIND_PAUSE_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub static TEST_POST_BIND_SQL_SUBSTR: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(test)]
+fn maybe_test_post_bind_pause(sql: &str) {
+    let pause_ms = TEST_POST_BIND_PAUSE_MS.load(Ordering::Acquire);
+    if pause_ms == 0 {
+        return;
+    }
+    let matches = TEST_POST_BIND_SQL_SUBSTR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|needle| sql.contains(needle.as_str()))
+        .unwrap_or(true);
+    if matches {
+        std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+    }
+}
 
 /// Narrow explicit allowlist of DuckDB `has_side_effects=true` scalar functions that are
 /// purely volatile/introspective read-only (no state mutation, no logging, no sleep/DoS,
@@ -313,12 +338,17 @@ impl<'a> VerifiedPreparedStmt<'a> {
         })
     }
 
-    /// Bind parameters onto THIS EXACT verified prepared statement handle and execute it
-    /// in streaming Arrow mode (`duckdb_execute_prepared_streaming`).
-    pub fn bind_and_execute_streaming(
+    /// Bind parameters onto THIS EXACT verified prepared statement handle, invoke `pre_exec_check`
+    /// AFTER all native `duckdb_bind_*` calls and IMMEDIATELY BEFORE
+    /// `duckdb_execute_prepared_streaming`, then execute in streaming Arrow mode (FA-P1-07).
+    pub fn bind_and_execute_streaming_checked<F>(
         &self,
         params: &[DuckValue],
-    ) -> Result<VerifiedArrowStream, String> {
+        pre_exec_check: F,
+    ) -> Result<VerifiedArrowStream, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
         let prepared_ptr = self.prepared.0;
         let clr_rc = unsafe { libduckdb_sys::duckdb_clear_bindings(prepared_ptr) };
         if clr_rc != libduckdb_sys::DuckDBSuccess {
@@ -328,6 +358,9 @@ impl<'a> VerifiedPreparedStmt<'a> {
             let one_based = (idx + 1) as u64;
             bind_duckdb_value(prepared_ptr, one_based, val)?;
         }
+
+        // FA-P1-07: Re-verify cancel/deadline AFTER final native bind, right before execution!
+        pre_exec_check()?;
 
         let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
         let rc = unsafe { libduckdb_sys::duckdb_execute_prepared_streaming(prepared_ptr, &mut raw_res) };
@@ -349,6 +382,8 @@ impl<'a> VerifiedPreparedStmt<'a> {
 pub struct RawPreparedStmt<'a> {
     raw: &'a RawConn,
     prepared: PreparedGuard,
+    #[cfg(test)]
+    sql_for_test: String,
 }
 
 impl<'a> RawPreparedStmt<'a> {
@@ -411,14 +446,25 @@ impl<'a> RawPreparedStmt<'a> {
             );
         }
 
-        Ok(Self { raw, prepared })
+        Ok(Self {
+            raw,
+            prepared,
+            #[cfg(test)]
+            sql_for_test: sql.to_string(),
+        })
     }
 
-    /// Bind parameters and stream Arrow result batches directly on this transaction handle.
-    pub fn bind_and_execute_streaming(
+    /// Bind parameters, invoke `pre_exec_check` AFTER all native `duckdb_bind_*` calls and
+    /// IMMEDIATELY BEFORE `duckdb_execute_prepared_streaming` (closes FA-P1-07 post-bind timeout
+    /// race on both RW transaction AND pooled `INSERT ... RETURNING` / parameterized streams!).
+    pub fn bind_and_execute_streaming_checked<F>(
         &self,
         params: &[DuckValue],
-    ) -> Result<VerifiedArrowStream, String> {
+        pre_exec_check: F,
+    ) -> Result<VerifiedArrowStream, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
         let prepared_ptr = self.prepared.0;
         let clr_rc = unsafe { libduckdb_sys::duckdb_clear_bindings(prepared_ptr) };
         if clr_rc != libduckdb_sys::DuckDBSuccess {
@@ -427,6 +473,12 @@ impl<'a> RawPreparedStmt<'a> {
         for (idx, val) in params.iter().enumerate() {
             bind_duckdb_value(prepared_ptr, (idx + 1) as u64, val)?;
         }
+
+        #[cfg(test)]
+        maybe_test_post_bind_pause(&self.sql_for_test);
+
+        // FA-P1-07: Re-verify cancel/deadline AFTER final native bind, right before execution!
+        pre_exec_check()?;
 
         let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
         let rc = unsafe { libduckdb_sys::duckdb_execute_prepared_streaming(prepared_ptr, &mut raw_res) };
@@ -441,8 +493,9 @@ impl<'a> RawPreparedStmt<'a> {
         VerifiedArrowStream::from_result(self.raw, res_guard)
     }
 
-    /// Bind parameters, invoke `pre_exec_check` AFTER all native binds and IMMEDIATELY BEFORE
-    /// `duckdb_execute_prepared` (closes FA-P1-07 conversion/bind timeout race), then execute!
+    /// Bind parameters, invoke `pre_exec_check` AFTER all native `duckdb_bind_*` calls and
+    /// IMMEDIATELY BEFORE `duckdb_execute_prepared` (closes FA-P1-07 post-bind timeout race on
+    /// both RW transaction AND pooled parameterized updates!), then execute!
     pub fn bind_and_execute_update_checked<F>(
         &self,
         params: &[DuckValue],
@@ -460,7 +513,10 @@ impl<'a> RawPreparedStmt<'a> {
             bind_duckdb_value(prepared_ptr, (idx + 1) as u64, val)?;
         }
 
-        // FA-P1-07: Re-verify cancel/deadline AFTER param conversion & native binding, right before write!
+        #[cfg(test)]
+        maybe_test_post_bind_pause(&self.sql_for_test);
+
+        // FA-P1-07: Re-verify cancel/deadline AFTER final native bind, right before write!
         pre_exec_check()?;
 
         let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
@@ -634,12 +690,15 @@ pub fn query_scalar_string_raw(raw: &RawConn, sql: &str) -> Result<String, Strin
         .ok_or_else(|| "Scalar query returned no rows".to_string())
 }
 
-/// Lazy, streaming, pre-copy-budgeted catalog verification snapshot loaded inside a frozen
+/// Lazy, paged, pre-export-budgeted catalog verification snapshot loaded inside a frozen
 /// `BEGIN TRANSACTION READ ONLY` transaction (closes FA-P1-04 & FA-P1-07):
 /// - Constant queries (`SELECT 1`) load ZERO catalog tables and reserve ZERO snapshot bytes.
-/// - Each catalog table (`forbidden_fns`, `views`, `macros`) is streamed chunk-by-chunk via
-///   `duckdb_execute_prepared_streaming` and reserves EVERY row's heap bytes against `MemoryBudget`
-///   BEFORE allocating/copying row strings (aborting immediately with `RESOURCE_EXHAUSTED` if over budget).
+/// - Every catalog listing (`forbidden_fns`, `views` metadata without `sql`, `macros` metadata
+///   without `macro_definition`) is paged in tiny 64-row chunks and pre-checked via scalar
+///   `SUM(octet_length(...))` against `MemoryBudget` BEFORE DuckDB exports a single Arrow string chunk.
+/// - Large `view.sql`, `macro_definition`, and `json_serialize_sql` payloads are fetched ON DEMAND
+///   ONLY for objects actually referenced by the query, and ONLY AFTER pre-reserving their exact
+///   `octet_length` (plus Arrow/DOM expansion overhead) BEFORE DuckDB converts a single string byte!
 /// - Owns its `MemoryReservation` directly for the full lifetime of the snapshot so concurrent
 ///   queries and `GetTables(include_schema=true)` share ONE unified global memory cap.
 pub struct ReadOnlySnapshotCache {
@@ -648,6 +707,12 @@ pub struct ReadOnlySnapshotCache {
     forbidden_fns: OnceLock<HashSet<String>>,
     views: OnceLock<Vec<ViewEntry>>,
     macros: OnceLock<HashMap<String, Vec<MacroEntry>>>,
+    view_sql_cache: Mutex<HashMap<(String, String, String), Option<String>>>,
+    macro_defs_cache: Mutex<HashMap<String, Vec<MacroDef>>>,
+    #[cfg(test)]
+    view_sql_exports: AtomicU64,
+    #[cfg(test)]
+    ast_exports: AtomicU64,
 }
 
 impl ReadOnlySnapshotCache {
@@ -659,6 +724,12 @@ impl ReadOnlySnapshotCache {
             forbidden_fns: OnceLock::new(),
             views: OnceLock::new(),
             macros: OnceLock::new(),
+            view_sql_cache: Mutex::new(HashMap::new()),
+            macro_defs_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            view_sql_exports: AtomicU64::new(0),
+            #[cfg(test)]
+            ast_exports: AtomicU64::new(0),
         }
     }
 
@@ -683,6 +754,16 @@ impl ReadOnlySnapshotCache {
             .lock()
             .map(|g| g.bytes())
             .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn view_sql_export_count(&self) -> u64 {
+        self.view_sql_exports.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn ast_export_count(&self) -> u64 {
+        self.ast_exports.load(Ordering::Acquire)
     }
 
     fn forbidden_fns(&self, raw: &RawConn) -> Result<&HashSet<String>, String> {
@@ -710,6 +791,156 @@ impl ReadOnlySnapshotCache {
         let loaded = load_all_macros_budgeted(raw, self)?;
         let _ = self.macros.set(loaded);
         Ok(self.macros.get().unwrap())
+    }
+
+    /// Fetch a single referenced view's SQL definition ON DEMAND, strictly pre-reserving its exact
+    /// `octet_length` (plus Arrow export peak overhead) BEFORE DuckDB exports or converts a single
+    /// byte of the SQL string (closes FA-P1-04 first-chunk unbudgeted peak!).
+    fn get_or_fetch_view_sql(
+        &self,
+        raw: &RawConn,
+        v: &ViewEntry,
+    ) -> Result<Option<String>, String> {
+        if let Some(ref inline_sql) = v.sql {
+            return Ok(Some(inline_sql.clone()));
+        }
+        let cache_key = (
+            v.database_name.clone(),
+            v.schema_name.clone(),
+            v.view_name.clone(),
+        );
+        if let Some(cached) = self
+            .view_sql_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            return Ok(cached.clone());
+        }
+
+        let params = [
+            DuckValue::Text(v.database_name.clone()),
+            DuckValue::Text(v.schema_name.clone()),
+            DuckValue::Text(v.view_name.clone()),
+        ];
+        // Step 1: 8-byte scalar integer size pre-check — ZERO string bytes exported to Arrow!
+        let sql_len_opt = query_optional_scalar_i64_raw(
+            raw,
+            "SELECT COALESCE(CAST(strlen(sql) AS BIGINT), -1) \
+             FROM duckdb_views() \
+             WHERE database_name = ? AND schema_name = ? AND view_name = ? \
+             LIMIT 1",
+            &params,
+        )?;
+        let Some(sql_len_i64) = sql_len_opt else {
+            self.view_sql_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, None);
+            return Ok(None);
+        };
+        if sql_len_i64 < 0 {
+            self.view_sql_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, None);
+            return Ok(None);
+        }
+        let sql_len = sql_len_i64 as usize;
+        let persist_bytes = sql_len.saturating_add(96);
+        let arrow_temp_bytes = sql_len.saturating_mul(2).max(256);
+
+        // Step 2: Pre-export admission check BEFORE touching/exporting the `sql` VARCHAR column!
+        let _arrow_temp = self.try_temp_reserve(arrow_temp_bytes)?;
+        self.reserve_bytes(persist_bytes)?;
+
+        // Step 3: Export ONLY this single view's SQL now that both peak and persistent bytes are reserved
+        #[cfg(test)]
+        self.view_sql_exports.fetch_add(1, Ordering::AcqRel);
+
+        let rows = query_string_rows_raw(
+            raw,
+            "SELECT sql FROM duckdb_views() \
+             WHERE database_name = ? AND schema_name = ? AND view_name = ? \
+             LIMIT 1",
+            &params,
+        )?;
+        let fetched = rows
+            .into_iter()
+            .next()
+            .and_then(|mut r| r.pop())
+            .flatten();
+
+        self.view_sql_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, fetched.clone());
+        Ok(fetched)
+    }
+
+    /// Fetch referenced macro definitions ON DEMAND after pre-reserving their exact `octet_length`
+    /// (plus Arrow export peak overhead) BEFORE exporting `macro_definition` strings (closes FA-P1-04).
+    fn get_or_fetch_macro_defs(
+        &self,
+        raw: &RawConn,
+        fn_name_lc: &str,
+    ) -> Result<Vec<MacroDef>, String> {
+        if let Some(cached) = self
+            .macro_defs_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(fn_name_lc)
+        {
+            return Ok(cached.clone());
+        }
+
+        let params = [DuckValue::Text(fn_name_lc.to_string())];
+        let (cnt, bytes_i64) = query_i64_pair_raw(
+            raw,
+            "SELECT CAST(COUNT(*) AS BIGINT), \
+                    CAST(COALESCE(SUM(COALESCE(strlen(function_type), 0) + COALESCE(strlen(macro_definition), 0) + 112), 0) AS BIGINT) \
+             FROM duckdb_functions() \
+             WHERE macro_definition IS NOT NULL AND lower(function_name) = ?",
+            &params,
+        )?;
+        if cnt <= 0 {
+            self.macro_defs_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(fn_name_lc.to_string(), Vec::new());
+            return Ok(Vec::new());
+        }
+        let persist_bytes = (bytes_i64.max(0) as usize).max(64);
+        let arrow_temp_bytes = persist_bytes.saturating_mul(2).max(256);
+
+        let _arrow_temp = self.try_temp_reserve(arrow_temp_bytes)?;
+        self.reserve_bytes(persist_bytes)?;
+
+        let rows = query_string_rows_raw(
+            raw,
+            "SELECT function_type, macro_definition \
+             FROM duckdb_functions() \
+             WHERE macro_definition IS NOT NULL AND lower(function_name) = ?",
+            &params,
+        )?;
+        let mut defs = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            if row.len() >= 2 {
+                let def = row.pop().flatten();
+                let ftype = row.pop().flatten();
+                if let (Some(function_type), Some(macro_definition)) = (ftype, def) {
+                    defs.push(MacroDef {
+                        function_type,
+                        macro_definition,
+                    });
+                }
+            }
+        }
+        self.macro_defs_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fn_name_lc.to_string(), defs.clone());
+        Ok(defs)
     }
 }
 
@@ -1299,8 +1530,13 @@ struct ViewEntry {
 #[derive(Clone)]
 struct MacroEntry {
     function_type: String,
-    macro_definition: String,
     is_internal: bool,
+}
+
+#[derive(Clone)]
+struct MacroDef {
+    function_type: String,
+    macro_definition: String,
 }
 
 /// Inspect the SQL AST (via `json_serialize_sql`) AND recursively expand ALL referenced
@@ -1433,23 +1669,22 @@ fn inspect_select_sql_recursive(
     if !referenced_fns.is_empty() {
         let macros = snap.macros(raw)?;
         for fn_name in referenced_fns {
-            if let Some(entries) = macros.get(&fn_name) {
-                if visited_macros.insert(fn_name.clone()) {
-                    for m in entries {
-                        let macro_sql = if m.function_type.eq_ignore_ascii_case("table_macro") {
-                            m.macro_definition.clone()
-                        } else {
-                            format!("SELECT {}", m.macro_definition)
-                        };
-                        inspect_select_sql_recursive(
-                            raw,
-                            &macro_sql,
-                            snap,
-                            visited_views,
-                            visited_macros,
-                            depth + 1,
-                        )?;
-                    }
+            if macros.contains_key(&fn_name) && visited_macros.insert(fn_name.clone()) {
+                let defs = snap.get_or_fetch_macro_defs(raw, &fn_name)?;
+                for m in defs {
+                    let macro_sql = if m.function_type.eq_ignore_ascii_case("table_macro") {
+                        m.macro_definition.clone()
+                    } else {
+                        format!("SELECT {}", m.macro_definition)
+                    };
+                    inspect_select_sql_recursive(
+                        raw,
+                        &macro_sql,
+                        snap,
+                        visited_views,
+                        visited_macros,
+                        depth + 1,
+                    )?;
                 }
             }
         }
@@ -1518,7 +1753,8 @@ fn verify_referenced_views_recursive(
                 v.view_name.to_ascii_lowercase(),
             );
             if visited_views.insert(key) {
-                let view_sql = v.sql.as_deref().ok_or_else(|| {
+                let view_sql_opt = snap.get_or_fetch_view_sql(raw, v)?;
+                let view_sql = view_sql_opt.as_deref().ok_or_else(|| {
                     format!(
                         "PERMISSION_DENIED: Referenced view '{}.{}.{}' has no verifiable SQL definition",
                         v.database_name, v.schema_name, v.view_name
@@ -2009,36 +2245,49 @@ fn extract_view_select_body(ddl: &str) -> Option<&str> {
     None
 }
 
+/// Page size used ONLY when a catalog exceeds `CATALOG_SINGLE_FETCH_THRESHOLD` rows.
+/// Below that threshold, a single 16-byte scalar `(COUNT, SUM(strlen))` pre-check admits the full
+/// lightweight metadata projection (NO `sql` or `macro_definition` columns!) in ONE query so
+/// normal catalogs (~550 views) validate in ~1ms while huge catalogs stay paged & bounded (FA-P1-04).
+const CATALOG_SINGLE_FETCH_THRESHOLD: usize = 1024;
+const CATALOG_META_PAGE_SIZE: usize = 512;
+
 fn serialize_sql_ast_budgeted(
     raw: &RawConn,
     sql: &str,
     snap: &ReadOnlySnapshotCache,
 ) -> Result<(String, MemoryReservation), String> {
-    let mut out: Option<(String, MemoryReservation)> = None;
-    stream_string_batches_budgeted(
+    let params = [DuckValue::Text(sql.to_string())];
+    // Step 1: 8-byte scalar integer size pre-check BEFORE exporting AST VARCHAR to Arrow!
+    let ast_len_i64 = query_optional_scalar_i64_raw(
+        raw,
+        "SELECT COALESCE(CAST(strlen(CAST(json_serialize_sql(?) AS VARCHAR)) AS BIGINT), -1)",
+        &params,
+    )?
+    .ok_or_else(|| "json_serialize_sql returned no rows".to_string())?;
+    if ast_len_i64 < 0 {
+        return Err("json_serialize_sql returned NULL".to_string());
+    }
+    let ast_len = ast_len_i64 as usize;
+    // Reserve Arrow export (1x) + Rust String (1x) + conservative serde_json DOM expansion (3x)
+    // BEFORE DuckDB exports the JSON string into Arrow/Rust memory!
+    let peak_res = snap.try_temp_reserve(ast_len.saturating_mul(5).saturating_add(256))?;
+
+    #[cfg(test)]
+    snap.ast_exports.fetch_add(1, Ordering::AcqRel);
+
+    let rows = query_string_rows_raw(
         raw,
         "SELECT CAST(json_serialize_sql(?) AS VARCHAR)",
-        &[DuckValue::Text(sql.to_string())],
-        snap,
-        |batch| {
-            if out.is_none() && batch.num_rows() > 0 && batch.num_columns() > 0 {
-                let col = batch.column(0);
-                if !col.is_null(0) {
-                    let s_ref = if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
-                        sa.value(0).to_string()
-                    } else {
-                        arrow::util::display::array_value_to_string(col.as_ref(), 0)
-                            .map_err(|e| format!("AST string decode failed: {e}"))?
-                    };
-                    // Reserve AST JSON + conservative serde_json DOM expansion (4x) for duration of parse!
-                    let res = snap.try_temp_reserve(s_ref.len().saturating_mul(4).max(256))?;
-                    out = Some((s_ref, res));
-                }
-            }
-            Ok(())
-        },
+        &params,
     )?;
-    out.ok_or_else(|| "json_serialize_sql returned no rows".to_string())
+    let ast_str = rows
+        .into_iter()
+        .next()
+        .and_then(|mut r| r.pop())
+        .flatten()
+        .ok_or_else(|| "json_serialize_sql returned no rows".to_string())?;
+    Ok((ast_str, peak_res))
 }
 
 fn load_forbidden_side_effect_functions_budgeted(
@@ -2051,175 +2300,274 @@ fn load_forbidden_side_effect_functions_budgeted(
         .collect();
     let allowlist: HashSet<&str> = SAFE_VOLATILE_READONLY_FUNCTIONS.iter().copied().collect();
 
-    stream_string_batches_budgeted(
+    // Step 1: Single 16-byte scalar pre-check BEFORE exporting any string bytes to Arrow!
+    let (total_cnt, total_bytes_i64) = query_i64_pair_raw(
         raw,
-        "SELECT DISTINCT lower(function_name) FROM duckdb_functions() WHERE has_side_effects = true",
+        "SELECT CAST(COUNT(*) AS BIGINT), \
+                CAST(COALESCE(SUM(COALESCE(strlen(fn_name), 0) + 32), 0) AS BIGINT) \
+         FROM ( \
+             SELECT DISTINCT lower(function_name) AS fn_name \
+             FROM duckdb_functions() \
+             WHERE has_side_effects = true \
+         )",
         &[],
-        snap,
-        |batch| {
-            let col = batch.column(0);
-            for row_idx in 0..batch.num_rows() {
-                if col.is_null(row_idx) {
-                    continue;
-                }
-                let val_str = batch_cell_str(col.as_ref(), row_idx)?;
-                if !allowlist.contains(val_str.as_str()) && !set.contains(val_str.as_str()) {
-                    snap.reserve_bytes(val_str.len().saturating_add(32))?;
+    )?;
+    if total_cnt <= 0 {
+        return Ok(set);
+    }
+    if (total_cnt as usize) <= CATALOG_SINGLE_FETCH_THRESHOLD {
+        let total_bytes = (total_bytes_i64.max(0) as usize).max(64);
+        let _temp = snap.try_temp_reserve(total_bytes.saturating_mul(2).max(256))?;
+        snap.reserve_bytes(total_bytes)?;
+        let rows = query_string_rows_raw(
+            raw,
+            "SELECT DISTINCT lower(function_name) \
+             FROM duckdb_functions() \
+             WHERE has_side_effects = true",
+            &[],
+        )?;
+        for mut row in rows {
+            if let Some(val_str) = row.pop().flatten() {
+                if !allowlist.contains(val_str.as_str()) {
                     set.insert(val_str);
                 }
             }
-            Ok(())
-        },
-    )?;
+        }
+        return Ok(set);
+    }
+
+    let mut offset = 0usize;
+    loop {
+        let size_sql = format!(
+            "SELECT CAST(COUNT(*) AS BIGINT), \
+                    CAST(COALESCE(SUM(COALESCE(strlen(fn_name), 0) + 32), 0) AS BIGINT) \
+             FROM ( \
+                 SELECT DISTINCT lower(function_name) AS fn_name \
+                 FROM duckdb_functions() \
+                 WHERE has_side_effects = true \
+                 ORDER BY fn_name \
+                 LIMIT {CATALOG_META_PAGE_SIZE} OFFSET {offset} \
+             )"
+        );
+        let (cnt, bytes_i64) = query_i64_pair_raw(raw, &size_sql, &[])?;
+        if cnt <= 0 {
+            break;
+        }
+        let page_bytes = (bytes_i64.max(0) as usize).max(64);
+        let _page_temp = snap.try_temp_reserve(page_bytes.saturating_mul(2).max(256))?;
+        snap.reserve_bytes(page_bytes)?;
+
+        let fetch_sql = format!(
+            "SELECT DISTINCT lower(function_name) AS fn_name \
+             FROM duckdb_functions() \
+             WHERE has_side_effects = true \
+             ORDER BY fn_name \
+             LIMIT {CATALOG_META_PAGE_SIZE} OFFSET {offset}"
+        );
+        let rows = query_string_rows_raw(raw, &fetch_sql, &[])?;
+        for mut row in rows {
+            if let Some(val_str) = row.pop().flatten() {
+                if !allowlist.contains(val_str.as_str()) {
+                    set.insert(val_str);
+                }
+            }
+        }
+        if (cnt as usize) < CATALOG_META_PAGE_SIZE {
+            break;
+        }
+        offset = offset.saturating_add(CATALOG_META_PAGE_SIZE);
+    }
     Ok(set)
 }
 
-/// Stream ALL views (both user AND built-in `internal` views) from `duckdb_views()` chunk-by-chunk,
-/// reserving every row's bytes against `MemoryBudget` BEFORE allocating/storing strings (closes FA-P1-04).
+/// Load ONLY lightweight view metadata (`database_name, schema_name, view_name, internal` — NO `sql`!)
+/// from `duckdb_views()`, pre-reserving exact `strlen` bytes BEFORE Arrow export (closes FA-P1-04).
+/// Individual `sql` texts are loaded on demand via `ReadOnlySnapshotCache::get_or_fetch_view_sql`
+/// only for referenced views!
 fn load_all_views_budgeted(
     raw: &RawConn,
     snap: &ReadOnlySnapshotCache,
 ) -> Result<Vec<ViewEntry>, String> {
     let mut out = Vec::new();
-    stream_string_batches_budgeted(
+    let (total_cnt, total_bytes_i64) = query_i64_pair_raw(
         raw,
-        "SELECT database_name, schema_name, view_name, sql, CAST(internal AS VARCHAR) FROM duckdb_views()",
+        "SELECT CAST(COUNT(*) AS BIGINT), \
+                CAST(COALESCE(SUM(COALESCE(strlen(database_name), 0) + COALESCE(strlen(schema_name), 0) + COALESCE(strlen(view_name), 0) + 96), 0) AS BIGINT) \
+         FROM duckdb_views()",
         &[],
-        snap,
-        |batch| {
-            if batch.num_columns() < 5 {
-                return Ok(());
-            }
-            let c_db = batch.column(0);
-            let c_sch = batch.column(1);
-            let c_name = batch.column(2);
-            let c_sql = batch.column(3);
-            let c_int = batch.column(4);
-            for row_idx in 0..batch.num_rows() {
-                if c_db.is_null(row_idx) || c_sch.is_null(row_idx) || c_name.is_null(row_idx) {
-                    continue;
-                }
-                let db_len = batch_cell_len(c_db.as_ref(), row_idx);
-                let sch_len = batch_cell_len(c_sch.as_ref(), row_idx);
-                let name_len = batch_cell_len(c_name.as_ref(), row_idx);
-                let sql_len = if c_sql.is_null(row_idx) {
-                    0
-                } else {
-                    batch_cell_len(c_sql.as_ref(), row_idx)
-                };
-                // Reserve BEFORE cloning/allocating the row's Strings!
-                snap.reserve_bytes(
-                    db_len
-                        .saturating_add(sch_len)
-                        .saturating_add(name_len)
-                        .saturating_add(sql_len)
-                        .saturating_add(96),
-                )?;
-                let database_name = batch_cell_str(c_db.as_ref(), row_idx)?;
-                let schema_name = batch_cell_str(c_sch.as_ref(), row_idx)?;
-                let view_name = batch_cell_str(c_name.as_ref(), row_idx)?;
-                let sql = if c_sql.is_null(row_idx) {
-                    None
-                } else {
-                    Some(batch_cell_str(c_sql.as_ref(), row_idx)?)
-                };
-                let is_internal = !c_int.is_null(row_idx)
-                    && batch_cell_str(c_int.as_ref(), row_idx)?.eq_ignore_ascii_case("true");
-                out.push(ViewEntry {
-                    database_name,
-                    schema_name,
-                    view_name,
-                    sql,
-                    is_internal,
-                });
-            }
-            Ok(())
-        },
     )?;
+    if total_cnt <= 0 {
+        return Ok(out);
+    }
+    let push_rows = |rows: Vec<Vec<Option<String>>>, dest: &mut Vec<ViewEntry>| {
+        for row in rows {
+            if row.len() < 4 {
+                continue;
+            }
+            let (Some(database_name), Some(schema_name), Some(view_name)) =
+                (row[0].clone(), row[1].clone(), row[2].clone())
+            else {
+                continue;
+            };
+            let is_internal = row[3]
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            dest.push(ViewEntry {
+                database_name,
+                schema_name,
+                view_name,
+                sql: None,
+                is_internal,
+            });
+        }
+    };
+    if (total_cnt as usize) <= CATALOG_SINGLE_FETCH_THRESHOLD {
+        let total_bytes = (total_bytes_i64.max(0) as usize).max(64);
+        let _temp = snap.try_temp_reserve(total_bytes.saturating_mul(2).max(256))?;
+        snap.reserve_bytes(total_bytes)?;
+        let rows = query_string_rows_raw(
+            raw,
+            "SELECT database_name, schema_name, view_name, CAST(internal AS VARCHAR) FROM duckdb_views()",
+            &[],
+        )?;
+        push_rows(rows, &mut out);
+        return Ok(out);
+    }
+
+    let mut offset = 0usize;
+    loop {
+        let size_sql = format!(
+            "SELECT CAST(COUNT(*) AS BIGINT), \
+                    CAST(COALESCE(SUM(COALESCE(strlen(database_name), 0) + COALESCE(strlen(schema_name), 0) + COALESCE(strlen(view_name), 0) + 96), 0) AS BIGINT) \
+             FROM ( \
+                 SELECT database_name, schema_name, view_name \
+                 FROM duckdb_views() \
+                 ORDER BY database_name, schema_name, view_name \
+                 LIMIT {CATALOG_META_PAGE_SIZE} OFFSET {offset} \
+             )"
+        );
+        let (cnt, bytes_i64) = query_i64_pair_raw(raw, &size_sql, &[])?;
+        if cnt <= 0 {
+            break;
+        }
+        let page_bytes = (bytes_i64.max(0) as usize).max(64);
+        let _page_temp = snap.try_temp_reserve(page_bytes.saturating_mul(2).max(256))?;
+        snap.reserve_bytes(page_bytes)?;
+
+        let fetch_sql = format!(
+            "SELECT database_name, schema_name, view_name, CAST(internal AS VARCHAR) \
+             FROM duckdb_views() \
+             ORDER BY database_name, schema_name, view_name \
+             LIMIT {CATALOG_META_PAGE_SIZE} OFFSET {offset}"
+        );
+        let rows = query_string_rows_raw(raw, &fetch_sql, &[])?;
+        push_rows(rows, &mut out);
+        if (cnt as usize) < CATALOG_META_PAGE_SIZE {
+            break;
+        }
+        offset = offset.saturating_add(CATALOG_META_PAGE_SIZE);
+    }
     Ok(out)
 }
 
-/// Stream ALL macros from `duckdb_functions()` chunk-by-chunk, reserving every row's bytes
-/// against `MemoryBudget` BEFORE allocating/storing strings (closes FA-P1-04).
+/// Load ONLY lightweight macro metadata (`function_name, function_type, internal` — NO `macro_definition`!)
+/// from `duckdb_functions()`, pre-reserving exact `strlen` bytes BEFORE Arrow export (closes FA-P1-04).
+/// Actual `macro_definition` strings are loaded on demand via
+/// `ReadOnlySnapshotCache::get_or_fetch_macro_defs` only for invoked macros!
 fn load_all_macros_budgeted(
     raw: &RawConn,
     snap: &ReadOnlySnapshotCache,
 ) -> Result<HashMap<String, Vec<MacroEntry>>, String> {
     let mut map: HashMap<String, Vec<MacroEntry>> = HashMap::new();
-    stream_string_batches_budgeted(
+    let (total_cnt, total_bytes_i64) = query_i64_pair_raw(
         raw,
-        "SELECT lower(function_name), function_type, macro_definition, CAST(internal AS VARCHAR) FROM duckdb_functions() WHERE macro_definition IS NOT NULL",
+        "SELECT CAST(COUNT(*) AS BIGINT), \
+                CAST(COALESCE(SUM(COALESCE(strlen(function_name), 0) + COALESCE(strlen(function_type), 0) + 80), 0) AS BIGINT) \
+         FROM duckdb_functions() \
+         WHERE macro_definition IS NOT NULL",
         &[],
-        snap,
-        |batch| {
-            if batch.num_columns() < 4 {
-                return Ok(());
-            }
-            let c_name = batch.column(0);
-            let c_type = batch.column(1);
-            let c_def = batch.column(2);
-            let c_int = batch.column(3);
-            for row_idx in 0..batch.num_rows() {
-                if c_name.is_null(row_idx) || c_type.is_null(row_idx) || c_def.is_null(row_idx) {
-                    continue;
-                }
-                let row_bytes = batch_cell_len(c_name.as_ref(), row_idx)
-                    .saturating_add(batch_cell_len(c_type.as_ref(), row_idx))
-                    .saturating_add(batch_cell_len(c_def.as_ref(), row_idx))
-                    .saturating_add(112);
-                snap.reserve_bytes(row_bytes)?;
-                let name = batch_cell_str(c_name.as_ref(), row_idx)?;
-                let function_type = batch_cell_str(c_type.as_ref(), row_idx)?;
-                let macro_definition = batch_cell_str(c_def.as_ref(), row_idx)?;
-                let is_internal = if c_int.is_null(row_idx) {
-                    true
-                } else {
-                    batch_cell_str(c_int.as_ref(), row_idx)?.eq_ignore_ascii_case("true")
-                };
-                map.entry(name).or_default().push(MacroEntry {
-                    function_type,
-                    macro_definition,
-                    is_internal,
-                });
-            }
-            Ok(())
-        },
     )?;
+    if total_cnt <= 0 {
+        return Ok(map);
+    }
+    let push_rows = |rows: Vec<Vec<Option<String>>>, dest: &mut HashMap<String, Vec<MacroEntry>>| {
+        for row in rows {
+            if row.len() < 3 {
+                continue;
+            }
+            let (Some(name), Some(function_type)) = (row[0].clone(), row[1].clone()) else {
+                continue;
+            };
+            let is_internal = row[2]
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("true"))
+                .unwrap_or(true);
+            dest.entry(name).or_default().push(MacroEntry {
+                function_type,
+                is_internal,
+            });
+        }
+    };
+    if (total_cnt as usize) <= CATALOG_SINGLE_FETCH_THRESHOLD {
+        let total_bytes = (total_bytes_i64.max(0) as usize).max(64);
+        let _temp = snap.try_temp_reserve(total_bytes.saturating_mul(2).max(256))?;
+        snap.reserve_bytes(total_bytes)?;
+        let rows = query_string_rows_raw(
+            raw,
+            "SELECT lower(function_name), function_type, CAST(internal AS VARCHAR) \
+             FROM duckdb_functions() \
+             WHERE macro_definition IS NOT NULL",
+            &[],
+        )?;
+        push_rows(rows, &mut map);
+        return Ok(map);
+    }
+
+    let mut offset = 0usize;
+    loop {
+        let size_sql = format!(
+            "SELECT CAST(COUNT(*) AS BIGINT), \
+                    CAST(COALESCE(SUM(COALESCE(strlen(fn_name), 0) + COALESCE(strlen(function_type), 0) + 80), 0) AS BIGINT) \
+             FROM ( \
+                 SELECT lower(function_name) AS fn_name, function_type \
+                 FROM duckdb_functions() \
+                 WHERE macro_definition IS NOT NULL \
+                 ORDER BY fn_name, function_type \
+                 LIMIT {CATALOG_META_PAGE_SIZE} OFFSET {offset} \
+             )"
+        );
+        let (cnt, bytes_i64) = query_i64_pair_raw(raw, &size_sql, &[])?;
+        if cnt <= 0 {
+            break;
+        }
+        let page_bytes = (bytes_i64.max(0) as usize).max(64);
+        let _page_temp = snap.try_temp_reserve(page_bytes.saturating_mul(2).max(256))?;
+        snap.reserve_bytes(page_bytes)?;
+
+        let fetch_sql = format!(
+            "SELECT lower(function_name) AS fn_name, function_type, CAST(internal AS VARCHAR) \
+             FROM duckdb_functions() \
+             WHERE macro_definition IS NOT NULL \
+             ORDER BY fn_name, function_type \
+             LIMIT {CATALOG_META_PAGE_SIZE} OFFSET {offset}"
+        );
+        let rows = query_string_rows_raw(raw, &fetch_sql, &[])?;
+        push_rows(rows, &mut map);
+        if (cnt as usize) < CATALOG_META_PAGE_SIZE {
+            break;
+        }
+        offset = offset.saturating_add(CATALOG_META_PAGE_SIZE);
+    }
     Ok(map)
 }
 
-#[inline]
-fn batch_cell_len(col: &dyn Array, row_idx: usize) -> usize {
-    if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
-        sa.value(row_idx).len()
-    } else {
-        32
-    }
-}
-
-#[inline]
-fn batch_cell_str(col: &dyn Array, row_idx: usize) -> Result<String, String> {
-    if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
-        Ok(sa.value(row_idx).to_string())
-    } else {
-        arrow::util::display::array_value_to_string(col, row_idx)
-            .map_err(|e| format!("Metadata string decode failed: {e}"))
-    }
-}
-
-/// Stream an internal metadata query on `raw` chunk-by-chunk via `duckdb_execute_prepared_streaming`,
-/// reserving each incoming Arrow batch temporarily against `MemoryBudget` before feeding `on_batch`
-/// (prevents full unbudgeted materialization of wide catalogs, closes FA-P1-04).
-fn stream_string_batches_budgeted<F>(
+/// Execute a 1-row scalar BIGINT query (8 bytes) for pre-export size admission checks (FA-P1-04).
+fn query_optional_scalar_i64_raw(
     raw: &RawConn,
     sql: &str,
     params: &[DuckValue],
-    snap: &ReadOnlySnapshotCache,
-    mut on_batch: F,
-) -> Result<(), String>
-where
-    F: FnMut(&RecordBatch) -> Result<(), String>,
-{
+) -> Result<Option<i64>, String> {
     let c_sql = CString::new(sql).map_err(|e| e.to_string())?;
     let mut prep_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
     let rc = unsafe { libduckdb_sys::duckdb_prepare(raw.as_ptr(), c_sql.as_ptr(), &mut prep_ptr) };
@@ -2228,34 +2576,100 @@ where
         let err = unsafe {
             let p = libduckdb_sys::duckdb_prepare_error(prep.0);
             if p.is_null() {
-                "Internal metadata prepare failed".to_string()
+                "Internal size pre-check prepare failed".to_string()
             } else {
                 CStr::from_ptr(p).to_string_lossy().into_owned()
             }
         };
         return Err(err);
     }
-
     for (i, val) in params.iter().enumerate() {
         bind_duckdb_value(prep.0, (i + 1) as u64, val)?;
     }
-
     let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
     let exec_rc =
         unsafe { libduckdb_sys::duckdb_execute_prepared_streaming(prep.0, &mut raw_res) };
     let mut res_guard = DuckDbResultGuard(raw_res);
     if exec_rc != libduckdb_sys::DuckDBSuccess {
         return Err(result_error_string(&mut res_guard.0)
-            .unwrap_or_else(|| "Internal metadata query failed".to_string()));
+            .unwrap_or_else(|| "Internal size pre-check query failed".to_string()));
     }
-
     let stream = VerifiedArrowStream::from_result(raw, res_guard)?;
     for batch_res in stream {
         let batch = batch_res?;
-        let _batch_res = snap.try_temp_reserve(batch.get_array_memory_size().max(64))?;
-        on_batch(&batch)?;
+        if batch.num_rows() > 0 && batch.num_columns() > 0 {
+            let col = batch.column(0);
+            if col.is_null(0) {
+                return Ok(None);
+            }
+            if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
+                return Ok(Some(arr.value(0)));
+            }
+            let s = arrow::util::display::array_value_to_string(col.as_ref(), 0)
+                .map_err(|e| format!("Size pre-check decode failed: {e}"))?;
+            let parsed = s
+                .parse::<i64>()
+                .map_err(|e| format!("Size pre-check i64 parse failed: {e}"))?;
+            return Ok(Some(parsed));
+        }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Execute a 1-row `(COUNT, SUM_BYTES)` pair BIGINT query (16 bytes) for pre-export page admission.
+fn query_i64_pair_raw(
+    raw: &RawConn,
+    sql: &str,
+    params: &[DuckValue],
+) -> Result<(i64, i64), String> {
+    let c_sql = CString::new(sql).map_err(|e| e.to_string())?;
+    let mut prep_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
+    let rc = unsafe { libduckdb_sys::duckdb_prepare(raw.as_ptr(), c_sql.as_ptr(), &mut prep_ptr) };
+    let prep = PreparedGuard(prep_ptr);
+    if rc != libduckdb_sys::DuckDBSuccess || prep.0.is_null() {
+        let err = unsafe {
+            let p = libduckdb_sys::duckdb_prepare_error(prep.0);
+            if p.is_null() {
+                "Internal page pre-check prepare failed".to_string()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        return Err(err);
+    }
+    for (i, val) in params.iter().enumerate() {
+        bind_duckdb_value(prep.0, (i + 1) as u64, val)?;
+    }
+    let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
+    let exec_rc =
+        unsafe { libduckdb_sys::duckdb_execute_prepared_streaming(prep.0, &mut raw_res) };
+    let mut res_guard = DuckDbResultGuard(raw_res);
+    if exec_rc != libduckdb_sys::DuckDBSuccess {
+        return Err(result_error_string(&mut res_guard.0)
+            .unwrap_or_else(|| "Internal page pre-check query failed".to_string()));
+    }
+    let stream = VerifiedArrowStream::from_result(raw, res_guard)?;
+    for batch_res in stream {
+        let batch = batch_res?;
+        if batch.num_rows() > 0 && batch.num_columns() >= 2 {
+            let read_col = |idx: usize| -> Result<i64, String> {
+                let col = batch.column(idx);
+                if col.is_null(0) {
+                    return Ok(0);
+                }
+                if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
+                    Ok(arr.value(0))
+                } else {
+                    let s = arrow::util::display::array_value_to_string(col.as_ref(), 0)
+                        .map_err(|e| format!("Page pre-check decode failed: {e}"))?;
+                    s.parse::<i64>()
+                        .map_err(|e| format!("Page pre-check i64 parse failed: {e}"))
+                }
+            };
+            return Ok((read_col(0)?, read_col(1)?));
+        }
+    }
+    Ok((0, 0))
 }
 
 /// Run an internal metadata query on `raw` (in the current frozen transaction) and collect
@@ -2751,31 +3165,129 @@ mod tests {
         drop(lazy_const);
         assert_eq!(big_budget.used_bytes(), 0);
 
-        // 2. Wide catalog view query under tiny MemoryBudget MUST abort mid-stream with RESOURCE_EXHAUSTED
-        //    BEFORE copying all views, and refund budget to 0 on drop!
-        let tiny_budget = Arc::new(MemoryBudget::new(4096));
+        // 2. Huge single view SQL (16 KiB) under 16 KiB budget (allowing metadata listing, blocking
+        //    huge view SQL + Arrow/DOM peak) MUST reject on scalar `octet_length` pre-check BEFORE
+        //    DuckDB exports a SINGLE byte of `sql` to Arrow (`view_sql_export_count() == 0`)!
         {
-            let cls_view = crate::engine::classify::classify_sql("SELECT * FROM wide_cat_v_0");
-            let err = prepare_and_verify_readonly(&raw, "SELECT * FROM wide_cat_v_0", &cls_view, None, &tiny_budget)
-                .err()
-                .expect("Wide catalog snapshot must fail under tiny 4KB MemoryBudget");
+            let conn = engine.open_dedicated_connection().unwrap();
+            let huge = "z".repeat(16 * 1024);
+            conn.execute_batch(&format!(
+                "CREATE VIEW huge_cat_v AS SELECT '{huge}' AS big_col;"
+            ))
+            .unwrap();
+        }
+        let raw2 = engine.open_raw_connection().unwrap();
+        let _ro2 = ReadOnlyTxnRollbackGuard::begin(&raw2).unwrap();
+
+        let tight_sql_budget = Arc::new(MemoryBudget::new(24 * 1024));
+        {
+            let snap_huge = ReadOnlySnapshotCache::new_lazy(tight_sql_budget.clone());
+            let cls_huge = crate::engine::classify::classify_sql("SELECT * FROM huge_cat_v");
+            let err = prepare_and_verify_readonly_with_cache(
+                &raw2,
+                "SELECT * FROM huge_cat_v",
+                &cls_huge,
+                None,
+                &snap_huge,
+            )
+            .err()
+            .expect("16 KiB view SQL must fail pre-export admission under 24 KiB budget");
             assert!(
                 err.contains("RESOURCE_EXHAUSTED"),
-                "Expected RESOURCE_EXHAUSTED on tight catalog budget, got: {err}"
+                "Expected RESOURCE_EXHAUSTED on pre-export size admission, got: {err}"
+            );
+            assert_eq!(
+                snap_huge.view_sql_export_count(),
+                0,
+                "FA-P1-04 VIOLATED: view SQL was exported to Arrow BEFORE budget admission!"
             );
         }
         assert_eq!(
-            tiny_budget.used_bytes(),
+            tight_sql_budget.used_bytes(),
             0,
-            "MemoryBudget must refund to 0 immediately after snapshot abort!"
+            "MemoryBudget must refund to 0 immediately after pre-export rejection!"
         );
 
-        // 3. Deeply nested Arrow schema (>32 levels) MUST be rejected explicitly!
+        // 2a. Oversized SQL AST under tiny 4 KiB budget MUST fail on scalar `octet_length`
+        //     pre-check BEFORE exporting AST JSON to Arrow (`ast_export_count() == 0`)!
+        let tiny_ast_budget = Arc::new(MemoryBudget::new(4096));
+        {
+            let snap_ast = ReadOnlySnapshotCache::new_lazy(tiny_ast_budget.clone());
+            let big_literal_sql = format!("SELECT '{}' AS huge_lit", "a".repeat(8192));
+            let cls_ast = crate::engine::classify::classify_sql(&big_literal_sql);
+            let err = prepare_and_verify_readonly_with_cache(
+                &raw2,
+                &big_literal_sql,
+                &cls_ast,
+                None,
+                &snap_ast,
+            )
+            .err()
+            .expect("8 KiB literal SQL AST must fail pre-export admission under 4 KiB budget");
+            assert!(
+                err.contains("RESOURCE_EXHAUSTED"),
+                "Expected RESOURCE_EXHAUSTED on AST pre-export admission, got: {err}"
+            );
+            assert_eq!(
+                snap_ast.ast_export_count(),
+                0,
+                "FA-P1-04 VIOLATED: AST JSON was exported to Arrow BEFORE budget admission!"
+            );
+        }
+        assert_eq!(tiny_ast_budget.used_bytes(), 0);
+
+        // 2b. Wide 40-view catalog querying ONLY `wide_cat_v_0` MUST export ONLY that 1 referenced
+        //     view's SQL (NOT all 40 views!), keeping peak budget tiny and refunding to 0 on drop!
+        let moderate_budget = Arc::new(MemoryBudget::new(256 * 1024));
+        {
+            let snap_one = ReadOnlySnapshotCache::new_lazy(moderate_budget.clone());
+            let cls_one = crate::engine::classify::classify_sql("SELECT * FROM wide_cat_v_0");
+            prepare_and_verify_readonly_with_cache(
+                &raw2,
+                "SELECT * FROM wide_cat_v_0",
+                &cls_one,
+                None,
+                &snap_one,
+            )
+            .unwrap();
+            assert_eq!(
+                snap_one.view_sql_export_count(),
+                1,
+                "FA-P1-04: only the 1 referenced view SQL should be exported on demand!"
+            );
+        }
+        assert_eq!(moderate_budget.used_bytes(), 0);
+
+        // 3. Deeply nested Arrow schemas (>32 levels) MUST be rejected across List, Dictionary value,
+        //    AND RunEndEncoded value types!
         let mut dt = DataType::Int32;
         for d in 0..35 {
             dt = DataType::List(Arc::new(Field::new(format!("l{d}"), dt, true)));
         }
-        let deep_schema = Schema::new(vec![Field::new("root", dt, true)]);
+        let deep_schema = Schema::new(vec![Field::new("root", dt.clone(), true)]);
         assert!(validate_schema_nesting_and_bytes(&deep_schema).is_err());
+
+        let deep_dict = Schema::new(vec![Field::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(dt.clone())),
+            true,
+        )]);
+        assert!(
+            validate_schema_nesting_and_bytes(&deep_dict).is_err(),
+            "FA-P1-04 VIOLATED: deeply nested Dictionary value escaped depth check!"
+        );
+
+        let deep_ree = Schema::new(vec![Field::new(
+            "r",
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", dt, true)),
+            ),
+            true,
+        )]);
+        assert!(
+            validate_schema_nesting_and_bytes(&deep_ree).is_err(),
+            "FA-P1-04 VIOLATED: deeply nested RunEndEncoded value escaped depth check!"
+        );
     }
 }

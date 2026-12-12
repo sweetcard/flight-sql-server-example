@@ -87,15 +87,23 @@ where
 
             match &response {
                 Ok(resp) => {
-                    let grpc_status = resp
+                    let header_status = resp
                         .headers()
                         .get("grpc-status")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("0");
-                    let status_str = grpc_status_name(grpc_status);
-                    metrics.record_request(method, status_str, duration);
-                    if grpc_status != "0" {
-                        metrics.record_error(status_str);
+                        .and_then(|v| v.to_str().ok());
+                    // FA-P2-06: For active server-streaming `DoGet` responses (no `grpc-status`
+                    // header yet — final status arrives in HTTP/2 trailers when the stream ends),
+                    // `GuardedDoGetStream` records the single authoritative final status (`OK`,
+                    // `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `CANCELLED`, etc.) once!
+                    if method == "DoGet" && header_status.is_none() {
+                        // Recorded once by the outer DoGet FlightData stream on completion/error/drop
+                    } else {
+                        let grpc_status = header_status.unwrap_or("0");
+                        let status_str = grpc_status_name(grpc_status);
+                        metrics.record_request(method, status_str, duration);
+                        if grpc_status != "0" {
+                            metrics.record_error(status_str);
+                        }
                     }
                 }
                 Err(_) => {
@@ -124,6 +132,31 @@ fn normalize_registered_grpc_method(path: &str) -> &'static str {
         "/arrow.flight.protocol.FlightService/DoAction" => "DoAction",
         "/arrow.flight.protocol.FlightService/ListActions" => "ListActions",
         _ => "__unknown__",
+    }
+}
+
+/// Canonical UPPER_SNAKE gRPC status code name shared by HTTP header metrics AND streaming
+/// `DoGet` trailer error metrics (closes FA-P2-06 label split between `DeadlineExceeded` and
+/// `DEADLINE_EXCEEDED`).
+pub fn tonic_code_name(code: tonic::Code) -> &'static str {
+    match code {
+        tonic::Code::Ok => "OK",
+        tonic::Code::Cancelled => "CANCELLED",
+        tonic::Code::Unknown => "UNKNOWN",
+        tonic::Code::InvalidArgument => "INVALID_ARGUMENT",
+        tonic::Code::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        tonic::Code::NotFound => "NOT_FOUND",
+        tonic::Code::AlreadyExists => "ALREADY_EXISTS",
+        tonic::Code::PermissionDenied => "PERMISSION_DENIED",
+        tonic::Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+        tonic::Code::FailedPrecondition => "FAILED_PRECONDITION",
+        tonic::Code::Aborted => "ABORTED",
+        tonic::Code::OutOfRange => "OUT_OF_RANGE",
+        tonic::Code::Unimplemented => "UNIMPLEMENTED",
+        tonic::Code::Internal => "INTERNAL",
+        tonic::Code::Unavailable => "UNAVAILABLE",
+        tonic::Code::DataLoss => "DATA_LOSS",
+        tonic::Code::Unauthenticated => "UNAUTHENTICATED",
     }
 }
 

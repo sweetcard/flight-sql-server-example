@@ -40,11 +40,14 @@ fn estimate_varlen_expansion(col: &dyn Array) -> usize {
         }
         DataType::List(_)
         | DataType::LargeList(_)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
         | DataType::FixedSizeList(_, _)
         | DataType::Struct(_)
         | DataType::Map(_, _)
-        | DataType::Union(_, _) => {
-            // Complex types stringify/expand when bound via text/JSON fallback
+        | DataType::Union(_, _)
+        | DataType::RunEndEncoded(_, _) => {
+            // Complex & run-end-encoded types stringify/expand when bound via row decoding
             col.get_array_memory_size()
                 .saturating_mul(2)
                 .saturating_add(col.len().saturating_mul(64))
@@ -56,8 +59,9 @@ fn estimate_varlen_expansion(col: &dyn Array) -> usize {
 /// Maximum permitted nesting depth for Arrow schemas (closes FA-P1-04 unbounded schema depth).
 pub const MAX_SCHEMA_NESTING_DEPTH: usize = 32;
 
-/// Validate Arrow schema nesting depth (`<= MAX_SCHEMA_NESTING_DEPTH`) and compute its conservative
-/// recursive memory estimate including field/schema metadata (FA-P1-04).
+/// Validate Arrow schema nesting depth (`<= MAX_SCHEMA_NESTING_DEPTH`) recursively across ALL
+/// Arrow `DataType` variants (including `Dictionary` keys/values and `RunEndEncoded` run_ends/values)
+/// and compute its conservative memory estimate including field/schema metadata (closes FA-P1-04).
 pub fn validate_schema_nesting_and_bytes(schema: &Schema) -> Result<usize, String> {
     let mut total = 64usize;
     for (k, v) in schema.metadata() {
@@ -67,12 +71,6 @@ pub fn validate_schema_nesting_and_bytes(schema: &Schema) -> Result<usize, Strin
         total = total.saturating_add(validate_field_nesting_and_bytes(f.as_ref(), 0)?);
     }
     Ok(total)
-}
-
-/// Recursively estimate memory size of an Arrow `Schema` (including nested Struct/List/Map/Union
-/// fields and field/schema metadata) for `MemoryBudget` accounting (FA-P1-04).
-pub fn estimate_schema_bytes(schema: &Schema) -> usize {
-    validate_schema_nesting_and_bytes(schema).unwrap_or(64 * 1024)
 }
 
 fn validate_field_nesting_and_bytes(field: &Field, depth: usize) -> Result<usize, String> {
@@ -85,33 +83,90 @@ fn validate_field_nesting_and_bytes(field: &Field, depth: usize) -> Result<usize
     for (k, v) in field.metadata() {
         total = total.saturating_add(k.len()).saturating_add(v.len()).saturating_add(24);
     }
-    match field.data_type() {
+    total = total.saturating_add(validate_data_type_nesting_and_bytes(
+        field.data_type(),
+        depth,
+    )?);
+    Ok(total)
+}
+
+/// Exhaustively validate every `arrow_schema::DataType` variant with zero wildcard fallthrough
+/// (compiler-enforced exhaustiveness; closes FA-P1-04 `Dictionary` / `RunEndEncoded` depth gap).
+fn validate_data_type_nesting_and_bytes(dt: &DataType, depth: usize) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow schema nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
+    match dt {
+        DataType::Null
+        | DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float16
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Duration(_)
+        | DataType::Interval(_)
+        | DataType::Binary
+        | DataType::FixedSizeBinary(_)
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Decimal32(_, _)
+        | DataType::Decimal64(_, _)
+        | DataType::Decimal128(_, _)
+        | DataType::Decimal256(_, _) => Ok(32),
+        DataType::Timestamp(_, tz) => Ok(32usize.saturating_add(tz.as_deref().map_or(0, str::len))),
         DataType::List(inner)
         | DataType::LargeList(inner)
         | DataType::ListView(inner)
         | DataType::LargeListView(inner)
         | DataType::FixedSizeList(inner, _)
-        | DataType::Map(inner, _) => {
-            total = total.saturating_add(validate_field_nesting_and_bytes(inner.as_ref(), depth + 1)?);
-        }
+        | DataType::Map(inner, _) => validate_field_nesting_and_bytes(inner.as_ref(), depth + 1),
         DataType::Struct(fields) => {
+            let mut total = 32usize;
             for child in fields {
-                total = total.saturating_add(validate_field_nesting_and_bytes(child.as_ref(), depth + 1)?);
+                total = total.saturating_add(validate_field_nesting_and_bytes(
+                    child.as_ref(),
+                    depth + 1,
+                )?);
             }
+            Ok(total)
         }
         DataType::Union(fields, _) => {
+            let mut total = 32usize;
             for (_, child) in fields.iter() {
-                total = total.saturating_add(validate_field_nesting_and_bytes(child.as_ref(), depth + 1)?);
+                total = total.saturating_add(validate_field_nesting_and_bytes(
+                    child.as_ref(),
+                    depth + 1,
+                )?);
             }
+            Ok(total)
         }
         DataType::Dictionary(k, v) => {
-            total = total
-                .saturating_add(format!("{k:?}").len())
-                .saturating_add(format!("{v:?}").len());
+            let kb = validate_data_type_nesting_and_bytes(k.as_ref(), depth + 1)?;
+            let vb = validate_data_type_nesting_and_bytes(v.as_ref(), depth + 1)?;
+            Ok(32usize.saturating_add(kb).saturating_add(vb))
         }
-        _ => {}
+        DataType::RunEndEncoded(run_ends, values) => {
+            let rb = validate_field_nesting_and_bytes(run_ends.as_ref(), depth + 1)?;
+            let vb = validate_field_nesting_and_bytes(values.as_ref(), depth + 1)?;
+            Ok(32usize.saturating_add(rb).saturating_add(vb))
+        }
     }
-    Ok(total)
 }
 
 /// Total logical row count across parameter batches.

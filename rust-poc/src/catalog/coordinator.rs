@@ -81,11 +81,13 @@ impl CatalogCoordinator {
     /// Execute a Catalog DDL without an external deadline (used in tests).
     #[cfg(test)]
     pub async fn execute_catalog_ddl(&self, sql: &str) -> Result<i64, FlightSqlError> {
-        self.execute_catalog_ddl_with_deadline(sql, None).await
+        self.execute_catalog_ddl_with_deadline(sql, None, true).await
     }
 
     /// Execute a Catalog DDL with bounded queue depth, pre-commit deadline/cancellation checks,
     /// and a cancel-safe detached commit boundary (closes R3-P0-01 AND FA-P1-06).
+    /// - `allow_comment_batch` must ONLY be `true` for unparameterized `DoPutStatementUpdate`
+    ///   (FA-P1-09 entry boundary invariant).
     /// - If the caller times out or disconnects BEFORE Phase 2 (`store.apply_mutations`), the
     ///   queued/validating DDL aborts cleanly and NEVER commits to CatalogStore.
     /// - Once Phase 2 begins, the detached task retains `ddl_mutex` through Phase 2 + Phase 3
@@ -94,6 +96,7 @@ impl CatalogCoordinator {
         &self,
         sql: &str,
         deadline: Option<Instant>,
+        allow_comment_batch: bool,
     ) -> Result<i64, FlightSqlError> {
         if let Some(dl) = deadline {
             if Instant::now() >= dl {
@@ -174,6 +177,7 @@ impl CatalogCoordinator {
                 op_id,
                 deadline,
                 task_cancel,
+                allow_comment_batch,
             )
             .await
         });
@@ -247,6 +251,7 @@ async fn refresh_local_under_ddl_lock(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn execute_catalog_ddl_locked(
     store: Arc<dyn CatalogStore>,
     engine: Arc<Engine>,
@@ -256,6 +261,7 @@ async fn execute_catalog_ddl_locked(
     op_id: String,
     deadline: Option<Instant>,
     cancel_tok: CancellationToken,
+    allow_comment_batch: bool,
 ) -> Result<i64, FlightSqlError> {
     let check_precommit_abort = |stage: &str| -> Result<(), FlightSqlError> {
         if cancel_tok.is_cancelled() {
@@ -312,13 +318,20 @@ async fn execute_catalog_ddl_locked(
                     return Err("Catalog DDL statement count mismatch".to_string());
                 }
                 if subs.len() > 1 {
+                    if !allow_comment_batch {
+                        return Err(
+                            "Multi-statement COMMENT ON catalog batches are only allowed via unparameterized StatementUpdate"
+                                .to_string(),
+                        );
+                    }
                     for sub in &subs {
-                        let kw = crate::engine::classify::leading_keywords(sub, 2);
+                        let kw = crate::engine::classify::leading_keywords(sub, 3);
                         if !(kw.first().map(|s| s.as_str()) == Some("COMMENT")
-                            && kw.get(1).map(|s| s.as_str()) == Some("ON"))
+                            && kw.get(1).map(|s| s.as_str()) == Some("ON")
+                            && matches!(kw.get(2).map(|s| s.as_str()), Some("VIEW" | "COLUMN")))
                         {
                             return Err(
-                                "Multi-statement catalog DDL is only supported for homogeneous COMMENT ON batches; submit CREATE/DROP/ALTER VIEW one statement at a time"
+                                "Multi-statement catalog DDL is only supported for homogeneous COMMENT ON VIEW/COLUMN batches; submit CREATE/DROP/ALTER VIEW one statement at a time"
                                     .to_string(),
                             );
                         }
@@ -566,7 +579,10 @@ async fn execute_catalog_ddl_locked(
             });
             if all_comment_stmts {
                 muts.clear();
-                // Deduplicate by target `(canonical_view_key, Option<canonical_col_key>)`, keeping last write
+                // FA-P1-09: Fail closed if ANY target in the single or batch `COMMENT ON` statement
+                // fails to parse OR refers to a non-managed object (e.g., an init-SQL physical table
+                // in `main`) OR an unresolvable column — NEVER silently skip a sub-statement while
+                // replaying the whole SQL string on the writer pod!
                 let mut seen_idx: HashMap<(String, Option<String>), usize> = HashMap::new();
                 for sub in &sub_stmts {
                     if let Some(target_name) = parse_comment_on_view_target(sub, &current_db) {
@@ -575,22 +591,26 @@ async fn execute_catalog_ddl_locked(
                                 .iter()
                                 .find(|(k, _)| k.eq_ignore_ascii_case(&target_name))
                         });
-                        if let Some((actual_name, after_v)) = matched {
-                            let ckey = canonical_view_key(actual_name);
-                            let m = CatalogMutation::UpdateViewComment {
-                                view_name: actual_name.clone(),
-                                comment: after_v.view_comment.clone(),
-                                expected_base_rev: Some(
-                                    local_revs.get(&ckey).copied().unwrap_or(0),
-                                ),
-                            };
-                            let dedup_key = (ckey, None);
-                            if let Some(&pos) = seen_idx.get(&dedup_key) {
-                                muts[pos] = m;
-                            } else {
-                                seen_idx.insert(dedup_key, muts.len());
-                                muts.push(m);
-                            }
+                        let Some((actual_name, after_v)) = matched else {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            return Err(format!(
+                                "COMMENT ON VIEW target '{target_name}' is not a managed view in '{current_db}.main'"
+                            ));
+                        };
+                        let ckey = canonical_view_key(actual_name);
+                        let m = CatalogMutation::UpdateViewComment {
+                            view_name: actual_name.clone(),
+                            comment: after_v.view_comment.clone(),
+                            expected_base_rev: Some(
+                                local_revs.get(&ckey).copied().unwrap_or(0),
+                            ),
+                        };
+                        let dedup_key = (ckey, None);
+                        if let Some(&pos) = seen_idx.get(&dedup_key) {
+                            muts[pos] = m;
+                        } else {
+                            seen_idx.insert(dedup_key, muts.len());
+                            muts.push(m);
                         }
                     } else if let Some((target_view, target_col)) =
                         parse_comment_on_column_target(sub, &current_db)
@@ -600,41 +620,53 @@ async fn execute_catalog_ddl_locked(
                                 .iter()
                                 .find(|(k, _)| k.eq_ignore_ascii_case(&target_view))
                         });
-                        if let Some((actual_name, after_v)) = matched {
-                            let ckey = canonical_view_key(actual_name);
-                            let (actual_col, col_comment) = match after_v
-                                .column_comments
-                                .iter()
-                                .find(|(c, _)| c.eq_ignore_ascii_case(&target_col))
-                            {
-                                Some((c, v)) => (c.clone(), Some(v.clone())),
-                                None => {
-                                    let resolved = resolve_live_view_column_name(
-                                        &conn,
-                                        actual_name,
-                                        &target_col,
-                                    )
-                                    .unwrap_or(target_col);
-                                    (resolved, None)
-                                }
-                            };
-                            let col_ckey = canonical_view_key(&actual_col);
-                            let m = CatalogMutation::UpsertColumnComment {
-                                view_name: actual_name.clone(),
-                                column_name: actual_col,
-                                comment: col_comment,
-                                expected_base_rev: Some(
-                                    local_revs.get(&ckey).copied().unwrap_or(0),
-                                ),
-                            };
-                            let dedup_key = (ckey, Some(col_ckey));
-                            if let Some(&pos) = seen_idx.get(&dedup_key) {
-                                muts[pos] = m;
-                            } else {
-                                seen_idx.insert(dedup_key, muts.len());
-                                muts.push(m);
+                        let Some((actual_name, after_v)) = matched else {
+                            let _ = conn.execute_batch("ROLLBACK");
+                            return Err(format!(
+                                "COMMENT ON COLUMN target '{target_view}.{target_col}' does not refer to a managed view in '{current_db}.main'"
+                            ));
+                        };
+                        let ckey = canonical_view_key(actual_name);
+                        let (actual_col, col_comment) = match after_v
+                            .column_comments
+                            .iter()
+                            .find(|(c, _)| c.eq_ignore_ascii_case(&target_col))
+                        {
+                            Some((c, v)) => (c.clone(), Some(v.clone())),
+                            None => {
+                                let Some(resolved) =
+                                    resolve_live_view_column_name(&conn, actual_name, &target_col)
+                                else {
+                                    let _ = conn.execute_batch("ROLLBACK");
+                                    return Err(format!(
+                                        "COMMENT ON COLUMN target '{actual_name}.{target_col}' could not be resolved on managed view '{actual_name}'"
+                                    ));
+                                };
+                                (resolved, None)
                             }
+                        };
+                        let col_ckey = canonical_view_key(&actual_col);
+                        let m = CatalogMutation::UpsertColumnComment {
+                            view_name: actual_name.clone(),
+                            column_name: actual_col,
+                            comment: col_comment,
+                            expected_base_rev: Some(
+                                local_revs.get(&ckey).copied().unwrap_or(0),
+                            ),
+                        };
+                        let dedup_key = (ckey, Some(col_ckey));
+                        if let Some(&pos) = seen_idx.get(&dedup_key) {
+                            muts[pos] = m;
+                        } else {
+                            seen_idx.insert(dedup_key, muts.len());
+                            muts.push(m);
                         }
+                    } else {
+                        let _ = conn.execute_batch("ROLLBACK");
+                        return Err(
+                            "COMMENT ON target must reference a managed view or view column in current catalog 'main' schema"
+                                .to_string(),
+                        );
                     }
                 }
             }
@@ -2001,6 +2033,7 @@ mod tests {
             .execute_catalog_ddl_with_deadline(
                 "CREATE VIEW v_queued_timeout AS SELECT 1 AS x",
                 deadline,
+                true,
             )
             .await
             .unwrap_err();
@@ -2174,21 +2207,24 @@ mod tests {
         let gate_b = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
         let exec_b = Executor::new(engine_b.clone(), gate_b, metrics_b, Some(coord_b.clone()), None);
 
-        // 1. Setup views A & B on Pod A with initial comments (`A = 甲`, `B = 旧`), sync Pod B
+        // 1. Setup views A & B (plus a local init-style physical table `local_seed`) on Pod A/B
+        for eng in [&engine_a, &engine_b] {
+            let conn = eng.open_dedicated_connection().unwrap();
+            conn.execute_batch("CREATE TABLE local_seed (k INT);").unwrap();
+        }
         let empty_a = Arc::new(ReservedBatches::empty(engine_a.memory_budget.clone()));
         exec_a
-            .execute_update_reserved("CREATE VIEW v_batch_a AS SELECT 1 AS c1", ConnTarget::Pooled, empty_a.clone(), "admin", None)
+            .execute_statement_update_unparameterized("CREATE VIEW v_batch_a AS SELECT 1 AS c1", ConnTarget::Pooled, "admin", None)
             .await
             .unwrap();
         exec_a
-            .execute_update_reserved("CREATE VIEW v_batch_b AS SELECT 2 AS c2", ConnTarget::Pooled, empty_a.clone(), "admin", None)
+            .execute_statement_update_unparameterized("CREATE VIEW v_batch_b AS SELECT 2 AS c2", ConnTarget::Pooled, "admin", None)
             .await
             .unwrap();
         exec_a
-            .execute_update_reserved(
+            .execute_statement_update_unparameterized(
                 "COMMENT ON VIEW v_batch_a IS '甲'; COMMENT ON VIEW v_batch_b IS '旧';",
                 ConnTarget::Pooled,
-                empty_a.clone(),
                 "admin",
                 None,
             )
@@ -2202,18 +2238,17 @@ mod tests {
 
         // 2. Pod A changes `v_batch_a` from `甲` -> `乙` (Pod B is now stale on A, fresh on B!)
         exec_a
-            .execute_update_reserved("COMMENT ON VIEW v_batch_a IS '乙'", ConnTarget::Pooled, empty_a.clone(), "admin", None)
+            .execute_statement_update_unparameterized("COMMENT ON VIEW v_batch_a IS '乙'", ConnTarget::Pooled, "admin", None)
             .await
             .unwrap();
 
-        // 3. Stale Pod B submits a homogeneous COMMENT batch through real `Executor::execute_update_reserved`
-        //    restoring A -> `甲` (equal to Pod B's stale local cache!) AND changing B -> `丙`!
+        // 3. Stale Pod B submits a homogeneous COMMENT batch through real `DoPutStatementUpdate` entry
+        //    (`execute_statement_update_unparameterized`) restoring A -> `甲` AND changing B -> `丙`!
         let empty_b = Arc::new(ReservedBatches::empty(engine_b.memory_budget.clone()));
         exec_b
-            .execute_update_reserved(
+            .execute_statement_update_unparameterized(
                 "COMMENT ON VIEW v_batch_a IS '甲'; COMMENT ON VIEW v_batch_b IS '丙';",
                 ConnTarget::Pooled,
-                empty_b.clone(),
                 "admin",
                 None,
             )
@@ -2227,16 +2262,71 @@ mod tests {
         assert_eq!(rec_a.view_comment.as_deref(), Some("甲"), "FA-P1-09 VIOLATED: stale target A intent dropped!");
         assert_eq!(rec_b.view_comment.as_deref(), Some("丙"));
 
-        // Mixed multi-statement DDL (CREATE + COMMENT) MUST STILL be rejected at real Executor entry!
+        // 4. FA-P1-09: Prepared/generic `execute_update_reserved` MUST reject multi-statement COMMENT batches!
         assert!(exec_b
             .execute_update_reserved(
-                "CREATE VIEW v_mixed_no AS SELECT 1; COMMENT ON VIEW v_mixed_no IS 'no';",
+                "COMMENT ON VIEW v_batch_a IS 'no'; COMMENT ON VIEW v_batch_b IS 'no';",
                 ConnTarget::Pooled,
-                empty_b,
+                empty_b.clone(),
                 "admin",
                 None,
             )
             .await
             .is_err());
+
+        // 5. FA-P1-09: Mixed managed view + local physical table column in COMMENT batch MUST FAIL CLOSED
+        //    and leave OB, writer Pod B, and peer Pod A completely untouched!
+        let err_unmanaged = exec_b
+            .execute_statement_update_unparameterized(
+                "COMMENT ON VIEW v_batch_a IS 'changed'; COMMENT ON COLUMN local_seed.k IS 'local only';",
+                ConnTarget::Pooled,
+                "admin",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_unmanaged.message().contains("not refer to a managed view"),
+            "unexpected error for unmanaged target: {}",
+            err_unmanaged.message()
+        );
+        // Verify authoritative store, Pod B (writer), and Pod A (peer) ALL unchanged
+        let after_reject = store.load_all().await.unwrap();
+        assert_eq!(
+            after_reject.records.iter().find(|r| r.view_name == "v_batch_a").unwrap().view_comment.as_deref(),
+            Some("甲"),
+            "FA-P1-09 VIOLATED: store mutated by rejected mixed COMMENT batch!"
+        );
+        for (label, eng, expected_v_comment) in [("pod-b", &engine_b, Some("甲")), ("pod-a", &engine_a, Some("乙"))] {
+            let conn = eng.open_dedicated_connection().unwrap();
+            let vc: Option<String> = conn
+                .query_row(
+                    "SELECT comment FROM duckdb_views() WHERE internal = false AND schema_name = 'main' AND view_name = 'v_batch_a'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(vc.as_deref(), expected_v_comment, "{label} v_batch_a comment mutated!");
+            let tc: Option<String> = conn
+                .query_row(
+                    "SELECT comment FROM duckdb_columns() WHERE internal = false AND schema_name = 'main' AND table_name = 'local_seed' AND column_name = 'k'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tc, None, "FA-P1-09 VIOLATED: {label} local_seed.k comment mutated!");
+        }
+
+        // Mixed multi-statement DDL (CREATE + COMMENT) MUST STILL be rejected!
+        assert!(exec_b
+            .execute_statement_update_unparameterized(
+                "CREATE VIEW v_mixed_no AS SELECT 1; COMMENT ON VIEW v_mixed_no IS 'no';",
+                ConnTarget::Pooled,
+                "admin",
+                None,
+            )
+            .await
+            .is_err());
+        let _ = empty_a;
     }
 }

@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use tonic::{Request, Response, Status};
 use crate::engine::classify::{classify_sql, StatementKind};
 use crate::engine::executor::{parse_grpc_timeout, ConnTarget, Executor};
 use crate::engine::params::{
-    estimate_expanded_param_bytes, estimate_schema_bytes, validate_schema_nesting_and_bytes,
+    estimate_expanded_param_bytes, validate_schema_nesting_and_bytes,
 };
 use crate::engine::spool::{MemoryBudget, MemoryReservation, ReservedBatches};
 use crate::error::FlightSqlError;
@@ -38,6 +38,7 @@ use crate::flight::ticket::{HandleKind, SignedHandlePayload, TicketSigner};
 use crate::flight::transaction::TransactionManager;
 use crate::middleware::auth::AuthResult;
 use crate::middleware::metrics::ServerMetrics;
+use crate::middleware::metrics_layer::tonic_code_name;
 use crate::run_mode::RunMode;
 
 const MAX_PREPARED_STATEMENTS: usize = 10_000;
@@ -139,12 +140,13 @@ impl Drop for RebuildLeaderGuard {
     }
 }
 
-/// Estimate metadata footprint (SQL text + recursive Arrow schema fields/metadata + overhead)
-/// charged to `MemoryBudget` for each cached `PreparedEntry` (FA-P1-04/05).
-fn estimate_prepared_meta_bytes(sql: &str, schema: &Schema) -> usize {
-    sql.len()
-        .saturating_add(estimate_schema_bytes(schema))
-        .saturating_add(256)
+/// Validate Arrow schema nesting depth and compute metadata footprint (SQL text + recursive
+/// Arrow schema fields/metadata + overhead) charged to `MemoryBudget` for each cached
+/// `PreparedEntry` (fail-closed, zero silent fallback — closes FA-P1-04/05).
+fn estimate_prepared_meta_bytes(sql: &str, schema: &Schema) -> Result<usize, Status> {
+    let schema_bytes =
+        validate_schema_nesting_and_bytes(schema).map_err(Status::invalid_argument)?;
+    Ok(sql.len().saturating_add(schema_bytes).saturating_add(256))
 }
 
 pub struct PreparedEntry {
@@ -311,23 +313,25 @@ struct WriteExecRecord {
     owner_sub: String,
     owner_role: String,
     created_at: Instant,
+    seq: u64,
 }
 
 /// RAII rollback guard for `WriteExecRegistry::register_pending`: automatically removes the
-/// `Pending` record and refunds the atomic slot if ticket signing fails, and ONLY enqueues the
+/// `Pending` record and refunds the atomic slot if ticket signing fails, and ONLY indexes the
 /// TTL entry inside `commit()` AFTER signing succeeds (closes R2-P2-02).
 struct WriteExecRegGuard<'a> {
     registry: &'a WriteExecRegistry,
     exec_id: [u8; 16],
     created_at: Instant,
+    seq: u64,
     committed: bool,
 }
 
 impl<'a> WriteExecRegGuard<'a> {
     fn commit(mut self) {
         self.committed = true;
-        if let Ok(mut q) = self.registry.expiry_queue.lock() {
-            q.push_back((self.created_at, self.exec_id));
+        if let Ok(mut idx) = self.registry.expiry_index.lock() {
+            idx.insert((self.created_at, self.seq, self.exec_id));
         }
     }
 }
@@ -343,14 +347,14 @@ impl Drop for WriteExecRegGuard<'_> {
 /// At-most-once execution registry for unclaimed one-shot Flight SQL query tickets (closes FA-P1-14,
 /// R3-P1-02, and R2-P2-02).
 /// - Tracks ONLY unclaimed pending tickets; `claim_once` atomically removes the pending record inside
-///   the DashMap shard write lock and immediately refunds `active_count`, so steady-state RW-txn
-///   `SELECT` traffic NEVER exhausts capacity while replays STILL deterministically hit `Vacant` ->
-///   `FAILED_PRECONDITION`!
-/// - `expiry_queue` is only appended inside `commit()` after signing succeeds, and incremental
-///   eviction bounds TOTAL queue items scanned per call (strict O(k) mutex hold).
+///   the DashMap shard write lock, refunds `active_count`, AND immediately removes the exact
+///   `(created_at, seq, exec_id)` key from the ordered `BTreeSet` expiry index in O(log N) so an
+///   unconsumed head can NEVER pin subsequent claimed entries in memory!
+/// - Background `cleanup_expired` evicts expired entries in bounded lock-releasing batches of 256.
 pub struct WriteExecRegistry {
     records: DashMap<[u8; 16], WriteExecRecord>,
-    expiry_queue: Mutex<VecDeque<(Instant, [u8; 16])>>,
+    expiry_index: Mutex<BTreeSet<(Instant, u64, [u8; 16])>>,
+    seq_counter: AtomicU64,
     active_count: AtomicUsize,
     max_entries: usize,
     ttl: Duration,
@@ -364,7 +368,8 @@ impl WriteExecRegistry {
     pub fn with_limits(max_entries: usize, ttl: Duration) -> Self {
         Self {
             records: DashMap::new(),
-            expiry_queue: Mutex::new(VecDeque::new()),
+            expiry_index: Mutex::new(BTreeSet::new()),
+            seq_counter: AtomicU64::new(1),
             active_count: AtomicUsize::new(0),
             max_entries: max_entries.max(1),
             ttl,
@@ -378,39 +383,39 @@ impl WriteExecRegistry {
 
     #[cfg(test)]
     pub fn queue_len(&self) -> usize {
-        self.expiry_queue
+        self.expiry_index
             .lock()
             .map(|q| q.len())
             .unwrap_or(0)
     }
 
-    /// Incrementally scan up to `max_scan` entries from the front of the FIFO expiry deque in strict
-    /// O(max_scan) time, discarding already-claimed IDs and evicting expired unclaimed records (R2-P2-02).
+    /// Incrementally pop up to `max_scan` expired entries from the ordered `BTreeSet` expiry index,
+    /// releasing `expiry_index` BEFORE touching DashMap shards (zero nested locks, O(k log N), R2-P2-02).
     fn evict_expired_incremental(&self, max_scan: usize) -> usize {
         let now = Instant::now();
-        let mut removed = 0usize;
-        let mut scanned = 0usize;
-        let mut q = self.expiry_queue.lock().unwrap_or_else(|e| e.into_inner());
-        while scanned < max_scan {
-            match q.front() {
-                Some((ts, _)) if now.duration_since(*ts) >= self.ttl => {
-                    scanned += 1;
-                    let (_, id) = q.pop_front().unwrap();
-                    if self
-                        .records
-                        .remove_if(&id, |_, rec| now.duration_since(rec.created_at) >= self.ttl)
-                        .is_some()
-                    {
-                        self.active_count.fetch_sub(1, Ordering::AcqRel);
-                        removed += 1;
+        let mut popped: Vec<[u8; 16]> = Vec::new();
+        {
+            let mut idx = self.expiry_index.lock().unwrap_or_else(|e| e.into_inner());
+            while popped.len() < max_scan {
+                match idx.first() {
+                    Some(&(ts, _, _)) if now.duration_since(ts) >= self.ttl => {
+                        if let Some((_, _, id)) = idx.pop_first() {
+                            popped.push(id);
+                        }
                     }
+                    _ => break,
                 }
-                // Opportunistically drop front entries that were already claimed & removed from `records`
-                Some((_, id)) if !self.records.contains_key(id) => {
-                    scanned += 1;
-                    q.pop_front();
-                }
-                _ => break,
+            }
+        }
+        let mut removed = 0usize;
+        for id in popped {
+            if self
+                .records
+                .remove_if(&id, |_, rec| now.duration_since(rec.created_at) >= self.ttl)
+                .is_some()
+            {
+                self.active_count.fetch_sub(1, Ordering::AcqRel);
+                removed += 1;
             }
         }
         removed
@@ -446,32 +451,37 @@ impl WriteExecRegistry {
         owner_sub: &str,
         owner_role: &str,
     ) -> Result<WriteExecRegGuard<'_>, Status> {
-        // Opportunistically trim already-claimed queue heads in O(1) so steady-state traffic keeps `expiry_queue` flat!
         let _ = self.evict_expired_incremental(4);
         self.try_reserve_slot()?;
         let now = Instant::now();
+        let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed);
         let replaced = self.records.insert(
             exec_id,
             WriteExecRecord {
                 owner_sub: owner_sub.to_string(),
                 owner_role: owner_role.to_string(),
                 created_at: now,
+                seq,
             },
         );
-        if replaced.is_some() {
+        if let Some(old_rec) = replaced {
             self.active_count.fetch_sub(1, Ordering::AcqRel);
+            if let Ok(mut idx) = self.expiry_index.lock() {
+                idx.remove(&(old_rec.created_at, old_rec.seq, exec_id));
+            }
         }
         Ok(WriteExecRegGuard {
             registry: self,
             exec_id,
             created_at: now,
+            seq,
             committed: false,
         })
     }
 
     /// Atomically claim and remove a pending one-shot write execution ID under the DashMap shard
-    /// write lock (closes FA-P1-14 AND R3-P1-02). Immediately refunds `active_count` on consumption
-    /// while all future replays deterministically hit `Vacant` -> `FAILED_PRECONDITION`!
+    /// write lock (closes FA-P1-14, R3-P1-02, and R2-P2-02). Immediately refunds `active_count`
+    /// AND deletes its exact key from `expiry_index` after releasing the shard lock!
     pub fn claim_once(
         &self,
         exec_id: &[u8; 16],
@@ -479,31 +489,50 @@ impl WriteExecRegistry {
         req_role: &str,
     ) -> Result<(), Status> {
         use dashmap::mapref::entry::Entry;
-        match self.records.entry(*exec_id) {
-            Entry::Vacant(_) => Err(Status::failed_precondition(
-                "Write query ticket has already been executed, expired, or originated on another replica; replay rejected",
-            )),
+        let removed_key = match self.records.entry(*exec_id) {
+            Entry::Vacant(_) => {
+                return Err(Status::failed_precondition(
+                    "Write query ticket has already been executed, expired, or originated on another replica; replay rejected",
+                ));
+            }
             Entry::Occupied(occ) => {
                 if occ.get().owner_sub != req_sub || occ.get().owner_role != req_role {
                     return Err(Status::permission_denied(
                         "Write query ticket does not belong to current authenticated caller",
                     ));
                 }
-                let expired = Instant::now().duration_since(occ.get().created_at) >= self.ttl;
+                let created_at = occ.get().created_at;
+                let seq = occ.get().seq;
+                let expired = Instant::now().duration_since(created_at) >= self.ttl;
                 occ.remove();
                 self.active_count.fetch_sub(1, Ordering::AcqRel);
-                if expired {
-                    return Err(Status::failed_precondition(
-                        "Write query ticket has expired; replay rejected",
-                    ));
-                }
-                Ok(())
+                (created_at, seq, expired)
             }
+        };
+        // Remove exact `(created_at, seq, exec_id)` AFTER releasing DashMap shard lock (zero nested locks!)
+        if let Ok(mut idx) = self.expiry_index.lock() {
+            idx.remove(&(removed_key.0, removed_key.1, *exec_id));
         }
+        if removed_key.2 {
+            return Err(Status::failed_precondition(
+                "Write query ticket has expired; replay rejected",
+            ));
+        }
+        Ok(())
     }
 
+    /// Evict expired pending records in bounded lock-releasing batches of 256 (closes R2-P2-02).
     pub fn cleanup_expired(&self) -> usize {
-        self.evict_expired_incremental(usize::MAX)
+        const BATCH_LIMIT: usize = 256;
+        let mut total = 0usize;
+        loop {
+            let removed = self.evict_expired_incremental(BATCH_LIMIT);
+            total = total.saturating_add(removed);
+            if removed < BATCH_LIMIT {
+                break;
+            }
+        }
+        total
     }
 }
 
@@ -542,9 +571,102 @@ pub fn schema_to_ipc_bytes(schema: &Schema) -> Result<bytes::Bytes, Status> {
     Ok(bytes.into())
 }
 
+/// Final outer `DoGet` stream wrapper enforcing:
+/// 1. Immediate release of `active_res` (`MemoryReservation`) on completion, error, or early client drop;
+/// 2. Exactly-once canonical UPPER_SNAKE gRPC status recording (`OK`, `DEADLINE_EXCEEDED`,
+///    `RESOURCE_EXHAUSTED`, `INTERNAL`, `CANCELLED`, etc.) across upstream engine errors, IPC
+///    encoding budget rejections, AND `FlightDataEncoder`'s own internal failures (closes FA-P2-06).
+struct GuardedDoGetStream<S> {
+    inner: std::pin::Pin<Box<S>>,
+    active_res: Arc<Mutex<Option<MemoryReservation>>>,
+    extra_res: Option<Arc<Mutex<Option<MemoryReservation>>>>,
+    metrics: ServerMetrics,
+    start: Instant,
+    recorded_terminal: bool,
+}
+
+impl<S> GuardedDoGetStream<S> {
+    fn new(
+        inner: S,
+        active_res: Arc<Mutex<Option<MemoryReservation>>>,
+        extra_res: Option<Arc<Mutex<Option<MemoryReservation>>>>,
+        metrics: ServerMetrics,
+    ) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            active_res,
+            extra_res,
+            metrics,
+            start: Instant::now(),
+            recorded_terminal: false,
+        }
+    }
+
+    fn release_all_reservations(&self) {
+        if let Ok(mut g) = self.active_res.lock() {
+            *g = None;
+        }
+        if let Some(ref extra) = self.extra_res {
+            if let Ok(mut g) = extra.lock() {
+                *g = None;
+            }
+        }
+    }
+
+    fn record_terminal_once(&mut self, code_name: &'static str, is_error: bool) {
+        if !self.recorded_terminal {
+            self.recorded_terminal = true;
+            self.release_all_reservations();
+            self.metrics
+                .record_request("DoGet", code_name, self.start.elapsed().as_secs_f64());
+            if is_error {
+                self.metrics.record_error(code_name);
+            }
+        }
+    }
+}
+
+impl<S> futures::Stream for GuardedDoGetStream<S>
+where
+    S: futures::Stream<Item = Result<FlightData, Status>> + Send,
+{
+    type Item = Result<FlightData, Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(fd))) => Poll::Ready(Some(Ok(fd))),
+            Poll::Ready(Some(Err(st))) => {
+                let code_name = tonic_code_name(st.code());
+                self.record_terminal_once(code_name, st.code() != tonic::Code::Ok);
+                Poll::Ready(Some(Err(st)))
+            }
+            Poll::Ready(None) => {
+                self.record_terminal_once("OK", false);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S> Drop for GuardedDoGetStream<S> {
+    fn drop(&mut self) {
+        if !self.recorded_terminal {
+            self.record_terminal_once("CANCELLED", true);
+        } else {
+            self.release_all_reservations();
+        }
+    }
+}
+
 /// Encode streaming `(RecordBatch, MemoryReservation)` pairs while keeping EACH batch's
-/// `MemoryReservation` AND conservative IPC encoding output buffer reservation alive until
-/// `FlightDataEncoder` finishes encoding and yielding all frames for that batch (closes FA-P1-04).
+/// `MemoryReservation` AND conservative IPC encoding output buffer reservation alive ONLY for the
+/// active batch (releases the previous batch's reservation BEFORE pulling/reserving the next batch,
+/// closing R4-P2-01, FA-P1-04, and FA-P2-06!).
 fn encode_reserved_result_stream(
     schema: Arc<Schema>,
     batch_stream: std::pin::Pin<
@@ -555,13 +677,17 @@ fn encode_reserved_result_stream(
 ) -> DoGetStream {
     let active_res: Arc<Mutex<Option<MemoryReservation>>> = Arc::new(Mutex::new(None));
     let holder_for_feed = active_res.clone();
-    let metrics_feed = metrics.clone();
 
     let flight_stream = stream::unfold(batch_stream, move |mut s| {
         let holder = holder_for_feed.clone();
         let budget = memory_budget.clone();
-        let m = metrics_feed.clone();
         async move {
+            // R4-P2-01: FlightDataEncoder only polls the next batch AFTER flushing every encoded
+            // frame of the previous batch — release the previous batch's input+output reservation
+            // FIRST so adjacent batches never overlap in MemoryBudget!
+            if let Ok(mut g) = holder.lock() {
+                *g = None;
+            }
             match s.next().await {
                 Some(Ok((batch, mut res))) => {
                     // Reserve IPC serialization output buffer overhead before feeding FlightDataEncoder
@@ -575,23 +701,15 @@ fn encode_reserved_result_stream(
                             Some((Ok(batch), s))
                         }
                         Err(msg) => {
-                            if let Ok(mut g) = holder.lock() {
-                                *g = None;
-                            }
-                            m.record_error("RESOURCE_EXHAUSTED");
-                            Some((Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))), s))
+                            drop(res);
+                            Some((
+                                Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
+                                s,
+                            ))
                         }
                     }
                 }
-                Some(Err(st)) => {
-                    if let Ok(mut g) = holder.lock() {
-                        *g = None;
-                    }
-                    // FA-P2-06: Record mid-stream gRPC trailer errors into `flight_sql_errors_total`
-                    // (HTTP 200 response headers were already flushed before this batch error!)
-                    m.record_error(&format!("{:?}", st.code()));
-                    Some((Err(FlightError::Tonic(Box::new(st))), s))
-                }
+                Some(Err(st)) => Some((Err(FlightError::Tonic(Box::new(st))), s)),
                 None => None,
             }
         }
@@ -602,45 +720,75 @@ fn encode_reserved_result_stream(
         .build(flight_stream)
         .map_err(Status::from);
 
-    // Keep `active_res` alive until the outer encoded FlightData stream completes or drops!
-    let guarded = stream::unfold((Box::pin(encoder), active_res), |(mut enc, holder)| async move {
-        match enc.next().await {
-            Some(item) => Some((item, (enc, holder))),
-            None => {
-                if let Ok(mut g) = holder.lock() {
-                    *g = None;
-                }
-                None
-            }
-        }
-    });
-    Box::pin(guarded)
+    Box::pin(GuardedDoGetStream::new(encoder, active_res, None, metrics))
 }
 
-/// Encode pre-collected spooled batches while keeping their global `MemoryReservation` alive
-/// until the gRPC response stream completes or drops (FA-P1-04).
-fn encode_vec_batches_reserved(
+/// Encode pre-collected spooled / metadata batches while keeping BOTH their input `MemoryReservation`
+/// AND per-batch IPC encoding output reservation accounted against `MemoryBudget` (dropping each
+/// previous batch's output reservation before pulling the next, and recording final stream status
+/// once via `GuardedDoGetStream` — closes FA-P1-04, R4-P2-01, and FA-P2-06!).
+pub(crate) fn encode_vec_batches_reserved(
     schema: Arc<Schema>,
     batches: Vec<RecordBatch>,
     reservation: MemoryReservation,
+    memory_budget: Arc<MemoryBudget>,
+    metrics: ServerMetrics,
 ) -> DoGetStream {
-    let s = stream::unfold(
-        (batches.into_iter(), Some(reservation)),
-        |(mut iter, res)| async move {
+    let active_enc_res: Arc<Mutex<Option<MemoryReservation>>> = Arc::new(Mutex::new(None));
+    let input_res_holder: Arc<Mutex<Option<MemoryReservation>>> =
+        Arc::new(Mutex::new(Some(reservation)));
+    let holder_for_feed = active_enc_res.clone();
+    let input_for_feed = input_res_holder.clone();
+
+    let s = stream::unfold(batches.into_iter(), move |mut iter| {
+        let holder = holder_for_feed.clone();
+        let input_holder = input_for_feed.clone();
+        let budget = memory_budget.clone();
+        async move {
+            // Release prior batch's IPC output buffer reservation before encoding next batch
+            if let Ok(mut g) = holder.lock() {
+                *g = None;
+            }
             match iter.next() {
-                Some(b) => Some((Ok(b), (iter, res))),
+                Some(batch) => {
+                    let enc_overhead = batch.get_array_memory_size().max(64);
+                    match budget.try_reserve(enc_overhead) {
+                        Ok(enc_res) => {
+                            if let Ok(mut g) = holder.lock() {
+                                *g = Some(enc_res);
+                            }
+                            Some((Ok(batch), iter))
+                        }
+                        Err(msg) => {
+                            if let Ok(mut g) = input_holder.lock() {
+                                *g = None;
+                            }
+                            Some((
+                                Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
+                                iter,
+                            ))
+                        }
+                    }
+                }
                 None => {
-                    drop(res);
+                    if let Ok(mut g) = input_holder.lock() {
+                        *g = None;
+                    }
                     None
                 }
             }
-        },
-    );
+        }
+    });
     let encoder = FlightDataEncoderBuilder::new()
         .with_schema(schema)
         .build(s)
         .map_err(Status::from);
-    Box::pin(encoder)
+    Box::pin(GuardedDoGetStream::new(
+        encoder,
+        active_enc_res,
+        Some(input_res_holder),
+        metrics,
+    ))
 }
 
 /// RAII guard for bounded waiters queued on `param_decode_sem` (closes R3-P1-01).
@@ -792,6 +940,61 @@ where
                                 Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
                                 s,
                             ));
+                        }
+                    }
+                    // FA-P1-04: Validate Arrow IPC Schema nesting depth (including Dictionary &
+                    // RunEndEncoded) ON THE WIRE SCHEMA FRAME BEFORE FlightRecordBatchStream
+                    // decodes or allocates a single RecordBatch! Fails closed with InvalidArgument
+                    // if the flatbuffer header itself exceeds verifier depth or is malformed.
+                    if !fd.data_header.is_empty() {
+                        let header_bytes: &[u8] = if fd.data_header.len() >= 8
+                            && fd.data_header[..4] == [0xFF, 0xFF, 0xFF, 0xFF]
+                        {
+                            &fd.data_header[8..]
+                        } else {
+                            &fd.data_header
+                        };
+                        match arrow_ipc::root_as_message(header_bytes) {
+                            Ok(ipc_msg) => {
+                                if ipc_msg.header_type() == arrow_ipc::MessageHeader::Schema {
+                                    if let Some(fb_schema) = ipc_msg.header_as_schema() {
+                                        let wire_schema =
+                                            match arrow_ipc::convert::try_fb_to_schema(fb_schema) {
+                                                Ok(s) => s,
+                                                Err(e) => {
+                                                    return Some((
+                                                        Err(FlightError::Tonic(Box::new(
+                                                            Status::invalid_argument(format!(
+                                                                "Invalid Arrow IPC parameter schema: {e}"
+                                                            )),
+                                                        ))),
+                                                        s,
+                                                    ));
+                                                }
+                                            };
+                                        if let Err(msg) =
+                                            validate_schema_nesting_and_bytes(&wire_schema)
+                                        {
+                                            return Some((
+                                                Err(FlightError::Tonic(Box::new(
+                                                    Status::invalid_argument(msg),
+                                                ))),
+                                                s,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                return Some((
+                                    Err(FlightError::Tonic(Box::new(Status::invalid_argument(
+                                        format!(
+                                            "Invalid or excessively nested Arrow IPC message header: {e}"
+                                        ),
+                                    )))),
+                                    s,
+                                ));
+                            }
                         }
                     }
                     Some((Ok(fd), s))
@@ -958,7 +1161,8 @@ async fn ensure_prepared_entry_coalesced(
                     let prep = executor
                         .prepare_statement(&sql, target, req_sub, req_role, client_timeout)
                         .await?;
-                    let final_meta_bytes = estimate_prepared_meta_bytes(&sql, &prep.dataset_schema);
+                    let final_meta_bytes =
+                        estimate_prepared_meta_bytes(&sql, &prep.dataset_schema)?;
                     if final_meta_bytes > meta_reservation.bytes() {
                         meta_reservation
                             .reserve_more(final_meta_bytes - meta_reservation.bytes())
@@ -1132,6 +1336,8 @@ pub async fn do_get_statement(
                 schema,
                 batches,
                 reservation,
+                executor.engine.memory_budget.clone(),
+                executor.metrics.clone(),
             )));
         }
         return Err(Status::failed_precondition(
@@ -1181,10 +1387,9 @@ async fn do_put_statement_update_inner(
 ) -> Result<i64, Status> {
     let txn_id = ticket.transaction_id.as_ref().map(|b| b.to_vec());
     let target = resolve_target(txns, txn_id.as_deref(), sub, role)?;
-    let empty_params = Arc::new(ReservedBatches::empty(executor.engine.memory_budget.clone()));
 
     executor
-        .execute_update_reserved(&ticket.query, target, empty_params, role, client_timeout)
+        .execute_statement_update_unparameterized(&ticket.query, target, role, client_timeout)
         .await
 }
 
@@ -1216,7 +1421,7 @@ pub async fn do_action_create_prepared_statement(
         .prepare_statement(&query.query, target, &sub, &role, client_timeout)
         .await?;
 
-    let final_meta_bytes = estimate_prepared_meta_bytes(&query.query, &prep.dataset_schema);
+    let final_meta_bytes = estimate_prepared_meta_bytes(&query.query, &prep.dataset_schema)?;
     if final_meta_bytes > meta_reservation.bytes() {
         meta_reservation
             .reserve_more(final_meta_bytes - meta_reservation.bytes())
@@ -1741,6 +1946,8 @@ pub async fn do_get_prepared_statement(
                 schema,
                 batches,
                 reservation,
+                executor.engine.memory_budget.clone(),
+                executor.metrics.clone(),
             )));
         }
         return Err(Status::failed_precondition(
@@ -3339,6 +3546,217 @@ mod tests {
             .unwrap()
             .code(),
             tonic::Code::FailedPrecondition
+        );
+    }
+
+    #[tokio::test]
+    async fn test_r5_p2_expiry_index_overlap_peak_and_stream_metrics() {
+        use arrow::array::Int32Array;
+        use arrow_schema::{DataType, Field};
+        use crate::middleware::metrics::MetricsState;
+
+        // 1. R2-P2-02: Capacity 2 holding unconsumed head Ticket 1 while repeatedly registering
+        //    and claiming slot 2 x 50 -> `active_len == 1` AND `queue_len == 1` (ZERO backlog!).
+        let reg = WriteExecRegistry::with_limits(2, Duration::from_secs(300));
+        let head_id = *uuid::Uuid::new_v4().as_bytes();
+        let g_head = reg.register_pending_guard(head_id, "admin", "admin").unwrap();
+        g_head.commit();
+        assert_eq!(reg.active_len(), 1);
+        assert_eq!(reg.queue_len(), 1);
+
+        for _ in 0..50 {
+            let id = *uuid::Uuid::new_v4().as_bytes();
+            let g = reg.register_pending_guard(id, "admin", "admin").unwrap();
+            g.commit();
+            reg.claim_once(&id, "admin", "admin").unwrap();
+        }
+        assert_eq!(reg.active_len(), 1);
+        assert_eq!(
+            reg.queue_len(),
+            1,
+            "R2-P2-02 VIOLATED: claimed entries accumulated behind unconsumed head!"
+        );
+
+        // 2. R4-P2-01 + FA-P2-06: Two batches of size B streamed under tight 3B budget MUST
+        //    complete cleanly (previous batch's 2B reservation released BEFORE pulling & reserving
+        //    next batch's output IPC buffer -> never hits 4B!), record DoGet OK once, and refund to 0!
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let vals: Vec<i32> = (0..1024).collect();
+        let b1 = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vals.clone()))])
+            .unwrap();
+        let b2 = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vals))])
+            .unwrap();
+        let batch_sz = b1.get_array_memory_size().max(64);
+        // Tight budget = 3 * batch_sz + 128 (strictly < 4 * batch_sz, would fail before R4-P2-01 fix!)
+        let tight_budget = Arc::new(MemoryBudget::new(batch_sz * 3 + 128));
+        let r1 = tight_budget.try_reserve(batch_sz).unwrap();
+        let r2 = tight_budget.try_reserve(batch_sz).unwrap();
+
+        let ms_ok = MetricsState::new();
+        let input_stream = Box::pin(stream::iter(vec![Ok((b1.clone(), r1)), Ok((b2.clone(), r2))]));
+        let mut out_ok = encode_reserved_result_stream(
+            schema.clone(),
+            input_stream,
+            tight_budget.clone(),
+            ms_ok.metrics.clone(),
+        );
+        let mut frames = 0usize;
+        while let Some(item) = out_ok.next().await {
+            item.expect("R4-P2-01 VIOLATED: 2 batches overlapped at 4B under 3B budget!");
+            frames += 1;
+        }
+        assert!(frames >= 2);
+        assert_eq!(tight_budget.used_bytes(), 0);
+        let rendered_ok = ms_ok.encode();
+        assert!(
+            rendered_ok.contains("method=\"DoGet\",status=\"OK\"} 1"),
+            "FA-P2-06: expected DoGet OK=1, got:\n{rendered_ok}"
+        );
+
+        // 2b. Early drop mid-stream refunds budget to 0 and records CANCELLED once
+        let r_early = tight_budget.try_reserve(batch_sz).unwrap();
+        let ms_drop = MetricsState::new();
+        let early_stream = Box::pin(stream::iter(vec![Ok((b1.clone(), r_early))]));
+        {
+            let mut out_drop = encode_reserved_result_stream(
+                schema.clone(),
+                early_stream,
+                tight_budget.clone(),
+                ms_drop.metrics.clone(),
+            );
+            let _first = out_drop.next().await.unwrap().unwrap();
+        }
+        assert_eq!(tight_budget.used_bytes(), 0);
+        let rendered_drop = ms_drop.encode();
+        assert!(
+            rendered_drop.contains("error_type=\"CANCELLED\"} 1"),
+            "FA-P2-06: expected CANCELLED=1 on early drop, got:\n{rendered_drop}"
+        );
+
+        // 3. FA-P2-06: Upstream engine DEADLINE_EXCEEDED error records canonical UPPER_SNAKE
+        //    `DEADLINE_EXCEEDED` (NOT `DeadlineExceeded` Debug name!) AND never records `OK`!
+        let ms_to = MetricsState::new();
+        let err_stream = Box::pin(stream::iter(vec![Err(Status::deadline_exceeded("slow"))]));
+        let mut out_to = encode_reserved_result_stream(
+            schema.clone(),
+            err_stream,
+            tight_budget.clone(),
+            ms_to.metrics.clone(),
+        );
+        let mut saw_deadline = false;
+        while let Some(item) = out_to.next().await {
+            if let Err(st) = item {
+                assert_eq!(st.code(), tonic::Code::DeadlineExceeded);
+                saw_deadline = true;
+            }
+        }
+        assert!(saw_deadline);
+        let rendered_to = ms_to.encode();
+        assert!(
+            rendered_to.contains("error_type=\"DEADLINE_EXCEEDED\"} 1"),
+            "FA-P2-06: expected canonical DEADLINE_EXCEEDED=1, got:\n{rendered_to}"
+        );
+        assert!(
+            !rendered_to.contains("DeadlineExceeded"),
+            "FA-P2-06 VIOLATED: Debug label DeadlineExceeded leaked:\n{rendered_to}"
+        );
+        assert!(
+            !rendered_to.contains("method=\"DoGet\",status=\"OK\""),
+            "FA-P2-06 VIOLATED: timed-out DoGet falsely recorded OK:\n{rendered_to}"
+        );
+
+        // 4. FA-P2-06: FlightDataEncoder's OWN internal encoding error (mismatched batch schema)
+        //    MUST also be recorded once with canonical UPPER_SNAKE code!
+        let wrong_schema = Arc::new(Schema::new(vec![Field::new("other", DataType::Utf8, false)]));
+        let ms_enc = MetricsState::new();
+        let bad_res = tight_budget.try_reserve(batch_sz).unwrap();
+        let mut out_enc = encode_vec_batches_reserved(
+            wrong_schema,
+            vec![b1],
+            bad_res,
+            tight_budget.clone(),
+            ms_enc.metrics.clone(),
+        );
+        let mut saw_enc_err = false;
+        while let Some(item) = out_enc.next().await {
+            if item.is_err() {
+                saw_enc_err = true;
+            }
+        }
+        assert!(saw_enc_err, "Expected encoder error on mismatched batch schema");
+        assert_eq!(tight_budget.used_bytes(), 0);
+        let rendered_enc = ms_enc.encode();
+        assert!(
+            rendered_enc.contains("flight_sql_errors_total{"),
+            "FA-P2-06 VIOLATED: encoder internal error was not recorded in flight_sql_errors_total:\n{rendered_enc}"
+        );
+        assert!(
+            !rendered_enc.contains("method=\"DoGet\",status=\"OK\""),
+            "FA-P2-06 VIOLATED: encoder error recorded OK:\n{rendered_enc}"
+        );
+
+        // 5. FA-P1-04: Deeply nested `Dictionary(Int32, List^35)` IPC Schema frame is rejected
+        //    on the wire schema frame BEFORE any RecordBatch decode, refunding budget to 0!
+        let mut deep_dt = DataType::Int32;
+        for d in 0..35 {
+            deep_dt = DataType::List(Arc::new(Field::new(format!("d{d}"), deep_dt, true)));
+        }
+        let deep_dict_schema = Schema::new(vec![Field::new(
+            "bad_dict",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(deep_dt)),
+            true,
+        )]);
+        let bad_schema_frame = FlightData::from(SchemaAsIpc::new(
+            &deep_dict_schema,
+            &IpcWriteOptions::default(),
+        ));
+        let sem = Arc::new(Semaphore::new(4));
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let wire_budget = Arc::new(MemoryBudget::new(1024 * 1024));
+        let err_deep = collect_flight_data_batches_from_stream(
+            stream::iter(vec![Ok(bad_schema_frame)]),
+            sem.clone(),
+            waiters.clone(),
+            4,
+            wire_budget.clone(),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .expect("35-deep Dictionary IPC Schema frame must fail pre-decode");
+        assert_eq!(err_deep.code(), tonic::Code::InvalidArgument);
+        assert_eq!(wire_budget.used_bytes(), 0);
+
+        // 5b. Non-empty FlightData frame charged against MemoryBudget followed by stream stall ->
+        //     aborts with DeadlineExceeded and refunds charged wire bytes back to 0!
+        let valid_schema = Schema::new(vec![Field::new("x", DataType::Int32, false)]);
+        let valid_schema_frame = FlightData::from(SchemaAsIpc::new(
+            &valid_schema,
+            &IpcWriteOptions::default(),
+        ));
+        let charged_then_stalled = stream::iter(vec![Ok(valid_schema_frame)]).chain(stream::pending());
+        let err_stall = collect_flight_data_batches_from_stream(
+            charged_then_stalled,
+            sem,
+            waiters,
+            4,
+            wire_budget.clone(),
+            Instant::now() + Duration::from_millis(80),
+            Duration::from_millis(50),
+        )
+        .await
+        .err()
+        .expect("Charged-then-stalled upload must abort with DeadlineExceeded");
+        assert_eq!(
+            err_stall.code(),
+            tonic::Code::DeadlineExceeded,
+            "Unexpected error on charged-then-stalled upload: {err_stall}"
+        );
+        assert_eq!(
+            wire_budget.used_bytes(),
+            0,
+            "MemoryBudget must refund charged wire bytes to 0 after stalled disconnect!"
         );
     }
 }

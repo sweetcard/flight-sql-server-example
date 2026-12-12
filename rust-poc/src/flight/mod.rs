@@ -143,7 +143,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: CommandGetSqlInfo,
         _request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        metadata::do_get_sql_info(&self.sql_info, query)
+        metadata::do_get_sql_info(&self.executor, &self.sql_info, query)
     }
 
     async fn get_flight_info_catalogs(
@@ -244,7 +244,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         _query: CommandGetImportedKeys,
         _request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        metadata::do_get_imported_keys()
+        metadata::do_get_imported_keys(&self.executor)
     }
 
     async fn get_flight_info_exported_keys(
@@ -260,7 +260,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         _query: CommandGetExportedKeys,
         _request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        metadata::do_get_exported_keys()
+        metadata::do_get_exported_keys(&self.executor)
     }
 
     async fn get_flight_info_cross_reference(
@@ -276,7 +276,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         _query: CommandGetCrossReference,
         _request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        metadata::do_get_cross_reference()
+        metadata::do_get_cross_reference(&self.executor)
     }
 
     // ---- Statements ----

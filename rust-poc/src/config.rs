@@ -348,6 +348,32 @@ fn strip_duckdb_sql_context_lines(input: &str) -> String {
     joined.trim_end().to_string()
 }
 
+/// Determine the quote character (`'`, `"`, or `` ` ``) immediately preceding a URI's scheme
+/// (e.g., `'https://...` -> `Some('\'')`), or `None` if the URI is unquoted.
+fn detect_uri_opening_quote(text: &str, scheme_sep_abs: usize) -> Option<char> {
+    let bytes = text.as_bytes();
+    let mut s = scheme_sep_abs;
+    while s > 0
+        && (bytes[s - 1].is_ascii_alphanumeric() || matches!(bytes[s - 1], b'+' | b'-' | b'.'))
+    {
+        s -= 1;
+    }
+    if s > 0 {
+        match bytes[s - 1] {
+            b'\'' => Some('\''),
+            b'"' => Some('"'),
+            b'`' => Some('`'),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Redact URI userinfo (`scheme://userinfo@host...`, plus truncated `scheme://user:nonport`)
+/// scanning the FULL authority boundary — honoring SQL doubled quotes (`''`/`""`), backslash
+/// escapes (`\'`/`\"`), and NEVER terminating prematurely on `,`, `;`, `)`, or `]` inside
+/// userinfo before the final `@` (closes FA-P1-12).
 fn redact_uri_userinfo(input: &str) -> String {
     let mut out = input.to_string();
     let mut search = 0usize;
@@ -355,37 +381,70 @@ fn redact_uri_userinfo(input: &str) -> String {
         let Some(rel) = out[search..].find("://") else {
             break;
         };
-        let after_scheme = search + rel + 3;
+        let sep_abs = search + rel;
+        let opening_quote = detect_uri_opening_quote(&out, sep_abs);
+        let after_scheme = sep_abs + 3;
         let rest = &out[after_scheme..];
-        let mut delim = rest.len();
-        let mut at_pos = None;
-        for (idx, ch) in rest.char_indices() {
-            if ch == '@' {
-                at_pos = Some(idx);
+        let mut authority_end = rest.len();
+        let mut last_at = None;
+        let mut iter = rest.char_indices().peekable();
+        while let Some((idx, ch)) = iter.next() {
+            if let Some(q) = opening_quote {
+                if ch == '\\' {
+                    // Skip escaped char inside quoted literal
+                    let _ = iter.next();
+                    continue;
+                }
+                if ch == q {
+                    if let Some(&(_, next_ch)) = iter.peek() {
+                        if next_ch == q {
+                            // SQL doubled quote escape (`''` / `""`) inside quoted literal
+                            let _ = iter.next();
+                            continue;
+                        }
+                    }
+                    authority_end = idx;
+                    break;
+                }
+                if matches!(ch, '/' | '?' | '#' | '\r' | '\n') {
+                    authority_end = idx;
+                    break;
+                }
+            } else if matches!(ch, '/' | '?' | '#' | '\'' | '"' | '`' | '<' | '>')
+                || ch.is_whitespace()
+            {
+                authority_end = idx;
                 break;
             }
-            if matches!(ch, '/' | '?' | '#' | '\'' | '"' | ')' | ']' | ',') || ch.is_whitespace() {
-                delim = idx;
-                break;
+            if ch == '@' {
+                last_at = Some(idx);
             }
         }
-        if let Some(at) = at_pos {
-            if at < delim {
+        if let Some(at) = last_at {
+            if at < authority_end {
                 let abs_end = after_scheme + at;
-                out.replace_range(after_scheme..abs_end, "***REDACTED***");
-                search = after_scheme + "***REDACTED***".len() + 1;
+                if &out[after_scheme..abs_end] != "***REDACTED***" {
+                    out.replace_range(after_scheme..abs_end, "***REDACTED***");
+                    search = after_scheme + "***REDACTED***".len() + 1;
+                    continue;
+                }
+                search = abs_end + 1;
                 continue;
             }
         } else {
-            let authority = &rest[..delim];
-            if !authority.starts_with('[') {
+            let authority = &rest[..authority_end];
+            if !authority.starts_with('[') && authority != "***REDACTED***" {
                 if let Some(colon) = authority.find(':') {
-                    let after_colon = &authority[colon + 1..];
-                    let is_valid_port = !after_colon.is_empty()
-                        && after_colon.bytes().all(|b| b.is_ascii_digit())
-                        && after_colon.parse::<u16>().is_ok();
+                    let after_colon_raw = &authority[colon + 1..];
+                    // Strip trailing syntactic punctuation (e.g. `https://host:9000)`) ONLY when
+                    // checking whether the suffix is an ordinary numeric port!
+                    let after_colon_port =
+                        after_colon_raw.trim_end_matches(|c| matches!(c, ')' | ']' | ',' | ';'));
+                    let is_valid_port = !after_colon_port.is_empty()
+                        && after_colon_port.bytes().all(|b| b.is_ascii_digit())
+                        && after_colon_port.parse::<u16>().is_ok();
                     if !is_valid_port {
-                        let abs_end = after_scheme + delim;
+                        let abs_end = after_scheme + authority_end;
                         out.replace_range(after_scheme..abs_end, "***REDACTED***");
                         search = after_scheme + "***REDACTED***".len();
                         continue;
@@ -399,9 +458,10 @@ fn redact_uri_userinfo(input: &str) -> String {
 }
 
 /// Redact the ENTIRE query string (`?...`) of any `scheme://...` URI (FA-P1-12) so unknown
-/// signing/auth parameters (`?sig=`, `?parts=a,b&custom=CANARY`, etc.) can NEVER leak,
-/// respecting outer quote delimiters (so commas/semicolons/parens inside query values NEVER stop
-/// redaction prematurely!) plus fallback scrubbing of standalone `?key=val` / `&key=val` fragments.
+/// signing/auth parameters (`?sig=`, `?label=O''Brien&custom=CANARY`, etc.) can NEVER leak,
+/// honoring SQL doubled quote escapes (`''`/`""`), backslash escapes (`\'`/`\"`), and unclosed
+/// quote tails (fail-closed to end of text!), plus fallback scrubbing of standalone `?key=val` /
+/// `&key=val` fragments.
 fn redact_query_secrets(input: &str) -> String {
     let mut out = input.to_string();
     let mut search = 0usize;
@@ -409,41 +469,38 @@ fn redact_query_secrets(input: &str) -> String {
         let Some(rel) = out[search..].find("://") else {
             break;
         };
-        let scheme_start = {
-            let mut s = search + rel;
-            let bytes = out.as_bytes();
-            while s > 0
-                && (bytes[s - 1].is_ascii_alphanumeric()
-                    || matches!(bytes[s - 1], b'+' | b'-' | b'.'))
-            {
-                s -= 1;
-            }
-            s
-        };
-        let opening_quote: Option<char> = if scheme_start > 0 {
-            let prev = out.as_bytes()[scheme_start - 1];
-            match prev {
-                b'\'' => Some('\''),
-                b'"' => Some('"'),
-                b'`' => Some('`'),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let after_scheme = search + rel + 3;
+        let sep_abs = search + rel;
+        let opening_quote = detect_uri_opening_quote(&out, sep_abs);
+        let after_scheme = sep_abs + 3;
         let rest = &out[after_scheme..];
         let mut uri_end = rest.len();
         let mut q_pos = None;
-        for (idx, ch) in rest.char_indices() {
+        let mut iter = rest.char_indices().peekable();
+        while let Some((idx, ch)) = iter.next() {
             if ch == '?' && q_pos.is_none() {
                 q_pos = Some(idx);
             }
-            let stop = match opening_quote {
-                Some(q) => ch == q || matches!(ch, '\r' | '\n'),
-                None => ch.is_whitespace() || matches!(ch, '#' | '\'' | '"' | '`' | '<' | '>'),
-            };
-            if stop {
+            if let Some(q) = opening_quote {
+                if ch == '\\' {
+                    if let Some(&(_, next_ch)) = iter.peek() {
+                        if next_ch == q || next_ch == '\\' {
+                            let _ = iter.next();
+                            continue;
+                        }
+                    }
+                }
+                if ch == q {
+                    if let Some(&(_, next_ch)) = iter.peek() {
+                        if next_ch == q {
+                            // SQL doubled quote escape (`''` / `""`) does NOT close the string!
+                            let _ = iter.next();
+                            continue;
+                        }
+                    }
+                    uri_end = idx;
+                    break;
+                }
+            } else if ch.is_whitespace() || matches!(ch, '\'' | '"' | '`' | '<' | '>') {
                 uri_end = idx;
                 break;
             }
@@ -1248,6 +1305,37 @@ mod tests {
         let clean_unq = sanitize_error_message(unquoted_err);
         assert!(!clean_unq.contains("UNQUOTED_CANARY_888"), "Leaked trailing query param: {clean_unq}");
         assert!(clean_unq.contains("example.invalid/p?***REDACTED***"));
+
+        // FA-P1-12 R5: SQL doubled-quote escapes (`O''Brien`) inside quoted URIs, unclosed quoted
+        // URIs, AND userinfo punctuation (`,`, `)`, `@`, `''`) MUST NEVER leak trailing CANARY across
+        // redact_sql, sanitize_error_message, OR repeated sanitization!
+        let sql_escaped_q = "SELECT 'https://example.invalid/p?label=O''Brien&custom=CANARY_SQL_QUOTE'";
+        let err_escaped_q = "Binder Error: bad URI 'https://example.invalid/p?label=O''Brien&custom=CANARY_ERR_QUOTE'";
+        let unclosed_q = "Parser Error near 'https://example.invalid/p?label=O''Brien&custom=CANARY_UNCLOSED";
+        let userinfo_punct = "IO Error: GET https://u:abc,CANARY_UI_COMMA)x@example.invalid/p?k=CANARY_UI_TAIL failed";
+        let userinfo_quoted_sql = "SELECT 'https://u:O''Brien,CANARY_UI_SQL@example.invalid/p?a=O''Brien&custom=CANARY_BOTH'";
+        let normal_host_port = "IO Error: GET https://minio.local:9000/b/f.parquet failed (https://minio.local:9000)";
+
+        for (label, raw_in, canaries) in [
+            ("sql_escaped_q", sql_escaped_q, vec!["CANARY_SQL_QUOTE", "O''Brien"]),
+            ("err_escaped_q", err_escaped_q, vec!["CANARY_ERR_QUOTE", "O''Brien"]),
+            ("unclosed_q", unclosed_q, vec!["CANARY_UNCLOSED", "O''Brien"]),
+            ("userinfo_punct", userinfo_punct, vec!["CANARY_UI_COMMA", "CANARY_UI_TAIL", "u:abc"]),
+            ("userinfo_quoted_sql", userinfo_quoted_sql, vec!["CANARY_UI_SQL", "CANARY_BOTH", "O''Brien"]),
+        ] {
+            let r_sql = redact_sql(raw_in);
+            let r_err = sanitize_error_message(raw_in);
+            let r_double = sanitize_error_message(&redact_sql(raw_in));
+            for c in canaries {
+                assert!(!r_sql.contains(c), "[{label}] redact_sql leaked {c}: {r_sql}");
+                assert!(!r_err.contains(c), "[{label}] sanitize_error_message leaked {c}: {r_err}");
+                assert!(!r_double.contains(c), "[{label}] double sanitize leaked {c}: {r_double}");
+            }
+        }
+        // Normal host:port (even followed by `)`) MUST remain readable!
+        let clean_hp = sanitize_error_message(normal_host_port);
+        assert!(clean_hp.contains("minio.local:9000/b/f.parquet"), "host:port damaged: {clean_hp}");
+        assert!(clean_hp.contains("(https://minio.local:9000)"), "paren host:port damaged: {clean_hp}");
 
         // S3_ENDPOINT with embedded userinfo rejected by validate() AND even scheme-less endpoint hidden in Debug!
         let mut cfg_s3 = default_config();

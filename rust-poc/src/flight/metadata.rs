@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arrow::array::{Array, Int16Array, RecordBatch, StringArray};
-use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::sql::metadata::{GetTablesBuilder, SqlInfoData, SqlInfoDataBuilder};
 use arrow_flight::sql::{
     CommandGetCatalogs, CommandGetCrossReference, CommandGetDbSchemas, CommandGetExportedKeys,
@@ -12,7 +11,6 @@ use arrow_flight::sql::{
 use arrow_flight::{FlightDescriptor, FlightEndpoint, FlightInfo, Ticket};
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::types::Value as DV;
-use futures::{stream, TryStreamExt};
 use prost::Message;
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
@@ -21,12 +19,13 @@ use crate::config::sanitize_error_message;
 use crate::engine::executor::{
     await_with_deadline, compute_deadline, CancelInterruptGuard, Executor,
 };
-use crate::engine::params::estimate_schema_bytes;
+use crate::engine::params::validate_schema_nesting_and_bytes;
 use crate::engine::readonly_exec::{
     RawPreparedStmt, ReadOnlySnapshotCache, ReadOnlyTxnRollbackGuard,
 };
 use crate::engine::schema::introspect_table_schema_cached;
 use crate::engine::spool::MemoryReservation;
+use crate::flight::statement::encode_vec_batches_reserved;
 use crate::run_mode::RunMode;
 
 static SQL_KEYWORDS: &[&str] = &[
@@ -112,39 +111,22 @@ pub type DoGetStream = std::pin::Pin<
     Box<dyn futures::Stream<Item = Result<arrow_flight::FlightData, Status>> + Send>,
 >;
 
-fn encode_batches_stream(schema: Arc<Schema>, batches: Vec<RecordBatch>) -> DoGetStream {
-    let batch_stream = stream::iter(batches.into_iter().map(Ok));
-    let encoder = FlightDataEncoderBuilder::new()
-        .with_schema(schema)
-        .build(batch_stream)
-        .map_err(Status::from);
-    Box::pin(encoder)
-}
-
-/// Encode pre-collected batches while keeping their `MemoryReservation` alive until the gRPC
-/// stream finishes or is dropped by the client (FA-P1-04).
+/// Encode pre-collected metadata batches through the unified budget-aware & metrics-guarded
+/// `encode_vec_batches_reserved` pipeline (reserves IPC output buffer overhead per batch and
+/// records final `DoGet` status once, closing FA-P1-04 & FA-P2-06).
 fn encode_batches_stream_reserved(
+    executor: &Executor,
     schema: Arc<Schema>,
     batches: Vec<RecordBatch>,
     reservation: MemoryReservation,
 ) -> DoGetStream {
-    let batch_stream = stream::unfold(
-        (batches.into_iter(), Some(reservation)),
-        |(mut iter, res)| async move {
-            match iter.next() {
-                Some(b) => Some((Ok(b), (iter, res))),
-                None => {
-                    drop(res);
-                    None
-                }
-            }
-        },
-    );
-    let encoder = FlightDataEncoderBuilder::new()
-        .with_schema(schema)
-        .build(batch_stream)
-        .map_err(Status::from);
-    Box::pin(encoder)
+    encode_vec_batches_reserved(
+        schema,
+        batches,
+        reservation,
+        executor.engine.memory_budget.clone(),
+        executor.metrics.clone(),
+    )
 }
 
 /// Rewrap DuckDB batches into the exact Flight SQL wire schema, returning an explicit error
@@ -196,13 +178,24 @@ pub fn get_flight_info_sql_info(
 }
 
 pub fn do_get_sql_info(
+    executor: &Executor,
     sql_info: &SqlInfoData,
     query: CommandGetSqlInfo,
 ) -> Result<Response<DoGetStream>, Status> {
     let builder = query.into_builder(sql_info);
     let schema = builder.schema();
     let batch = builder.build().map_err(Status::from)?;
-    Ok(Response::new(encode_batches_stream(schema, vec![batch])))
+    let res = executor
+        .engine
+        .memory_budget
+        .try_reserve(batch.get_array_memory_size().max(64))
+        .map_err(Status::resource_exhausted)?;
+    Ok(Response::new(encode_batches_stream_reserved(
+        executor,
+        schema,
+        vec![batch],
+        res,
+    )))
 }
 
 // ---- Catalogs ----
@@ -233,6 +226,7 @@ pub async fn do_get_catalogs(
     let expected = catalogs_schema();
     let batches = rewrap_batches(&expected, batches)?;
     Ok(Response::new(encode_batches_stream_reserved(
+        executor,
         expected,
         batches,
         reservation,
@@ -278,6 +272,7 @@ pub async fn do_get_schemas(
     let expected = db_schemas_schema();
     let batches = rewrap_batches(&expected, batches)?;
     Ok(Response::new(encode_batches_stream_reserved(
+        executor,
         expected,
         batches,
         reservation,
@@ -383,8 +378,24 @@ pub async fn do_get_tables(
                     let list_stmt = RawPreparedStmt::prepare(&raw, &sql)
                         .map_err(|e| Status::internal(sanitize_error_message(&e)))?;
                     let mut list_stream = list_stmt
-                        .bind_and_execute_streaming(&params)
-                        .map_err(|e| Status::internal(sanitize_error_message(&e)))?;
+                        .bind_and_execute_streaming_checked(&params, || {
+                            cancel_ctx.check_abort(deadline).map_err(|st| {
+                                if st.code() == tonic::Code::DeadlineExceeded {
+                                    "INTERRUPT_DEADLINE_EXCEEDED".to_string()
+                                } else {
+                                    "INTERRUPT_CANCELLED".to_string()
+                                }
+                            })
+                        })
+                        .map_err(|e| {
+                            if e == "INTERRUPT_DEADLINE_EXCEEDED" {
+                                Status::deadline_exceeded("GetTables exceeded metadata timeout")
+                            } else if e == "INTERRUPT_CANCELLED" {
+                                Status::cancelled("GetTables interrupted")
+                            } else {
+                                Status::internal(sanitize_error_message(&e))
+                            }
+                        })?;
 
                     let mut table_rows: Vec<(String, String, String, String)> = Vec::new();
                     for batch_res in &mut list_stream {
@@ -493,12 +504,14 @@ pub async fn do_get_tables(
                                     Arc::new(empty_schema.clone())
                                 }
                             };
+                            let schema_bytes = validate_schema_nesting_and_bytes(tbl_schema.as_ref())
+                                .map_err(Status::invalid_argument)?;
                             let append_bytes = cat
                                 .len()
                                 .saturating_add(sch.len())
                                 .saturating_add(tbl.len())
                                 .saturating_add(ttype.len())
-                                .saturating_add(estimate_schema_bytes(tbl_schema.as_ref()))
+                                .saturating_add(schema_bytes)
                                 .saturating_add(64);
                             out_res
                                 .reserve_more(append_bytes)
@@ -562,6 +575,7 @@ pub async fn do_get_tables(
     };
 
     Ok(Response::new(encode_batches_stream_reserved(
+        executor,
         schema,
         vec![batch],
         reservation,
@@ -596,6 +610,7 @@ pub async fn do_get_table_types(
     let expected = table_types_schema();
     let batches = rewrap_batches(&expected, batches)?;
     Ok(Response::new(encode_batches_stream_reserved(
+        executor,
         expected,
         batches,
         reservation,
@@ -660,6 +675,7 @@ pub async fn do_get_primary_keys(
         rewrap_batches(&expected, raw_batches)?
     };
     Ok(Response::new(encode_batches_stream_reserved(
+        executor,
         expected,
         batches,
         reservation,
@@ -693,10 +709,16 @@ pub fn get_flight_info_imported_keys(
     flight_info_for_cmd(&query, &foreign_keys_schema(), request.into_inner())
 }
 
-pub fn do_get_imported_keys() -> Result<Response<DoGetStream>, Status> {
+pub fn do_get_imported_keys(executor: &Executor) -> Result<Response<DoGetStream>, Status> {
     let schema = foreign_keys_schema();
     let empty = RecordBatch::new_empty(schema.clone());
-    Ok(Response::new(encode_batches_stream(schema, vec![empty])))
+    let res = MemoryReservation::empty(executor.engine.memory_budget.clone());
+    Ok(Response::new(encode_batches_stream_reserved(
+        executor,
+        schema,
+        vec![empty],
+        res,
+    )))
 }
 
 pub fn get_flight_info_exported_keys(
@@ -706,10 +728,16 @@ pub fn get_flight_info_exported_keys(
     flight_info_for_cmd(&query, &foreign_keys_schema(), request.into_inner())
 }
 
-pub fn do_get_exported_keys() -> Result<Response<DoGetStream>, Status> {
+pub fn do_get_exported_keys(executor: &Executor) -> Result<Response<DoGetStream>, Status> {
     let schema = foreign_keys_schema();
     let empty = RecordBatch::new_empty(schema.clone());
-    Ok(Response::new(encode_batches_stream(schema, vec![empty])))
+    let res = MemoryReservation::empty(executor.engine.memory_budget.clone());
+    Ok(Response::new(encode_batches_stream_reserved(
+        executor,
+        schema,
+        vec![empty],
+        res,
+    )))
 }
 
 pub fn get_flight_info_cross_reference(
@@ -719,10 +747,16 @@ pub fn get_flight_info_cross_reference(
     flight_info_for_cmd(&query, &foreign_keys_schema(), request.into_inner())
 }
 
-pub fn do_get_cross_reference() -> Result<Response<DoGetStream>, Status> {
+pub fn do_get_cross_reference(executor: &Executor) -> Result<Response<DoGetStream>, Status> {
     let schema = foreign_keys_schema();
     let empty = RecordBatch::new_empty(schema.clone());
-    Ok(Response::new(encode_batches_stream(schema, vec![empty])))
+    let res = MemoryReservation::empty(executor.engine.memory_budget.clone());
+    Ok(Response::new(encode_batches_stream_reserved(
+        executor,
+        schema,
+        vec![empty],
+        res,
+    )))
 }
 
 // Keep unused imports clean if needed

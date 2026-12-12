@@ -335,17 +335,30 @@ async fn execute_catalog_ddl_locked(
             };
 
             let known_views: HashSet<String> = after.keys().cloned().collect();
+            let before_by_ckey: HashMap<String, (&String, &crate::catalog::reconciler::LocalViewSnapshot)> =
+                before
+                    .iter()
+                    .map(|(k, v)| (canonical_view_key(k), (k, v)))
+                    .collect();
+            let after_by_ckey: HashMap<String, (&String, &crate::catalog::reconciler::LocalViewSnapshot)> =
+                after
+                    .iter()
+                    .map(|(k, v)| (canonical_view_key(k), (k, v)))
+                    .collect();
             let mut muts = Vec::new();
 
-            let dropped: Vec<String> = before
-                .keys()
-                .filter(|name| !after.contains_key(*name))
-                .cloned()
+            // FA-P1-10: Match `before` and `after` by canonical ASCII key so a case-variant
+            // `CREATE OR REPLACE VIEW falivecase` replacing `FaLiveCase` emits a single UpsertView
+            // rather than a spurious DeleteView + UpsertView pair!
+            let dropped: Vec<String> = before_by_ckey
+                .iter()
+                .filter(|(ck, _)| !after_by_ckey.contains_key(*ck))
+                .map(|(_, (name, _))| (*name).clone())
                 .collect();
-            let created: Vec<String> = after
-                .keys()
-                .filter(|name| !before.contains_key(*name))
-                .cloned()
+            let created: Vec<String> = after_by_ckey
+                .iter()
+                .filter(|(ck, _)| !before_by_ckey.contains_key(*ck))
+                .map(|(_, (name, _))| (*name).clone())
                 .collect();
 
             // P0-04 / P1-02: Emit atomic authoritative `RenameView` with mandatory `expected_base_rev`
@@ -383,9 +396,9 @@ async fn execute_catalog_ddl_locked(
                     muts.push(CatalogMutation::DeleteView { view_name: name });
                 }
 
-                // Detect created, replaced, or comment-updated views
+                // Detect created, replaced, or comment-updated views (matched by canonical ASCII key)
                 for (name, after_v) in &after {
-                    match before.get(name) {
+                    match before_by_ckey.get(&canonical_view_key(name)).map(|(_, v)| *v) {
                         None => {
                             let deps = extract_view_dependencies(
                                 &conn,
@@ -1844,6 +1857,11 @@ mod tests {
             delta.records.len(),
             1,
             "FA-P1-10 VIOLATED: case-variant views created duplicate catalog records!"
+        );
+        assert_eq!(
+            delta.head_rev,
+            2,
+            "FA-P1-10: case-variant replace must emit a single UpsertView (rev 2), not Delete+Upsert!"
         );
         let conn = engine.open_dedicated_connection().unwrap();
         let val: i32 = conn

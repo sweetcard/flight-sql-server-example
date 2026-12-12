@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use duckdb::Connection;
 
-use crate::catalog::{CatalogState, ViewRecord};
+use crate::catalog::{canonical_view_key, CatalogState, ViewRecord};
 use crate::config::escape_sql_literal;
 use crate::engine::quote_ident;
 
@@ -226,17 +226,17 @@ pub fn extract_view_dependencies(
         );
     }
 
-    // Filter to known views (case-insensitive), exclude self and CTE names that shadow views
+    // Filter to known views (ASCII case-insensitive matching DuckDB, FA-P1-10), exclude self and CTE names that shadow views
     let lower_map: HashMap<String, String> = known_views
         .iter()
-        .map(|k| (k.to_lowercase(), k.clone()))
+        .map(|k| (canonical_view_key(k), k.clone()))
         .collect();
-    let self_lower = view_name.to_lowercase();
+    let self_lower = canonical_view_key(view_name);
 
     let mut resolved: Vec<String> = deps
         .into_iter()
         .filter_map(|d| {
-            let dl = d.to_lowercase();
+            let dl = canonical_view_key(&d);
             if dl == self_lower || cte_names.contains(&dl) {
                 None
             } else {
@@ -256,7 +256,7 @@ fn collect_cte_names(val: &serde_json::Value, out: &mut HashSet<String>) {
                 if let Some(serde_json::Value::Array(entries)) = cte_map.get("map") {
                     for entry in entries {
                         if let Some(k) = entry.get("key").and_then(|v| v.as_str()) {
-                            out.insert(k.to_lowercase());
+                            out.insert(canonical_view_key(k));
                         }
                     }
                 }
@@ -334,7 +334,7 @@ pub fn topological_sort_views(records: &[ViewRecord]) -> Vec<ViewRecord> {
     let by_name: HashMap<String, usize> = records
         .iter()
         .enumerate()
-        .map(|(i, r)| (r.view_name.to_lowercase(), i))
+        .map(|(i, r)| (canonical_view_key(&r.view_name), i))
         .collect();
 
     let n = records.len();
@@ -344,7 +344,7 @@ pub fn topological_sort_views(records: &[ViewRecord]) -> Vec<ViewRecord> {
     for (idx, rec) in records.iter().enumerate() {
         let mut seen_deps = HashSet::new();
         for dep in &rec.depends_on {
-            if let Some(&dep_idx) = by_name.get(&dep.to_lowercase()) {
+            if let Some(&dep_idx) = by_name.get(&canonical_view_key(dep)) {
                 if dep_idx != idx && seen_deps.insert(dep_idx) {
                     dependents[dep_idx].push(idx);
                     in_degree[idx] += 1;
@@ -405,12 +405,10 @@ pub fn reconcile_records(
     let mut active: Vec<ViewRecord> = Vec::new();
     let mut deleted: Vec<ViewRecord> = Vec::new();
     for rec in records {
-        // P2-07: Never regress a view if this replica already applied an equal or newer revision
-        let cur_applied = state
-            .applied_view_revs
-            .get(&rec.view_name)
-            .map(|v| *v)
-            .unwrap_or(0);
+        // P2-07 + FA-P1-10: Never regress a view if this replica already applied an equal or newer
+        // revision (MUST use canonical ASCII key so mixed-case view_name like `FaLiveCase` matches
+        // `applied_view_revs["falivecase"]`!).
+        let cur_applied = state.confirmed_revision(&rec.view_name);
         if rec.revision <= cur_applied {
             continue;
         }
@@ -694,5 +692,37 @@ mod tests {
                 .map(|s| s.as_str()),
             Some("编号")
         );
+    }
+
+    #[test]
+    fn test_fa_p1_10_reconciler_no_mixed_case_stale_regression() {
+        let engine = Engine::open(EngineConfig::default()).unwrap();
+        let conn = engine.open_dedicated_connection().unwrap();
+        let state = CatalogState::new();
+
+        // Simulate Pod 2 applying rev 2 (`falivecase` -> SELECT 2) locally before a stale
+        // background sync delta arrives carrying rev 1 (`FaLiveCase` -> SELECT 1)!
+        conn.execute_batch("CREATE OR REPLACE VIEW falivecase AS SELECT 2 AS v")
+            .unwrap();
+        state.confirm_applied("falivecase", 2);
+
+        let stale_delta = vec![ViewRecord {
+            view_name: "FaLiveCase".into(),
+            view_sql: "CREATE VIEW FaLiveCase AS SELECT 1 AS v".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 1,
+        }];
+        let report = reconcile_records(&conn, &stale_delta, &state);
+        assert_eq!(
+            report.applied_views, 0,
+            "Stale mixed-case delta MUST be skipped via canonical_view_key!"
+        );
+        let v: i32 = conn
+            .query_row("SELECT v FROM FaLiveCase", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 2, "Stale mixed-case delta regressed local view from rev 2 to rev 1!");
     }
 }

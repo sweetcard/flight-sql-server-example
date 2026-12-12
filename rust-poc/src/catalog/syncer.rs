@@ -389,7 +389,14 @@ async fn sync_once_detached_locked(
         );
 
         if all_drops_ok {
-            state.set_applied_fingerprint(Some(delta.fingerprint));
+            let cur_rev = state.applied_revision();
+            if delta.head_rev >= cur_rev {
+                state.set_applied_fingerprint(Some(delta.fingerprint));
+            } else {
+                // An overlapping local DDL committed a newer revision while this delta was in-flight;
+                // do not cache the stale fingerprint so the next poll reconciles cleanly.
+                state.set_applied_fingerprint(None);
+            }
             state.advance_revision(delta.head_rev);
             state.mark_sync_success();
             metrics.catalog_version.set(state.applied_revision());

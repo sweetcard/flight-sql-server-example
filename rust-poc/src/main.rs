@@ -166,10 +166,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let (coordinator, syncer) = if run_mode.should_start_catalog_sync() {
         let instance_id = uuid::Uuid::new_v4().to_string();
         let store: Arc<dyn CatalogStore> = Arc::new(
-            MysqlCatalogStore::from_url(&cfg.catalog_mysql_url)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?,
+            MysqlCatalogStore::from_url(&cfg.catalog_mysql_url).map_err(
+                |e| -> Box<dyn std::error::Error> {
+                    config::sanitize_error_message(&e.to_string()).into()
+                },
+            )?,
         );
-        let cat_state = Arc::new(CatalogState::new());
+        let cat_state = Arc::new(
+            CatalogState::new().with_drop_failure_flag(health_state.catalog_unhealthy.clone()),
+        );
         let coord = Arc::new(CatalogCoordinator::new(
             store.clone(),
             engine.clone(),

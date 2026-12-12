@@ -21,7 +21,10 @@ use crate::config::sanitize_error_message;
 use crate::engine::executor::{
     await_with_deadline, compute_deadline, CancelInterruptGuard, Executor,
 };
-use crate::engine::readonly_exec::{ReadOnlySnapshotCache, ReadOnlyTxnRollbackGuard};
+use crate::engine::params::estimate_schema_bytes;
+use crate::engine::readonly_exec::{
+    RawPreparedStmt, ReadOnlySnapshotCache, ReadOnlyTxnRollbackGuard,
+};
 use crate::engine::schema::introspect_table_schema_cached;
 use crate::engine::spool::MemoryReservation;
 use crate::run_mode::RunMode;
@@ -330,50 +333,12 @@ pub async fn do_get_tables(
     }
     sql.push_str(" ORDER BY table_catalog, table_schema, table_name");
 
-    let rem_for_meta = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
-    let (_, batches, _list_res) = executor
-        .execute_metadata_query(&sql, params, rem_for_meta)
-        .await?;
-
-    // Collect matched table tuples
-    let mut table_rows: Vec<(String, String, String, String)> = Vec::new();
-    for batch in &batches {
-        let c_arr = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| Status::internal("Expected Utf8 catalog_name"))?;
-        let s_arr = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| Status::internal("Expected Utf8 db_schema_name"))?;
-        let t_arr = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| Status::internal("Expected Utf8 table_name"))?;
-        let tt_arr = batch
-            .column(3)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| Status::internal("Expected Utf8 table_type"))?;
-        for row_idx in 0..batch.num_rows() {
-            table_rows.push((
-                if c_arr.is_null(row_idx) { String::new() } else { c_arr.value(row_idx).to_string() },
-                if s_arr.is_null(row_idx) { String::new() } else { s_arr.value(row_idx).to_string() },
-                t_arr.value(row_idx).to_string(),
-                tt_arr.value(row_idx).to_string(),
-            ));
-        }
-    }
-    drop(batches);
-    drop(_list_res);
-
-    // FA-P1-07: Bound concurrent `GetTables(include_schema=true)` work, share ONE frozen
-    // `ReadOnlyTxnRollbackGuard` + `ReadOnlySnapshotCache` across all tables (O(V+N) instead of O(N×V)),
-    // and attach `CancelInterruptGuard` + single absolute deadline!
-    let _prep_permit = await_with_deadline(
+    // FA-P1-04 + FA-P1-07: Single `OwnedSemaphorePermit` moved INTO `spawn_blocking`, ONE frozen
+    // `ReadOnlyTxnRollbackGuard` snapshot for BOTH table enumeration AND `include_schema=true`
+    // probing (eliminating dual-snapshot drift), incremental `MemoryBudget` reservation across
+    // table list + snapshot cache + builder output, and per-row cancel/deadline checks in BOTH
+    // schema and non-schema branches!
+    let prep_permit = await_with_deadline(
         deadline,
         executor.prepare_semaphore.clone().acquire_owned(),
         "GetTables timed out waiting for metadata concurrency budget",
@@ -391,12 +356,12 @@ pub async fn do_get_tables(
         deadline,
         tokio::task::spawn_blocking(
             move || -> Result<(Arc<Schema>, RecordBatch, MemoryReservation), Status> {
-                if cancel_ctx.is_cancelled() {
+                let _prep_permit = prep_permit;
+                if let Err(st) = cancel_ctx.check_abort(deadline) {
                     let _ = done_tx.send(());
-                    return Err(Status::cancelled("GetTables cancelled"));
+                    return Err(st);
                 }
 
-                // Clear builder filters since SQL already filtered (avoids double-filtering edge cases on empty strings)
                 let mut builder = GetTablesBuilder::new(
                     Option::<String>::None,
                     Option::<String>::None,
@@ -407,26 +372,93 @@ pub async fn do_get_tables(
                 let empty_schema = Schema::empty();
 
                 let out = (|| -> Result<(Arc<Schema>, RecordBatch, MemoryReservation), Status> {
+                    let raw = engine.open_raw_connection().map_err(Status::internal)?;
+                    let _active = cancel_ctx.bind_raw(&raw)?;
+                    let _ro_txn =
+                        ReadOnlyTxnRollbackGuard::begin(&raw).map_err(Status::internal)?;
+
+                    let mut work_res = MemoryReservation::empty(memory_budget.clone());
+
+                    // Enumerate matching tables INSIDE the exact same frozen read-only snapshot!
+                    let list_stmt = RawPreparedStmt::prepare(&raw, &sql)
+                        .map_err(|e| Status::internal(sanitize_error_message(&e)))?;
+                    let mut list_stream = list_stmt
+                        .bind_and_execute_streaming(&params)
+                        .map_err(|e| Status::internal(sanitize_error_message(&e)))?;
+
+                    let mut table_rows: Vec<(String, String, String, String)> = Vec::new();
+                    for batch_res in &mut list_stream {
+                        let batch = batch_res.map_err(|e| {
+                            if e.contains("INTERRUPT") || e.contains("Interrupted") {
+                                if cancel_ctx.timed_out.load(std::sync::atomic::Ordering::Acquire) {
+                                    Status::deadline_exceeded("GetTables exceeded metadata timeout")
+                                } else {
+                                    Status::cancelled("GetTables interrupted")
+                                }
+                            } else {
+                                Status::internal(sanitize_error_message(&e))
+                            }
+                        })?;
+                        cancel_ctx.check_abort(deadline)?;
+                        let c_arr = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .ok_or_else(|| Status::internal("Expected Utf8 catalog_name"))?;
+                        let s_arr = batch
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .ok_or_else(|| Status::internal("Expected Utf8 db_schema_name"))?;
+                        let t_arr = batch
+                            .column(2)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .ok_or_else(|| Status::internal("Expected Utf8 table_name"))?;
+                        let tt_arr = batch
+                            .column(3)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .ok_or_else(|| Status::internal("Expected Utf8 table_type"))?;
+                        for row_idx in 0..batch.num_rows() {
+                            cancel_ctx.check_abort(deadline)?;
+                            let cat = if c_arr.is_null(row_idx) {
+                                String::new()
+                            } else {
+                                c_arr.value(row_idx).to_string()
+                            };
+                            let sch = if s_arr.is_null(row_idx) {
+                                String::new()
+                            } else {
+                                s_arr.value(row_idx).to_string()
+                            };
+                            let tbl = t_arr.value(row_idx).to_string();
+                            let ttype = tt_arr.value(row_idx).to_string();
+                            let row_bytes = cat
+                                .len()
+                                .saturating_add(sch.len())
+                                .saturating_add(tbl.len())
+                                .saturating_add(ttype.len())
+                                .saturating_add(128);
+                            work_res
+                                .reserve_more(row_bytes)
+                                .map_err(Status::resource_exhausted)?;
+                            table_rows.push((cat, sch, tbl, ttype));
+                        }
+                    }
+                    drop(list_stream);
+                    drop(list_stmt);
+
+                    let mut out_res = MemoryReservation::empty(memory_budget.clone());
                     if include_schema {
-                        let raw = engine.open_raw_connection().map_err(Status::internal)?;
-                        let _active = cancel_ctx.bind_raw(&raw)?;
-                        let _ro_txn =
-                            ReadOnlyTxnRollbackGuard::begin(&raw).map_err(Status::internal)?;
                         let snapshot_cache =
                             ReadOnlySnapshotCache::load(&raw).map_err(Status::internal)?;
+                        work_res
+                            .reserve_more(snapshot_cache.estimated_bytes())
+                            .map_err(Status::resource_exhausted)?;
 
                         for (cat, sch, tbl, ttype) in table_rows {
-                            if cancel_ctx.is_cancelled() {
-                                return Err(Status::cancelled("GetTables cancelled"));
-                            }
-                            if let Some(dl) = deadline {
-                                if Instant::now() >= dl {
-                                    return Err(Status::deadline_exceeded(
-                                        "GetTables(include_schema=true) exceeded timeout",
-                                    ));
-                                }
-                            }
-                            // Per-view fault isolation: broken external view returns empty schema instead of failing getColumns()
+                            cancel_ctx.check_abort(deadline)?;
                             let tbl_schema = match introspect_table_schema_cached(
                                 &raw,
                                 &snapshot_cache,
@@ -437,7 +469,12 @@ pub async fn do_get_tables(
                                 Ok(s) => s,
                                 Err(e) => {
                                     if e.contains("INTERRUPT") || e.contains("Interrupted") {
-                                        if deadline.map(|dl| Instant::now() >= dl).unwrap_or(false)
+                                        if cancel_ctx
+                                            .timed_out
+                                            .load(std::sync::atomic::Ordering::Acquire)
+                                            || deadline
+                                                .map(|dl| Instant::now() >= dl)
+                                                .unwrap_or(false)
                                         {
                                             return Err(Status::deadline_exceeded(
                                                 "GetTables(include_schema=true) exceeded timeout",
@@ -455,6 +492,16 @@ pub async fn do_get_tables(
                                     Arc::new(empty_schema.clone())
                                 }
                             };
+                            let append_bytes = cat
+                                .len()
+                                .saturating_add(sch.len())
+                                .saturating_add(tbl.len())
+                                .saturating_add(ttype.len())
+                                .saturating_add(estimate_schema_bytes(tbl_schema.as_ref()))
+                                .saturating_add(64);
+                            out_res
+                                .reserve_more(append_bytes)
+                                .map_err(Status::resource_exhausted)?;
                             builder
                                 .append(&cat, &sch, &tbl, &ttype, tbl_schema.as_ref())
                                 .map_err(|e| {
@@ -463,6 +510,16 @@ pub async fn do_get_tables(
                         }
                     } else {
                         for (cat, sch, tbl, ttype) in table_rows {
+                            cancel_ctx.check_abort(deadline)?;
+                            let append_bytes = cat
+                                .len()
+                                .saturating_add(sch.len())
+                                .saturating_add(tbl.len())
+                                .saturating_add(ttype.len())
+                                .saturating_add(64);
+                            out_res
+                                .reserve_more(append_bytes)
+                                .map_err(Status::resource_exhausted)?;
                             builder
                                 .append(&cat, &sch, &tbl, &ttype, &empty_schema)
                                 .map_err(|e| {
@@ -475,10 +532,14 @@ pub async fn do_get_tables(
                     let batch = builder
                         .build()
                         .map_err(|e| Status::internal(format!("GetTablesBuilder build: {e}")))?;
-                    let res = memory_budget
-                        .try_reserve(batch.get_array_memory_size().max(64))
-                        .map_err(Status::resource_exhausted)?;
-                    Ok((out_schema, batch, res))
+                    let actual_bytes = batch.get_array_memory_size().max(64);
+                    if actual_bytes > out_res.bytes() {
+                        out_res
+                            .reserve_more(actual_bytes - out_res.bytes())
+                            .map_err(Status::resource_exhausted)?;
+                    }
+                    drop(work_res);
+                    Ok((out_schema, batch, out_res))
                 })();
                 let _ = done_tx.send(());
                 out

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,30 +83,27 @@ impl CatalogSyncer {
             tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let conn = engine_c.open_dedicated_connection()?;
 
-                // P1-23 / FA-P1-10: Clean unmanaged local views (matching by canonical ASCII key)
-                // BEFORE reconciling authoritative views so managed views are never broken by a post-drop!
-                let auth_active: HashSet<String> = records
-                    .iter()
-                    .filter(|r| !r.deleted)
-                    .map(|r| crate::catalog::canonical_view_key(&r.view_name))
-                    .collect();
+                // P1-23 / FA-P1-08 / FA-P1-10: Drop ALL pre-existing local user views in `main`
+                // BEFORE reconciling authoritative views from CatalogStore. In stateless multi-instance
+                // mode, CatalogStore is the single authoritative source of truth for `main` views;
+                // clearing pre-existing `INIT_SQL` views first guarantees that if an authoritative
+                // upstream view fails & gets quarantined, no downstream view can bind against a stale
+                // pre-existing local upstream!
                 let mut pre_dropped = 0usize;
                 let mut pre_failed_drops = 0usize;
 
                 let local_views = snapshot_local_views(&conn)?;
                 for local_name in local_views.keys() {
-                    if !auth_active.contains(&crate::catalog::canonical_view_key(local_name)) {
-                        let drop_sql = format!("DROP VIEW IF EXISTS main.{}", quote_ident(local_name));
-                        match conn.execute_batch(&drop_sql) {
-                            Ok(()) => pre_dropped += 1,
-                            Err(e) => {
-                                pre_failed_drops += 1;
-                                tracing::error!(
-                                    view = %local_name,
-                                    error = %e,
-                                    "Failed to drop unmanaged local main view during initial_sync"
-                                );
-                            }
+                    let drop_sql = format!("DROP VIEW IF EXISTS main.{}", quote_ident(local_name));
+                    match conn.execute_batch(&drop_sql) {
+                        Ok(()) => pre_dropped += 1,
+                        Err(e) => {
+                            pre_failed_drops += 1;
+                            tracing::error!(
+                                view = %local_name,
+                                error = %crate::config::sanitize_error_message(&e.to_string()),
+                                "Failed to drop pre-existing local main view during initial_sync"
+                            );
                         }
                     }
                 }
@@ -153,17 +150,33 @@ impl CatalogSyncer {
                 rep.dropped_views += pre_dropped;
                 rep.failed_drops += pre_failed_drops;
 
-                // FA-P1-08: Verify every configured critical view is actually present & non-quarantined!
+                // FA-P1-08: Verify every configured critical view is present, non-quarantined, AND
+                // actually bindable (`SELECT * FROM main."<v>" LIMIT 0` via zero-exec prepare) so
+                // broken indirect dependencies are caught before `/ready` becomes true!
                 let mut missing_crit = Vec::new();
                 if !critical_views.is_empty() {
                     let post_local = snapshot_local_views(&conn)?;
-                    let post_keys: HashSet<String> = post_local
+                    let post_keys: HashMap<String, String> = post_local
                         .keys()
-                        .map(|k| crate::catalog::canonical_view_key(k))
+                        .map(|k| (crate::catalog::canonical_view_key(k), k.clone()))
                         .collect();
                     for cv in &critical_views {
                         let ckey = crate::catalog::canonical_view_key(cv);
-                        if state_c.is_broken(cv) || !post_keys.contains(&ckey) {
+                        if state_c.is_broken(cv) {
+                            missing_crit.push(cv.clone());
+                            continue;
+                        }
+                        let Some(actual_name) = post_keys.get(&ckey) else {
+                            missing_crit.push(cv.clone());
+                            continue;
+                        };
+                        let probe_sql = format!("SELECT * FROM main.{} LIMIT 0", quote_ident(actual_name));
+                        if let Err(e) = conn.prepare(&probe_sql) {
+                            tracing::error!(
+                                view = %actual_name,
+                                error = %crate::config::sanitize_error_message(&e.to_string()),
+                                "Critical view failed post-sync bindability check; refusing readiness"
+                            );
                             missing_crit.push(cv.clone());
                         }
                     }
@@ -389,6 +402,7 @@ async fn sync_once_detached_locked(
         );
 
         if all_drops_ok {
+            state.drop_failure_unhealthy.store(false, Ordering::SeqCst);
             let cur_rev = state.applied_revision();
             if delta.head_rev >= cur_rev {
                 state.set_applied_fingerprint(Some(delta.fingerprint));
@@ -403,6 +417,9 @@ async fn sync_once_detached_locked(
             metrics.catalog_sync_lag_seconds.set(0);
             return Ok(applied_count);
         } else {
+            // FA-P1-08: Revoke `/ready` immediately when local DROP VIEW fails so stale/deleted
+            // definitions are not served while drop failure persists!
+            state.drop_failure_unhealthy.store(true, Ordering::SeqCst);
             state.set_applied_fingerprint(None);
             state.mark_sync_error();
             metrics.catalog_sync_errors_total.inc();
@@ -718,5 +735,86 @@ mod tests {
             .query_row("SELECT x FROM v_stale", [], |r| r.get(0))
             .unwrap();
         assert_eq!(recovered, 99);
+    }
+
+    #[tokio::test]
+    async fn test_r3_fa_p1_08_stale_delta_after_quarantine_cold_start_bind_and_drop_unhealthy() {
+        use crate::middleware::health::HealthState;
+
+        // 1. Stale delta `r2` arriving AFTER `r3` quarantine MUST NOT resurrect `r2` or clear `r3` quarantine!
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let health = HealthState::new();
+        health.set_ready(true);
+        assert!(health.is_ready());
+
+        let state = Arc::new(
+            CatalogState::new().with_drop_failure_flag(health.catalog_unhealthy.clone()),
+        );
+        state.mark_quarantined("v_q", 3, "upstream broken at r3".into());
+        // Attempt to confirm an older rev 2 -> quarantine at r3 MUST remain intact!
+        state.confirm_applied("v_q", 2);
+        assert!(state.broken_views.contains_key("v_q"));
+        assert_eq!(state.quarantined_view_revs.get("v_q").map(|r| *r.value()), Some(3));
+
+        // Reconcile older rev 2 record -> MUST be skipped cleanly without reviving local view!
+        let stale_r2 = ViewRecord {
+            view_name: "v_q".into(),
+            view_sql: "CREATE VIEW v_q AS SELECT 2 AS stale".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 2,
+        };
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            let rpt = reconcile_records(&conn, &[stale_r2], &state);
+            assert_eq!(rpt.applied_views, 0);
+            assert!(conn.query_row("SELECT * FROM v_q", [], |r| r.get::<_, i32>(0)).is_err());
+        }
+
+        // 2. Runtime `drop_failure_unhealthy` immediately revokes `/ready` (503)!
+        state.drop_failure_unhealthy.store(true, Ordering::SeqCst);
+        assert!(!health.is_ready());
+        state.drop_failure_unhealthy.store(false, Ordering::SeqCst);
+        assert!(health.is_ready());
+
+        // 3. Cold-start `initial_sync`: drops pre-existing local INIT_SQL view AND fails bindability
+        //    check if a critical downstream view becomes unbindable!
+        let store = Arc::new(MemoryCatalogStore::new());
+        let engine2 = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        {
+            let conn = engine2.open_dedicated_connection().unwrap();
+            conn.execute_batch(
+                "CREATE VIEW init_only_stale AS SELECT 1 AS x;
+                 CREATE VIEW crit_downstream AS SELECT * FROM init_only_stale;",
+            )
+            .unwrap();
+        }
+        // Authoritative store does NOT have `init_only_stale`, only `crit_downstream` referencing a missing view
+        // Wait: `crit_downstream` fails to create because `init_only_stale` was dropped BEFORE reconcile!
+        store.insert_raw_record(ViewRecord {
+            view_name: "crit_downstream".into(),
+            view_sql: "CREATE VIEW crit_downstream AS SELECT * FROM init_only_stale".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 1,
+        });
+        let state2 = Arc::new(CatalogState::new());
+        let syncer2 = CatalogSyncer::new(
+            store,
+            engine2.clone(),
+            state2,
+            MetricsState::new().metrics,
+        )
+        .with_critical_views(vec!["crit_downstream".into()]);
+        assert!(
+            syncer2.initial_sync().await.is_err(),
+            "FA-P1-08: pre-existing local view must be purged before initial_sync and missing critical view must fail readiness!"
+        );
+        let conn2 = engine2.open_dedicated_connection().unwrap();
+        assert!(conn2.query_row("SELECT * FROM init_only_stale", [], |r| r.get::<_, i32>(0)).is_err());
     }
 }

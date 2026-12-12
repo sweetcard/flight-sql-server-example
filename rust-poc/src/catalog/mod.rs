@@ -6,7 +6,7 @@ pub mod syncer;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -258,6 +258,9 @@ pub struct CatalogState {
     pub last_quarantine_retry_epoch: AtomicU64,
     /// Last snapshot fingerprint whose local reconciliation completed with zero unconfirmed drop errors.
     last_applied_fingerprint: Mutex<Option<CatalogFingerprint>>,
+    /// Set to `true` if runtime incremental sync fails a local `DROP VIEW` so `/ready` immediately
+    /// stops accepting traffic until local drops succeed (FA-P1-08).
+    pub drop_failure_unhealthy: Arc<AtomicBool>,
 }
 
 impl CatalogState {
@@ -272,7 +275,13 @@ impl CatalogState {
             quarantined_view_revs: DashMap::new(),
             last_quarantine_retry_epoch: AtomicU64::new(0),
             last_applied_fingerprint: Mutex::new(None),
+            drop_failure_unhealthy: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_drop_failure_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.drop_failure_unhealthy = flag;
+        self
     }
 
     pub fn applied_revision(&self) -> i64 {
@@ -284,8 +293,14 @@ impl CatalogState {
     }
 
     /// Record that `view_name` at `rev` has been CONFIRMED applied (or dropped) locally in DuckDB.
+    /// FA-P1-08: NEVER clears a quarantine for a HIGHER revision (`rev < q_rev`).
     pub fn confirm_applied(&self, view_name: &str, rev: i64) {
         let key = canonical_view_key(view_name);
+        if let Some(q_rev) = self.quarantined_view_revs.get(&key).map(|e| *e.value()) {
+            if rev < q_rev {
+                return;
+            }
+        }
         self.applied_view_revs
             .entry(key.clone())
             .and_modify(|cur| {
@@ -299,8 +314,14 @@ impl CatalogState {
     }
 
     /// Record a quarantined (broken) view WITHOUT confirming it in `applied_view_revs`.
+    /// Monotonic on revision so an older failure never overwrites a newer quarantined revision.
     pub fn mark_quarantined(&self, view_name: &str, rev: i64, err: String) {
         let key = canonical_view_key(view_name);
+        if let Some(cur_q) = self.quarantined_view_revs.get(&key).map(|e| *e.value()) {
+            if rev < cur_q {
+                return;
+            }
+        }
         self.broken_views.insert(key.clone(), err);
         self.quarantined_view_revs.insert(key, rev);
         self.last_quarantine_retry_epoch
@@ -313,6 +334,12 @@ impl CatalogState {
 
     pub fn get_applied_rev(&self, view_name: &str) -> Option<i64> {
         self.applied_view_revs
+            .get(&canonical_view_key(view_name))
+            .map(|e| *e.value())
+    }
+
+    pub fn get_quarantined_rev(&self, view_name: &str) -> Option<i64> {
+        self.quarantined_view_revs
             .get(&canonical_view_key(view_name))
             .map(|e| *e.value())
     }

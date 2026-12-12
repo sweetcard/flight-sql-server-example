@@ -361,7 +361,8 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
         match bytes[i] {
             b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
                 i += 2;
-                while i < len && bytes[i] != b'\n' {
+                // Match DuckDB base_tokenizer.cpp:591-598 — `--` comments end on EITHER `\n` or `\r`!
+                while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
                     i += 1;
                 }
             }
@@ -498,7 +499,7 @@ pub fn leading_keywords(sql: &str, max_tokens: usize) -> Vec<String> {
     let mut tokens = Vec::with_capacity(max_tokens);
 
     while i < len && tokens.len() < max_tokens {
-        while i < len && bytes[i].is_ascii_whitespace() {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == 0x0b) {
             i += 1;
         }
         if i >= len {
@@ -506,7 +507,8 @@ pub fn leading_keywords(sql: &str, max_tokens: usize) -> Vec<String> {
         }
         if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            // Match DuckDB base_tokenizer.cpp:591-598 — `--` comments end on EITHER `\n` or `\r`!
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -572,7 +574,8 @@ fn contains_top_level_keyword(sql: &str, kw: &str) -> bool {
         match bytes[i] {
             b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
                 i += 2;
-                while i < len && bytes[i] != b'\n' {
+                // Match DuckDB base_tokenizer.cpp:591-598 — `--` comments end on EITHER `\n` or `\r`!
+                while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
                     i += 1;
                 }
             }

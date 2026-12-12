@@ -73,12 +73,15 @@ where
         let method = normalize_registered_grpc_method(req.uri().path());
 
         metrics.active_requests.inc();
+        // FA-P2-06: Construct ActiveRequestGuard BEFORE returning the future so even a future
+        // dropped before its first poll ALWAYS decrements `active_requests`!
+        let active_guard = ActiveRequestGuard {
+            metrics: metrics.clone(),
+        };
         let start = Instant::now();
 
         Box::pin(async move {
-            let _active_guard = ActiveRequestGuard {
-                metrics: metrics.clone(),
-            };
+            let _active_guard = active_guard;
             let response = inner.call(req).await;
             let duration = start.elapsed().as_secs_f64();
 

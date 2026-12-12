@@ -188,8 +188,8 @@ impl Drop for RawConn {
     }
 }
 
-/// Runtime configuration for the DuckDB `Engine`.
-#[derive(Clone, Debug)]
+/// Runtime configuration for the DuckDB `Engine` (manual redacted `Debug`, FA-P1-12).
+#[derive(Clone)]
 pub struct EngineConfig {
     pub database_filename: String,
     pub default_catalog: Option<String>,
@@ -213,6 +213,35 @@ pub struct EngineConfig {
     pub print_queries: bool,
     pub run_mode: RunMode,
     pub has_admin_password: bool,
+}
+
+impl std::fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("database_filename", &self.database_filename)
+            .field("default_catalog", &self.default_catalog)
+            .field("timezone", &self.timezone)
+            .field("extension_dir", &self.extension_dir)
+            .field("autoinstall", &self.autoinstall)
+            .field("memory_limit", &self.memory_limit)
+            .field("threads", &self.threads)
+            .field("temp_directory", &self.temp_directory)
+            .field("max_temp_size", &self.max_temp_size)
+            .field("s3_secret", &self.s3_secret)
+            .field("init_sql", &if self.init_sql.is_empty() { "" } else { "[REDACTED]" })
+            .field("sandbox_enabled", &self.sandbox_enabled)
+            .field("readonly", &self.readonly)
+            .field("pool_size", &self.pool_size)
+            .field("query_timeout", &self.query_timeout)
+            .field("copy_timeout", &self.copy_timeout)
+            .field("prepare_timeout_secs", &self.prepare_timeout_secs)
+            .field("metadata_timeout_secs", &self.metadata_timeout_secs)
+            .field("max_exec_memory_bytes", &self.max_exec_memory_bytes)
+            .field("print_queries", &self.print_queries)
+            .field("run_mode", &self.run_mode)
+            .field("has_admin_password", &self.has_admin_password)
+            .finish()
+    }
 }
 
 impl Default for EngineConfig {

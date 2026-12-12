@@ -166,7 +166,7 @@ pub struct ServerConfig {
     pub catalog_sync_interval: u64,
 
     // ---- Structured S3 credentials (silently injected into DuckDB TEMPORARY SECRET) ----
-    #[arg(long, env = "S3_ENDPOINT", default_value = "")]
+    #[arg(long, env = "S3_ENDPOINT", default_value = "", hide_env_values = true)]
     pub s3_endpoint: String,
 
     #[arg(long, env = "S3_ACCESS_KEY", default_value = "", hide_env_values = true)]
@@ -203,7 +203,7 @@ pub struct S3SecretConfig {
 impl std::fmt::Debug for S3SecretConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("S3SecretConfig")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &sanitize_error_message(&self.endpoint))
             .field("access_key", &"[REDACTED]")
             .field("secret_key", &"[REDACTED]")
             .field("region", &self.region)
@@ -306,11 +306,46 @@ pub fn expand_env_vars(input: &str) -> String {
 }
 
 /// Sanitize error messages & diagnostics before logging or returning over gRPC (FA-P1-12).
-/// Scrubs SQL secrets, URI userinfo (`scheme://user:pass@host`), presigned URL query params,
-/// and HTTP `Bearer`/`Basic` auth tokens.
+/// 1. Strips DuckDB echoed SQL context lines (`LINE <n>: ...` and caret `^^^` lines) so neither
+///    left-truncated nor right-truncated SQL fragments can echo raw secrets/tokens/URLs.
+/// 2. Scrubs SQL secrets (`CREATE SECRET`, `KEY_ID`/`SECRET`/`PASSWORD`), URI userinfo
+///    (`scheme://user:pass@host` & truncated `scheme://user:pass...`), ALL URI query strings
+///    (`scheme://...?[REDACTED_QUERY]`), and HTTP `Bearer`/`Basic` auth tokens (1+ spaces).
 pub fn sanitize_error_message(msg: &str) -> String {
-    let step1 = redact_sql(msg);
-    redact_auth_headers(&step1)
+    let stripped = strip_duckdb_sql_context_lines(msg);
+    redact_sql(&stripped)
+}
+
+/// Remove DuckDB echoed `LINE <n>: <raw SQL>` and caret marker lines from error messages (FA-P1-12).
+fn strip_duckdb_sql_context_lines(input: &str) -> String {
+    let mut out_lines: Vec<&str> = Vec::new();
+    let mut skip_caret_line = false;
+    for line in input.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("LINE ") {
+            let digits_end = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digits_end > 0 && rest[digits_end..].starts_with(':') {
+                skip_caret_line = true;
+                continue;
+            }
+        }
+        if skip_caret_line {
+            skip_caret_line = false;
+            if !trimmed.is_empty()
+                && trimmed
+                    .bytes()
+                    .all(|b| matches!(b, b'^' | b'-' | b'~' | b' ' | b'\t'))
+            {
+                continue;
+            }
+        }
+        out_lines.push(line);
+    }
+    let joined = out_lines.join("\n");
+    joined.trim_end().to_string()
 }
 
 fn redact_uri_userinfo(input: &str) -> String {
@@ -321,7 +356,6 @@ fn redact_uri_userinfo(input: &str) -> String {
             break;
         };
         let after_scheme = search + rel + 3;
-        // Scan up to first delimiter (`/` `?` `#` whitespace quote) for an `@` userinfo marker
         let rest = &out[after_scheme..];
         let mut delim = rest.len();
         let mut at_pos = None;
@@ -343,10 +377,6 @@ fn redact_uri_userinfo(input: &str) -> String {
                 continue;
             }
         } else {
-            // FA-P1-12: Handle DuckDB-truncated SQL error snippets (`LINE 1: ... 's3://user:secret...`)
-            // where the `@host` portion was chopped off by DuckDB's line truncation!
-            // A normal `host:port` authority has a valid u16 numeric port after `:` (or bracketed IPv6);
-            // anything else with `:` inside the authority segment is treated as truncated `user:pass`.
             let authority = &rest[..delim];
             if !authority.starts_with('[') {
                 if let Some(colon) = authority.find(':') {
@@ -368,13 +398,51 @@ fn redact_uri_userinfo(input: &str) -> String {
     out
 }
 
+/// Redact the ENTIRE query string (`?...`) of any `scheme://...` URI (FA-P1-12) so unknown
+/// signing/auth parameters (`?sig=`, `?token2=`, `?X-Custom-Auth=`, etc.) can NEVER leak,
+/// plus fallback scrubbing of standalone `?key=val` / `&key=val` fragments.
 fn redact_query_secrets(input: &str) -> String {
+    let mut out = input.to_string();
+    let mut search = 0usize;
+    while search < out.len() {
+        let Some(rel) = out[search..].find("://") else {
+            break;
+        };
+        let after_scheme = search + rel + 3;
+        let rest = &out[after_scheme..];
+        let mut uri_end = rest.len();
+        let mut q_pos = None;
+        for (idx, ch) in rest.char_indices() {
+            if ch == '?' && q_pos.is_none() {
+                q_pos = Some(idx);
+            }
+            if matches!(ch, '#' | '\'' | '"' | ')' | ']' | ',' | ';') || ch.is_whitespace() {
+                uri_end = idx;
+                break;
+            }
+        }
+        if let Some(q) = q_pos {
+            if q < uri_end {
+                let val_start = after_scheme + q + 1;
+                let val_end = after_scheme + uri_end;
+                if val_end > val_start && &out[val_start..val_end] != "***REDACTED***" {
+                    out.replace_range(val_start..val_end, "***REDACTED***");
+                    search = val_start + "***REDACTED***".len();
+                    continue;
+                }
+            }
+        }
+        search = after_scheme + uri_end.min(rest.len());
+    }
+
+    // Also scrub standalone query fragments (e.g. if scheme was stripped upstream)
     const SENSITIVE_PARAMS: &[&str] = &[
         "X-AMZ-SIGNATURE",
         "X-AMZ-SECURITY-TOKEN",
         "X-AMZ-CREDENTIAL",
         "AWSACCESSKEYID",
         "SIGNATURE",
+        "SIG",
         "ACCESS_TOKEN",
         "SESSION_TOKEN",
         "API_KEY",
@@ -384,7 +452,6 @@ fn redact_query_secrets(input: &str) -> String {
         "PASSWORD",
         "SECRET",
     ];
-    let mut out = input.to_string();
     for key in SENSITIVE_PARAMS {
         let mut search = 0usize;
         while search < out.len() {
@@ -393,7 +460,6 @@ fn redact_query_secrets(input: &str) -> String {
                 break;
             };
             let abs = search + rel;
-            // Must be preceded by `?` or `&`
             let preceded_ok = abs > 0 && matches!(out.as_bytes()[abs - 1], b'?' | b'&');
             let eq_pos = abs + key.len();
             if preceded_ok && eq_pos < out.len() && out.as_bytes()[eq_pos] == b'=' {
@@ -419,37 +485,52 @@ fn redact_query_secrets(input: &str) -> String {
 
 fn redact_auth_headers(input: &str) -> String {
     let mut out = input.to_string();
-    for prefix in &["BEARER ", "BASIC "] {
+    // FA-P1-12: Match `Bearer` / `Basic` followed by ONE OR MORE spaces/tabs (not just single space!)
+    for kw in &["BEARER", "BASIC"] {
         let mut search = 0usize;
         while search < out.len() {
             let upper = out[search..].to_ascii_uppercase();
-            let Some(rel) = upper.find(prefix) else {
+            let Some(rel) = upper.find(kw) else {
                 break;
             };
-            let val_start = search + rel + prefix.len();
-            let mut val_end = val_start;
-            for (i, ch) in out[val_start..].char_indices() {
-                if ch.is_whitespace() || matches!(ch, '\'' | '"' | ',' | ';' | ')' | '}') {
-                    break;
+            let abs = search + rel;
+            let prev_ok = abs == 0
+                || !(out.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                    || out.as_bytes()[abs - 1] == b'_');
+            let after_kw = abs + kw.len();
+            if prev_ok && after_kw < out.len() {
+                let ws_len = out[after_kw..]
+                    .bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t'))
+                    .count();
+                if ws_len > 0 {
+                    let val_start = after_kw + ws_len;
+                    let mut val_end = val_start;
+                    for (i, ch) in out[val_start..].char_indices() {
+                        if ch.is_whitespace() || matches!(ch, '\'' | '"' | ',' | ';' | ')' | '}') {
+                            break;
+                        }
+                        val_end = val_start + i + ch.len_utf8();
+                    }
+                    if val_end > val_start && &out[val_start..val_end] != "***REDACTED***" {
+                        out.replace_range(val_start..val_end, "***REDACTED***");
+                        search = val_start + "***REDACTED***".len();
+                        continue;
+                    }
                 }
-                val_end = val_start + i + ch.len_utf8();
             }
-            if val_end > val_start && &out[val_start..val_end] != "***REDACTED***" {
-                out.replace_range(val_start..val_end, "***REDACTED***");
-                search = val_start + "***REDACTED***".len();
-                continue;
-            }
-            search = val_start.min(out.len());
+            search = after_kw.min(out.len());
         }
     }
     out
 }
 
-/// Redact sensitive credentials from SQL for safe logging.
+/// Redact sensitive credentials from SQL for safe logging (used by BOTH `PRINT_QUERIES` and `sanitize_error_message`).
 /// Handles:
 /// 1. DuckDB `CREATE [OR REPLACE] [TEMPORARY|PERSISTENT] SECRET ... (...)` statements (redacts entire body)
 /// 2. `SET ... SECRET/PASSWORD/TOKEN/KEY/CREDENTIAL = ...` assignments
 /// 3. Inline `KEY_ID '...'`, `SECRET '...'`, `PASSWORD '...'`, `SESSION_TOKEN '...'`
+/// 4. URI userinfo, full URI query strings, and `Bearer` / `Basic` auth tokens (FA-P1-12)
 pub fn redact_sql(sql: &str) -> String {
     let upper = sql.to_ascii_uppercase();
     // If the SQL contains CREATE ... SECRET, redact everything inside parentheses (quote-aware, P1-20)
@@ -485,11 +566,13 @@ pub fn redact_sql(sql: &str) -> String {
         }
         let step1 = redact_kv_patterns(&out);
         let step2 = redact_uri_userinfo(&step1);
-        return redact_query_secrets(&step2);
+        let step3 = redact_query_secrets(&step2);
+        return redact_auth_headers(&step3);
     }
     let step1 = redact_kv_patterns(sql);
     let step2 = redact_uri_userinfo(&step1);
-    redact_query_secrets(&step2)
+    let step3 = redact_query_secrets(&step2);
+    redact_auth_headers(&step3)
 }
 
 fn redact_kv_patterns(sql: &str) -> String {
@@ -692,7 +775,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("init_sql_commands_file", &self.init_sql_commands_file)
             .field("run_mode", &self.run_mode)
             .field("catalog_mysql_url", &if self.catalog_mysql_url.is_empty() { "" } else { "[REDACTED]" })
-            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_endpoint", &sanitize_error_message(&self.s3_endpoint))
             .field("s3_access_key", &if self.s3_access_key.is_empty() { "" } else { "[REDACTED]" })
             .field("s3_secret_key", &if self.s3_secret_key.is_empty() { "" } else { "[REDACTED]" })
             .field("readonly", &self.readonly)
@@ -736,16 +819,49 @@ impl ServerConfig {
             }
         }
 
-        if !self.secret_key.is_empty() && self.secret_key.trim().is_empty() {
+        if !self.s3_endpoint.is_empty() && self.s3_endpoint.contains('@') {
+            errors.push(
+                "S3_ENDPOINT must not embed credentials ('user:pass@host'); use S3_ACCESS_KEY and S3_SECRET_KEY instead"
+                    .to_string(),
+            );
+        }
+
+        let non_ws_bytes = |s: &str| s.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        const MAX_KEY_ROTATION_WINDOW_SECS: u64 = 30 * 86_400;
+
+        if !self.secret_key.is_empty() && non_ws_bytes(&self.secret_key) == 0 {
             errors.push("SECRET_KEY must not be whitespace-only".to_string());
         }
 
         if !self.secret_key_previous.is_empty() {
-            if self.secret_key_previous.trim().is_empty() {
+            if non_ws_bytes(&self.secret_key_previous) == 0 {
                 errors.push("SECRET_KEY_PREVIOUS must not be whitespace-only".to_string());
             } else if !self.secret_key.is_empty() && self.secret_key_previous == self.secret_key {
                 errors.push(
                     "SECRET_KEY_PREVIOUS must differ from SECRET_KEY during key rotation"
+                        .to_string(),
+                );
+            }
+            // FA-P1-13: Require a finite, bounded rotation expiry whenever SECRET_KEY_PREVIOUS is set!
+            if self.secret_key_previous_expires_at == 0 {
+                errors.push(
+                    "SECRET_KEY_PREVIOUS_EXPIRES_AT (UNIX epoch seconds) is required when SECRET_KEY_PREVIOUS is configured (previous keys may not remain valid indefinitely)"
+                        .to_string(),
+                );
+            } else if self.secret_key_previous_expires_at <= now_secs {
+                errors.push(
+                    "SECRET_KEY_PREVIOUS_EXPIRES_AT is already in the past; remove the retired SECRET_KEY_PREVIOUS"
+                        .to_string(),
+                );
+            } else if self.secret_key_previous_expires_at
+                > now_secs.saturating_add(MAX_KEY_ROTATION_WINDOW_SECS)
+            {
+                errors.push(
+                    "SECRET_KEY_PREVIOUS_EXPIRES_AT exceeds maximum 30-day key rotation window"
                         .to_string(),
                 );
             }
@@ -826,16 +942,16 @@ impl ServerConfig {
                         "CATALOG_MYSQL_URL is required when RUN_MODE is multi-instance".to_string(),
                     );
                 }
-                if self.secret_key.trim().len() < 32 {
+                if non_ws_bytes(&self.secret_key) < 32 {
                     errors.push(
-                        "SECRET_KEY must be explicitly set and >= 32 non-whitespace bytes in multi-instance mode"
+                        "SECRET_KEY must be explicitly set and contain >= 32 non-whitespace bytes in multi-instance mode"
                             .to_string(),
                     );
                 }
-                // FA-P1-13: Equivalent strength check for SECRET_KEY_PREVIOUS during key rotation
-                if !self.secret_key_previous.is_empty() && self.secret_key_previous.trim().len() < 32 {
+                // FA-P1-13: Equivalent non-whitespace strength check for SECRET_KEY_PREVIOUS during key rotation
+                if !self.secret_key_previous.is_empty() && non_ws_bytes(&self.secret_key_previous) < 32 {
                     errors.push(
-                        "SECRET_KEY_PREVIOUS must be >= 32 non-whitespace bytes in multi-instance mode"
+                        "SECRET_KEY_PREVIOUS must contain >= 32 non-whitespace bytes in multi-instance mode"
                             .to_string(),
                     );
                 }
@@ -853,10 +969,15 @@ impl ServerConfig {
                         "SECRET_KEY is empty in standalone mode; an ephemeral random key will be generated"
                             .to_string(),
                     );
-                }
-                if !self.secret_key_previous.is_empty() && self.secret_key_previous.trim().len() < 16 {
+                } else if !self.secret_key.is_empty() && non_ws_bytes(&self.secret_key) < 16 {
                     errors.push(
-                        "SECRET_KEY_PREVIOUS must be >= 16 non-whitespace bytes when configured"
+                        "SECRET_KEY must contain >= 16 non-whitespace bytes when explicitly configured in standalone mode"
+                            .to_string(),
+                    );
+                }
+                if !self.secret_key_previous.is_empty() && non_ws_bytes(&self.secret_key_previous) < 16 {
+                    errors.push(
+                        "SECRET_KEY_PREVIOUS must contain >= 16 non-whitespace bytes when configured"
                             .to_string(),
                     );
                 }
@@ -1051,6 +1172,7 @@ mod tests {
             "secret_key",
             "secret_key_previous",
             "catalog_mysql_url",
+            "s3_endpoint",
             "s3_access_key",
             "s3_secret_key",
             "init_sql_commands",
@@ -1062,17 +1184,48 @@ mod tests {
             );
         }
 
-        // Verify URI userinfo, truncated DuckDB LINE 1 snippets, presigned URL params, and Bearer tokens are scrubbed
-        let raw_err = "IO Error: GET https://user:URI_PW_777@minio.local:9000/b/f.parquet?X-Amz-Signature=SIG_SECRET_555&X-Amz-Security-Token=TOK_666 failed; Authorization: Bearer JWT_SECRET_444\nLINE 1: SELECT * FROM read_parquet('s3://myuser:TRUNC_PW_888...";
+        // Verify URI userinfo, DuckDB LINE 1 snippets (even left-truncated), ALL query params,
+        // and multi-space Bearer/Basic tokens are scrubbed from errors AND PRINT_QUERIES redact_sql!
+        let raw_err = "IO Error: GET https://user:URI_PW_777@minio.local:9000/b/f.parquet?sig=CUSTOM_SIG_555&tok=TOK_666 failed; Authorization: Bearer   JWT_SECRET_444; Basic\tBASIC_SECRET_333\nLINE 1: ...read_parquet('...LEFT_TRUNC_SECRET_888')\n        ^";
         let clean = sanitize_error_message(raw_err);
-        for s in ["URI_PW_777", "SIG_SECRET_555", "TOK_666", "JWT_SECRET_444", "TRUNC_PW_888"] {
+        for s in [
+            "URI_PW_777",
+            "CUSTOM_SIG_555",
+            "TOK_666",
+            "JWT_SECRET_444",
+            "BASIC_SECRET_333",
+            "LEFT_TRUNC_SECRET_888",
+            "LINE 1:",
+        ] {
             assert!(!clean.contains(s), "Sanitized error leaked {s}: {clean}");
         }
         assert!(clean.contains("minio.local:9000/b/f.parquet"));
+
+        let sql_with_uri = "SELECT * FROM read_parquet('https://u:SQL_URI_PW@h:9000/a.parquet?sig=SQL_SIG_999')";
+        let clean_sql = redact_sql(sql_with_uri);
+        assert!(!clean_sql.contains("SQL_URI_PW"));
+        assert!(!clean_sql.contains("SQL_SIG_999"));
+
+        // S3_ENDPOINT with embedded userinfo rejected by validate() AND redacted in Debug
+        let mut cfg_s3 = default_config();
+        cfg_s3.s3_endpoint = "http://ak:S3_EP_SECRET@minio:9000".into();
+        assert!(cfg_s3.validate().is_err());
+        assert!(!format!("{cfg_s3:?}").contains("S3_EP_SECRET"));
+
+        // EngineConfig Debug must hide init_sql
+        let mut eng_cfg = crate::engine::EngineConfig::default();
+        eng_cfg.init_sql = "CREATE SECRET s (TYPE S3, SECRET 'ENG_INIT_SECRET_777')".into();
+        assert!(!format!("{eng_cfg:?}").contains("ENG_INIT_SECRET_777"));
     }
 
     #[test]
     fn test_fa_p1_13_dual_role_and_previous_secret_validation() {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let valid_exp = now_secs + 3600;
+
         let mut cfg = default_config();
         // Same admin & normal password rejected
         cfg.admin_password = cfg.password.clone();
@@ -1084,15 +1237,41 @@ mod tests {
         cfg.admin_password = "distinct_admin_password".into();
         assert!(cfg.validate().is_ok());
 
-        // Multi-instance previous key requires >= 32 non-whitespace bytes & distinct from current
+        // Standalone explicit short/space-padded primary secret rejected equally with previous secret
+        cfg.secret_key = "short_key".into();
+        assert!(cfg.validate().is_err());
+        cfg.secret_key = format!("a{}b", " ".repeat(20));
+        assert!(cfg.validate().is_err());
+        cfg.secret_key = "s".repeat(16);
+        assert!(cfg.validate().is_ok());
+
+        // Multi-instance previous key requires >= 32 non-whitespace bytes, distinct from primary,
+        // AND a mandatory bounded future expiry (`SECRET_KEY_PREVIOUS_EXPIRES_AT`)!
         cfg.run_mode = "multi-instance".into();
         cfg.catalog_mysql_url = "mysql://root:pw@127.0.0.1:3306/cat".into();
         cfg.secret_key = "a".repeat(32);
 
+        cfg.secret_key_previous = "b".repeat(32);
+        // Zero (indefinite) expiry MUST be rejected!
+        cfg.secret_key_previous_expires_at = 0;
+        assert!(cfg.validate().is_err());
+
+        // Already-expired previous key MUST be rejected at startup!
+        cfg.secret_key_previous_expires_at = now_secs.saturating_sub(10);
+        assert!(cfg.validate().is_err());
+
+        // Overly long (>30 days) rotation window MUST be rejected!
+        cfg.secret_key_previous_expires_at = now_secs + 31 * 86_400;
+        assert!(cfg.validate().is_err());
+
+        // Valid future expiry within 30 days passes, while weak/space-padded/duplicate keys fail
+        cfg.secret_key_previous_expires_at = valid_exp;
+        assert!(cfg.validate().is_ok());
+
         cfg.secret_key_previous = "short_prev".into();
         assert!(cfg.validate().is_err());
 
-        cfg.secret_key_previous = " ".repeat(40);
+        cfg.secret_key_previous = format!("x{}y", " ".repeat(35));
         assert!(cfg.validate().is_err());
 
         cfg.secret_key_previous = cfg.secret_key.clone();

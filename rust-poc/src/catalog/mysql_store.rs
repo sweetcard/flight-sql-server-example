@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -250,12 +250,21 @@ impl CatalogStore for MysqlCatalogStore {
             .await
             .map_err(|e| FlightSqlError::CatalogStore(format!("MySQL connect failed: {e}")))?;
 
-        // Serialize concurrent pod startup DDL migrations via MySQL/OceanBase advisory lock
-        // so simultaneous multi-pod boots never hit OceanBase `ERROR 1235` / `ERROR 4179` concurrent DDL errors!
-        let _got_lock: Option<i64> = conn
+        // FA-P1-10: Strictly serialize concurrent pod startup DDL migrations via MySQL/OceanBase
+        // advisory lock; fail closed if lock acquisition times out (`0`), fails (`None`), or errors!
+        let got_lock: Option<i64> = conn
             .query_first("SELECT GET_LOCK('flight_catalog_schema_migrate', 120)")
             .await
-            .unwrap_or(None);
+            .map_err(|e| {
+                FlightSqlError::CatalogStore(format!(
+                    "Acquire catalog schema migration lock failed: {e}"
+                ))
+            })?;
+        if got_lock != Some(1) {
+            return Err(FlightSqlError::CatalogStore(format!(
+                "Failed to acquire exclusive catalog schema migration lock (GET_LOCK returned {got_lock:?})"
+            )));
+        }
 
         let init_res: Result<(), FlightSqlError> = async {
             conn.query_drop(
@@ -303,15 +312,28 @@ impl CatalogStore for MysqlCatalogStore {
                 FlightSqlError::CatalogStore(format!("Create column comments table failed: {e}"))
             })?;
 
-            // Inspect existing columns & indexes once so already-migrated clusters run ZERO ALTER TABLEs!
-            let existing_indexes: Vec<String> = conn
+            // Inspect existing columns & index compositions strictly (FA-P1-10)
+            let existing_stats: Vec<(String, i64, String)> = conn
                 .query(
-                    "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS \
-                     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'engine_catalog_views'",
+                    "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
+                     FROM information_schema.STATISTICS \
+                     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'engine_catalog_views' \
+                     ORDER BY INDEX_NAME, SEQ_IN_INDEX",
                 )
                 .await
-                .unwrap_or_default();
-            let has_idx = |name: &str| existing_indexes.iter().any(|s| s.eq_ignore_ascii_case(name));
+                .map_err(|e| {
+                    FlightSqlError::CatalogStore(format!("Inspect catalog indexes failed: {e}"))
+                })?;
+            let has_idx = |name: &str| {
+                existing_stats
+                    .iter()
+                    .any(|(idx, _, _)| idx.eq_ignore_ascii_case(name))
+            };
+            let uk_cols: Vec<(i64, String)> = existing_stats
+                .iter()
+                .filter(|(idx, _, _)| idx.eq_ignore_ascii_case("uk_views_canonical_key"))
+                .map(|(_, non_uniq, col)| (*non_uniq, col.to_ascii_lowercase()))
+                .collect();
 
             if !has_idx("idx_views_updated_at") {
                 if let Err(e) = conn
@@ -327,8 +349,8 @@ impl CatalogStore for MysqlCatalogStore {
                 }
             }
 
-            // FA-P1-10: Detect pre-existing ASCII case-colliding view_name rows BEFORE adding
-            // `uk_views_canonical_key` or migrating collations!
+            // FA-P1-10: Detect pre-existing ASCII case-colliding OR trailing-space view_name rows
+            // BEFORE adding `uk_views_canonical_key` or migrating collations!
             let existing_names: Vec<String> = conn
                 .query("SELECT view_name FROM engine_catalog_views")
                 .await
@@ -338,6 +360,11 @@ impl CatalogStore for MysqlCatalogStore {
             let mut seen_canonical: HashMap<String, String> =
                 HashMap::with_capacity(existing_names.len());
             for name in &existing_names {
+                if name.ends_with(' ') {
+                    return Err(FlightSqlError::CatalogStore(format!(
+                        "Unsupported pre-existing view_name '{name}' ends with ASCII space (conflicts with MySQL/OceanBase PAD SPACE collation)"
+                    )));
+                }
                 let ckey = crate::catalog::canonical_view_key(name);
                 if let Some(prev) = seen_canonical.insert(ckey, name.clone()) {
                     return Err(FlightSqlError::CatalogStore(format!(
@@ -355,7 +382,9 @@ impl CatalogStore for MysqlCatalogStore {
                        AND COLUMN_NAME IN ('view_name', 'column_name', 'canonical_key')",
                 )
                 .await
-                .unwrap_or_default();
+                .map_err(|e| {
+                    FlightSqlError::CatalogStore(format!("Inspect catalog column collations failed: {e}"))
+                })?;
             let has_canonical_col = col_info.iter().any(|(t, c, _)| {
                 t.eq_ignore_ascii_case("engine_catalog_views")
                     && c.eq_ignore_ascii_case("canonical_key")
@@ -378,28 +407,55 @@ impl CatalogStore for MysqlCatalogStore {
                 }
             }
 
-            // Backfill any NULL/mismatched canonical_key rows (only touches rows needing update)
-            let unkeyed_rows: Vec<(String, Option<String>)> = conn
-                .query("SELECT view_name, canonical_key FROM engine_catalog_views WHERE canonical_key IS NULL")
-                .await
-                .map_err(|e| {
-                    FlightSqlError::CatalogStore(format!("Scan unkeyed canonical_key rows failed: {e}"))
-                })?;
-            for (vname, _) in unkeyed_rows {
-                let expected_ckey = crate::catalog::canonical_view_key(&vname);
-                conn.exec_drop(
-                    "UPDATE engine_catalog_views SET canonical_key = ? WHERE view_name = ?",
-                    (&expected_ckey, &vname),
-                )
-                .await
-                .map_err(|e| {
-                    FlightSqlError::CatalogStore(format!(
-                        "Backfill canonical_key for '{vname}' failed: {e}"
-                    ))
-                })?;
+            // FA-P1-10: Upgrade ALL key columns (including `canonical_key`!) to `utf8mb4_bin`;
+            // fail closed on migration error so misconfigured collations are NEVER silently tolerated!
+            for (tbl, col, coll) in &col_info {
+                if coll.as_deref() != Some("utf8mb4_bin") {
+                    let nullability = if col.eq_ignore_ascii_case("canonical_key") {
+                        "NULL"
+                    } else {
+                        "NOT NULL"
+                    };
+                    let alter_sql = format!(
+                        "ALTER TABLE {tbl} MODIFY COLUMN {col} VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin {nullability}"
+                    );
+                    conn.query_drop(&alter_sql).await.map_err(|e| {
+                        FlightSqlError::CatalogStore(format!(
+                            "Failed to migrate {tbl}.{col} collation from {coll:?} to utf8mb4_bin: {e}"
+                        ))
+                    })?;
+                    tracing::info!(
+                        table = %tbl,
+                        column = %col,
+                        "Migrated catalog key column collation to utf8mb4_bin"
+                    );
+                }
             }
 
-            if !has_idx("uk_views_canonical_key") {
+            // Backfill EVERY NULL or mismatched canonical_key row using Rust's exact ASCII canonical_view_key!
+            let all_key_rows: Vec<(String, Option<String>)> = conn
+                .query("SELECT view_name, canonical_key FROM engine_catalog_views")
+                .await
+                .map_err(|e| {
+                    FlightSqlError::CatalogStore(format!("Scan canonical_key rows failed: {e}"))
+                })?;
+            for (vname, existing_ckey) in all_key_rows {
+                let expected_ckey = crate::catalog::canonical_view_key(&vname);
+                if existing_ckey.as_deref() != Some(expected_ckey.as_str()) {
+                    conn.exec_drop(
+                        "UPDATE engine_catalog_views SET canonical_key = ? WHERE view_name = ?",
+                        (&expected_ckey, &vname),
+                    )
+                    .await
+                    .map_err(|e| {
+                        FlightSqlError::CatalogStore(format!(
+                            "Backfill canonical_key for '{vname}' failed: {e}"
+                        ))
+                    })?;
+                }
+            }
+
+            if uk_cols.is_empty() {
                 if let Err(e) = conn
                     .query_drop(
                         "ALTER TABLE engine_catalog_views ADD UNIQUE INDEX uk_views_canonical_key (canonical_key)",
@@ -413,34 +469,10 @@ impl CatalogStore for MysqlCatalogStore {
                         )));
                     }
                 }
-            }
-
-            // FA-P1-10: Upgrade legacy `utf8mb4_general_ci` PK columns to `utf8mb4_bin` so accented
-            // names (`cafe` vs `café`) match DuckDB's exact ASCII-only case-folding semantics!
-            for (tbl, col, coll) in col_info {
-                if col.eq_ignore_ascii_case("canonical_key") {
-                    continue;
-                }
-                if coll.as_deref() != Some("utf8mb4_bin") {
-                    let alter_sql = format!(
-                        "ALTER TABLE {tbl} MODIFY COLUMN {col} VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"
-                    );
-                    if let Err(e) = conn.query_drop(&alter_sql).await {
-                        tracing::warn!(
-                            table = %tbl,
-                            column = %col,
-                            current_collation = ?coll,
-                            error = %e,
-                            "Could not alter legacy catalog column collation to utf8mb4_bin in-place; canonical_key unique index remains active"
-                        );
-                    } else {
-                        tracing::info!(
-                            table = %tbl,
-                            column = %col,
-                            "Migrated catalog key column collation to utf8mb4_bin"
-                        );
-                    }
-                }
+            } else if uk_cols != vec![(0i64, "canonical_key".to_string())] {
+                return Err(FlightSqlError::CatalogStore(format!(
+                    "Existing index uk_views_canonical_key has invalid composition {uk_cols:?} (expected unique single-column (canonical_key))"
+                )));
             }
 
             if let Ok(Some(sql_mode)) = conn.query_first::<String, _>("SELECT @@sql_mode").await {
@@ -739,30 +771,44 @@ impl CatalogStore for MysqlCatalogStore {
                 .await
                 .map_err(|e| classify_precommit_err("Start TX failed", e))?;
 
-            // Lock all target view rows via the `utf8mb4_bin` `canonical_key` unique index,
-            // with backward-compatible fallback for rows inserted directly by external tools
-            // (`migrate_db_to_catalog.py`) with `canonical_key IS NULL` (FA-P1-10).
+            // FA-P1-10: Lock all target view rows via the `utf8mb4_bin` `canonical_key` unique index.
+            // Separately lock any external-writer rows with `canonical_key IS NULL` and match them in
+            // Rust with `canonical_view_key()` (NEVER relying on SQL `LOWER()`, which folds Unicode
+            // accents like `É` -> `é` differently from DuckDB's ASCII-only `StringUtil::CIEquals`!).
+            let target_set: HashSet<&str> = target_canonical.iter().map(|s| s.as_str()).collect();
             let placeholders = vec!["?"; target_canonical.len()].join(",");
             let lock_sql = format!(
                 "SELECT view_name, revision, deleted \
                  FROM engine_catalog_views \
                  WHERE canonical_key IN ({placeholders}) \
-                    OR (canonical_key IS NULL AND LOWER(view_name) IN ({placeholders})) \
                  ORDER BY view_name ASC \
                  FOR UPDATE"
             );
-            let mut lock_params: Vec<mysql_async::Value> =
-                Vec::with_capacity(target_canonical.len() * 2);
-            for s in &target_canonical {
-                lock_params.push(mysql_async::Value::from(s.as_str()));
-            }
-            for s in &target_canonical {
-                lock_params.push(mysql_async::Value::from(s.as_str()));
-            }
-            let locked_rows: Vec<(String, i64, i8)> = tx
+            let lock_params: Vec<mysql_async::Value> = target_canonical
+                .iter()
+                .map(|s| mysql_async::Value::from(s.as_str()))
+                .collect();
+            let mut locked_rows: Vec<(String, i64, i8)> = tx
                 .exec(&lock_sql, mysql_async::Params::Positional(lock_params))
                 .await
                 .map_err(|e| classify_precommit_err("Lock view rows failed", e))?;
+
+            let null_key_rows: Vec<(String, i64, i8)> = tx
+                .query(
+                    "SELECT view_name, revision, deleted \
+                     FROM engine_catalog_views \
+                     WHERE canonical_key IS NULL \
+                     ORDER BY view_name ASC \
+                     FOR UPDATE",
+                )
+                .await
+                .map_err(|e| classify_precommit_err("Lock unkeyed view rows failed", e))?;
+            for row in null_key_rows {
+                let ckey = crate::catalog::canonical_view_key(&row.0);
+                if target_set.contains(ckey.as_str()) {
+                    locked_rows.push(row);
+                }
+            }
 
             // Canonical key -> (stored_pk_name, revision, deleted)
             let mut state_map: HashMap<String, (String, i64, bool)> = HashMap::new();
@@ -1009,14 +1055,17 @@ impl CatalogStore for MysqlCatalogStore {
                                     .await
                                     .map_err(|e| classify_precommit_err("Verify upsert revision failed", e))?;
                                 match stored_row {
-                                    Some((stored_pk, stored_rev)) if stored_rev == rev => {
+                                    Some((stored_pk, stored_rev))
+                                        if stored_rev == rev
+                                            && crate::catalog::canonical_view_key(&stored_pk) == ckey =>
+                                    {
                                         // Sync exact stored PK spelling so child comments always match parent PK!
                                         pk_name = stored_pk;
                                     }
                                     other => {
                                         return Err(TxAttemptError::Fatal(
                                             FlightSqlError::CatalogStore(format!(
-                                                "Non-monotonic catalog revision conflict for '{pk_name}': allocated {rev}, stored {other:?}"
+                                                "Catalog key/revision mismatch after upsert '{pk_name}': expected (ckey='{ckey}', rev={rev}), stored {other:?}"
                                             )),
                                         ));
                                     }
@@ -1145,17 +1194,47 @@ impl CatalogStore for MysqlCatalogStore {
                             )));
                         }
 
-                        tx.exec_drop(
-                            "INSERT INTO engine_catalog_column_comments \
-                                (view_name, column_name, comment_text, revision) \
-                             VALUES (?, ?, ?, ?) \
-                             ON DUPLICATE KEY UPDATE \
-                                comment_text = VALUES(comment_text), \
-                                revision = VALUES(revision)",
-                            (&pk_name, column_name, comment.as_deref(), rev),
-                        )
-                        .await
-                        .map_err(|e| classify_precommit_err("Upsert col comment failed", e))?;
+                        // FA-P1-10: Prevent duplicate case-variant column comment rows (`X` vs `x`)
+                        // under `utf8mb4_bin` so clearing a column comment can NEVER resurrect an older
+                        // differently-cased row on replay/restart!
+                        let existing_cols: Vec<String> = tx
+                            .exec(
+                                "SELECT column_name FROM engine_catalog_column_comments \
+                                 WHERE view_name = ? FOR UPDATE",
+                                (&pk_name,),
+                            )
+                            .await
+                            .map_err(|e| classify_precommit_err("Lock col comments failed", e))?;
+                        let target_col_ckey = crate::catalog::canonical_view_key(column_name);
+                        for existing_col in existing_cols {
+                            if crate::catalog::canonical_view_key(&existing_col) == target_col_ckey
+                                && (comment.is_none() || existing_col != *column_name)
+                            {
+                                tx.exec_drop(
+                                    "DELETE FROM engine_catalog_column_comments \
+                                     WHERE view_name = ? AND column_name = ?",
+                                    (&pk_name, &existing_col),
+                                )
+                                .await
+                                .map_err(|e| {
+                                    classify_precommit_err("Delete case-variant col comment failed", e)
+                                })?;
+                            }
+                        }
+
+                        if let Some(comment_str) = comment.as_deref() {
+                            tx.exec_drop(
+                                "INSERT INTO engine_catalog_column_comments \
+                                    (view_name, column_name, comment_text, revision) \
+                                 VALUES (?, ?, ?, ?) \
+                                 ON DUPLICATE KEY UPDATE \
+                                    comment_text = VALUES(comment_text), \
+                                    revision = VALUES(revision)",
+                                (&pk_name, column_name, comment_str, rev),
+                            )
+                            .await
+                            .map_err(|e| classify_precommit_err("Upsert col comment failed", e))?;
+                        }
 
                         tx.exec_drop(
                             "UPDATE engine_catalog_views \
@@ -1217,19 +1296,24 @@ impl CatalogStore for MysqlCatalogStore {
                         .await
                         .map_err(|e| classify_precommit_err("Mark view deleted failed", e))?;
 
-                        let stored_rev: Option<i64> = tx
+                        let stored_del: Option<(String, i64)> = tx
                             .exec_first(
-                                "SELECT revision FROM engine_catalog_views WHERE canonical_key = ?",
+                                "SELECT view_name, revision FROM engine_catalog_views WHERE canonical_key = ?",
                                 (&ckey,),
                             )
                             .await
                             .map_err(|e| classify_precommit_err("Verify delete revision failed", e))?;
-                        if stored_rev != Some(rev) {
-                            return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
-                                format!(
-                                    "Non-monotonic catalog revision conflict on delete '{pk_name}': allocated {rev}, stored {stored_rev:?}"
-                                ),
-                            )));
+                        match stored_del {
+                            Some((stored_pk, stored_rev))
+                                if stored_rev == rev
+                                    && crate::catalog::canonical_view_key(&stored_pk) == ckey => {}
+                            other => {
+                                return Err(TxAttemptError::Fatal(FlightSqlError::CatalogStore(
+                                    format!(
+                                        "Catalog key/revision mismatch on delete '{pk_name}': expected (ckey='{ckey}', rev={rev}), stored {other:?}"
+                                    ),
+                                )));
+                            }
                         }
 
                         state_map.insert(ckey, (pk_name.clone(), rev, true));
@@ -1478,14 +1562,22 @@ impl CatalogStore for MysqlCatalogStore {
 }
 
 const MAX_CATALOG_IDENT_LEN: usize = 255;
+const MAX_CATALOG_TEXT_BYTES: usize = 65_535;
 const MAX_CATALOG_DEPS_JSON_BYTES: usize = 65_000;
+const MAX_CATALOG_VIEW_SQL_BYTES: usize = 16 * 1024 * 1024;
 
-/// Strict pre-flight capacity checks preventing silent MySQL/OB column truncation (FA-P1-10).
+/// Strict pre-flight capacity & key-domain checks preventing silent MySQL/OB column truncation
+/// AND MySQL/OB `utf8mb4_bin` PAD SPACE trailing-space collisions (FA-P1-10).
 fn validate_mysql_mutation_capacities(mutations: &[CatalogMutation]) -> Result<(), FlightSqlError> {
     let check_ident = |kind: &str, name: &str| -> Result<(), FlightSqlError> {
         if name.is_empty() {
             return Err(FlightSqlError::InvalidArgument(format!(
                 "Catalog {kind} name must not be empty"
+            )));
+        }
+        if name.ends_with(' ') {
+            return Err(FlightSqlError::InvalidArgument(format!(
+                "Catalog {kind} name '{name}' with trailing ASCII space is not supported in stateless multi-instance mode"
             )));
         }
         if name.chars().count() > MAX_CATALOG_IDENT_LEN || name.len() > MAX_CATALOG_IDENT_LEN {
@@ -1495,17 +1587,43 @@ fn validate_mysql_mutation_capacities(mutations: &[CatalogMutation]) -> Result<(
         }
         Ok(())
     };
+    let check_text = |field: &str, val: Option<&str>| -> Result<(), FlightSqlError> {
+        if let Some(s) = val {
+            if s.len() > MAX_CATALOG_TEXT_BYTES {
+                return Err(FlightSqlError::InvalidArgument(format!(
+                    "Catalog {field} ({} bytes) exceeds maximum TEXT capacity ({MAX_CATALOG_TEXT_BYTES} bytes)",
+                    s.len()
+                )));
+            }
+        }
+        Ok(())
+    };
+    let check_sql = |sql: &str| -> Result<(), FlightSqlError> {
+        if sql.len() > MAX_CATALOG_VIEW_SQL_BYTES {
+            return Err(FlightSqlError::InvalidArgument(format!(
+                "Catalog view_sql ({} bytes) exceeds maximum allowed size ({MAX_CATALOG_VIEW_SQL_BYTES} bytes)",
+                sql.len()
+            )));
+        }
+        Ok(())
+    };
+
     for m in mutations {
         match m {
             CatalogMutation::UpsertView {
                 view_name,
+                view_sql,
+                view_comment,
                 column_comments,
                 depends_on,
                 ..
             } => {
                 check_ident("view", view_name)?;
-                for col in column_comments.keys() {
+                check_sql(view_sql)?;
+                check_text("view_comment", view_comment.as_deref())?;
+                for (col, ctext) in column_comments {
                     check_ident("column", col)?;
+                    check_text("comment_text", Some(ctext.as_str()))?;
                 }
                 let deps_json = serde_json::to_string(depends_on).map_err(|e| {
                     FlightSqlError::InvalidArgument(format!("Serialize depends_on failed: {e}"))
@@ -1517,26 +1635,37 @@ fn validate_mysql_mutation_capacities(mutations: &[CatalogMutation]) -> Result<(
                     )));
                 }
             }
-            CatalogMutation::UpdateViewComment { view_name, .. }
-            | CatalogMutation::DeleteView { view_name } => {
+            CatalogMutation::UpdateViewComment {
+                view_name,
+                comment,
+                ..
+            } => {
+                check_ident("view", view_name)?;
+                check_text("view_comment", comment.as_deref())?;
+            }
+            CatalogMutation::DeleteView { view_name } => {
                 check_ident("view", view_name)?;
             }
             CatalogMutation::UpsertColumnComment {
                 view_name,
                 column_name,
+                comment,
                 ..
             } => {
                 check_ident("view", view_name)?;
                 check_ident("column", column_name)?;
+                check_text("comment_text", comment.as_deref())?;
             }
             CatalogMutation::RenameView {
                 old_name,
                 new_name,
+                new_view_sql,
                 depends_on,
                 ..
             } => {
                 check_ident("view", old_name)?;
                 check_ident("view", new_name)?;
+                check_sql(new_view_sql)?;
                 let deps_json = serde_json::to_string(depends_on).map_err(|e| {
                     FlightSqlError::InvalidArgument(format!("Serialize depends_on failed: {e}"))
                 })?;
@@ -1576,6 +1705,39 @@ mod tests {
         }])
         .unwrap_err();
         assert!(err2.to_string().contains("depends_on_json"));
+
+        // FA-P1-10: Reject trailing spaces (PAD SPACE bijection), >65535B comments, and >16MiB SQL
+        let err_trail_v = validate_mysql_mutation_capacities(&[CatalogMutation::DeleteView {
+            view_name: "v_trail ".into(),
+        }])
+        .unwrap_err();
+        assert!(err_trail_v.to_string().contains("trailing ASCII space"));
+
+        let err_trail_c = validate_mysql_mutation_capacities(&[CatalogMutation::UpsertColumnComment {
+            view_name: "v_ok".into(),
+            column_name: "col_trail ".into(),
+            comment: Some("ok".into()),
+            expected_base_rev: None,
+        }])
+        .unwrap_err();
+        assert!(err_trail_c.to_string().contains("trailing ASCII space"));
+
+        let err_big_vc = validate_mysql_mutation_capacities(&[CatalogMutation::UpdateViewComment {
+            view_name: "v_ok".into(),
+            comment: Some("c".repeat(65_536)),
+            expected_base_rev: None,
+        }])
+        .unwrap_err();
+        assert!(err_big_vc.to_string().contains("view_comment"));
+
+        let err_big_cc = validate_mysql_mutation_capacities(&[CatalogMutation::UpsertColumnComment {
+            view_name: "v_ok".into(),
+            column_name: "c1".into(),
+            comment: Some("c".repeat(65_536)),
+            expected_base_rev: None,
+        }])
+        .unwrap_err();
+        assert!(err_big_cc.to_string().contains("comment_text"));
     }
 
     #[test]

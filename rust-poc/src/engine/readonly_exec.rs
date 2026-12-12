@@ -372,6 +372,14 @@ impl<'a> RawPreparedStmt<'a> {
             return Err(err_msg);
         }
 
+        // R2-P1-02: Never silently prepare only statement 0 and drop statements 1..stmt_count!
+        if stmt_count > 1 {
+            return Err(
+                "INVALID_ARGUMENT: Multi-statement SQL is not supported in prepared, parameterized, or streaming execution; submit one statement at a time or use unparameterized StatementUpdate"
+                    .to_string(),
+            );
+        }
+
         let mut prepared_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
         let prep_state = unsafe {
             libduckdb_sys::duckdb_prepare_extracted_statement(
@@ -477,10 +485,20 @@ pub fn execute_raw_query_streaming(
     VerifiedArrowStream::from_result(raw, res_guard)
 }
 
-/// Inspect EVERY statement in `sql` via `duckdb_extract_statements` and reject ANY statement
-/// whose native DuckDB statement type is `DUCKDB_STATEMENT_TYPE_TRANSACTION` (covers aliases,
-/// multi-statement batches, and exotic syntax without executing anything, FA-P1-01).
-pub fn reject_native_transaction_control(raw: &RawConn, sql: &str) -> Result<(), String> {
+/// Inspect EVERY statement in `sql` via `duckdb_extract_statements` on an isolated `RawConn`
+/// and fail closed on:
+/// 1. Any native parse/extraction error (`stmt_count == 0` with non-empty extract error — closes
+///    FA-P1-01 partial execution of `COMMIT; <syntax error>` via `duckdb_query`).
+/// 2. Multi-statement batches when `allow_multi == false` (closes R2-P1-02).
+/// 3. Statement boundary divergence between DuckDB's native parser and our CR/LF-aware splitter.
+/// 4. Any statement whose native DuckDB statement type is `DUCKDB_STATEMENT_TYPE_TRANSACTION` or
+///    whose isolated prepare was interrupted by a timeout/cancellation watchdog.
+/// Returns the verified native statement count (`0` only for genuinely empty/comment-only SQL).
+pub fn reject_native_transaction_control(
+    raw: &RawConn,
+    sql: &str,
+    allow_multi: bool,
+) -> Result<usize, String> {
     let c_sql = CString::new(sql).map_err(|e| format!("SQL contains NUL byte: {e}"))?;
     let mut extracted_ptr: libduckdb_sys::duckdb_extracted_statements = ptr::null_mut();
     let stmt_count = unsafe {
@@ -489,10 +507,56 @@ pub fn reject_native_transaction_control(raw: &RawConn, sql: &str) -> Result<(),
     let _extracted = ExtractedGuard(extracted_ptr);
 
     if stmt_count == 0 {
-        return Ok(());
+        let err_msg = unsafe {
+            let err_ptr = libduckdb_sys::duckdb_extract_statements_error(extracted_ptr);
+            if err_ptr.is_null() {
+                None
+            } else {
+                let s = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            }
+        };
+        if let Some(msg) = err_msg {
+            return Err(format!("INVALID_ARGUMENT: SQL parse failed: {msg}"));
+        }
+        // Only treat as empty no-op if there are genuinely no SQL tokens (comments/whitespace only)
+        if !crate::engine::classify::split_sql_statements(sql).is_empty() {
+            return Err(
+                "INVALID_ARGUMENT: SQL statement extraction returned zero statements for non-empty input"
+                    .to_string(),
+            );
+        }
+        return Ok(0);
+    }
+
+    if !allow_multi && stmt_count > 1 {
+        return Err(
+            "INVALID_ARGUMENT: Multi-statement SQL is not supported for this operation; submit one statement at a time"
+                .to_string(),
+        );
+    }
+
+    let split_parts = crate::engine::classify::split_sql_statements(sql);
+    if stmt_count > 1 && split_parts.len() != stmt_count as usize {
+        return Err(
+            "INVALID_ARGUMENT: Multi-statement SQL boundary could not be verified safely; submit one statement per request"
+                .to_string(),
+        );
     }
 
     for idx in 0..stmt_count {
+        if let Some(part) = split_parts.get(idx as usize) {
+            if crate::engine::classify::classify_sql(part).kind == StatementKind::Transaction {
+                return Err(
+                    "INVALID_ARGUMENT: Explicit SQL transaction control is not allowed via user SQL; use Flight SQL BeginTransaction/EndTransaction API"
+                        .to_string(),
+                );
+            }
+        }
         let mut prepared_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
         let prep_state = unsafe {
             libduckdb_sys::duckdb_prepare_extracted_statement(
@@ -511,9 +575,35 @@ pub fn reject_native_transaction_control(raw: &RawConn, sql: &str) -> Result<(),
                         .to_string(),
                 );
             }
+        } else {
+            let err_msg = unsafe {
+                let err_ptr = libduckdb_sys::duckdb_prepare_error(prepared.0);
+                if err_ptr.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                }
+            };
+            if err_msg.contains("INTERRUPT") || err_msg.contains("Interrupted") {
+                return Err(format!("Interrupted during SQL pre-check: {err_msg}"));
+            }
+            if err_msg.contains("Parser Error") || err_msg.contains("Syntax Error") {
+                return Err(format!("INVALID_ARGUMENT: SQL syntax error: {err_msg}"));
+            }
         }
     }
-    Ok(())
+    Ok(stmt_count as usize)
+}
+
+/// Returns `true` ONLY if `sql` is mathematically proven single-statement, side-effect-free
+/// read-only via DuckDB's `BEGIN TRANSACTION READ ONLY` + recursive view/macro AST verification
+/// (rejecting `nextval`, `setval`, DML, DDL, COPY, unpreparable statements, and volatile writes
+/// even when hidden inside views or macros — closes FA-P1-14).
+pub fn is_sql_proven_side_effect_free(raw: &RawConn, sql: &str, cls: &SqlClassification) -> bool {
+    let Ok(_ro_txn) = ReadOnlyTxnRollbackGuard::begin(raw) else {
+        return false;
+    };
+    prepare_and_verify_readonly(raw, sql, cls, None).is_ok()
 }
 
 /// Execute a single-cell scalar string query on `raw` (used for `txid_current()` transaction checks).
@@ -542,6 +632,47 @@ impl ReadOnlySnapshotCache {
             views: load_all_views(raw)?,
             macros: load_all_macros(raw)?,
         })
+    }
+
+    /// Conservative heap memory footprint estimate for `MemoryBudget` accounting (FA-P1-04).
+    pub fn estimated_bytes(&self) -> usize {
+        let fn_bytes: usize = self
+            .forbidden_fns
+            .iter()
+            .map(|s| s.len().saturating_add(32))
+            .sum();
+        let view_bytes: usize = self
+            .views
+            .iter()
+            .map(|v| {
+                v.database_name
+                    .len()
+                    .saturating_add(v.schema_name.len())
+                    .saturating_add(v.view_name.len())
+                    .saturating_add(v.sql.as_ref().map(|s| s.len()).unwrap_or(0))
+                    .saturating_add(96)
+            })
+            .sum();
+        let macro_bytes: usize = self
+            .macros
+            .iter()
+            .map(|(k, list)| {
+                k.len().saturating_add(48).saturating_add(
+                    list.iter()
+                        .map(|m| {
+                            m.macro_definition
+                                .len()
+                                .saturating_add(m.function_type.len())
+                                .saturating_add(64)
+                        })
+                        .sum::<usize>(),
+                )
+            })
+            .sum();
+        fn_bytes
+            .saturating_add(view_bytes)
+            .saturating_add(macro_bytes)
+            .max(1024)
     }
 }
 

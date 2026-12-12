@@ -106,6 +106,7 @@ impl TicketSigner {
         self.pod_id
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn sign_handle(
         &self,

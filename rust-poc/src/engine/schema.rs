@@ -108,38 +108,30 @@ pub fn introspect_prepared_schemas(
         return Err(err_msg);
     }
 
-    // P0-01 defense-in-depth: When read-only/non-admin native enforcement is active,
-    // fail closed on ANY multi-statement batch (never skip unpreparable trailing statements!).
-    if enforce_readonly_native && stmt_count > 1 {
+    // P0-01 + R2-P1-02: Prepared statements strictly allow a SINGLE native SQL statement across
+    // ALL paths (readonly, pooled, and RW transactions) so trailing statements are NEVER silently
+    // executed during prepare or silently dropped during execution.
+    if stmt_count > 1 {
+        if enforce_readonly_native {
+            return Err(
+                "PERMISSION_DENIED: Multi-statement SQL batches are not permitted in read-only / non-admin mode"
+                    .to_string(),
+            );
+        }
         return Err(
-            "PERMISSION_DENIED: Multi-statement SQL batches are not permitted in read-only / non-admin mode"
+            "INVALID_ARGUMENT: Multi-statement SQL is not supported in prepared statements; submit one statement per prepared request or use unparameterized StatementUpdate"
                 .to_string(),
         );
     }
 
-    // FA-P1-01: Natively reject Transaction statements on statement 0 before early-return for DDL/Other
-    // (multi-statement batches are additionally checked on a fresh isolated RawConn by Executor so
-    // speculative prepares of trailing statements NEVER abort an open user transaction).
-    if matches!(cls.kind, StatementKind::Transaction | StatementKind::Other) {
-        let mut tx_prep_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
-        let st = unsafe {
-            libduckdb_sys::duckdb_prepare_extracted_statement(
-                raw_conn.as_ptr(),
-                extracted_ptr,
-                0,
-                &mut tx_prep_ptr,
-            )
-        };
-        let _tx_prep = PreparedGuard(tx_prep_ptr);
-        if st == libduckdb_sys::DuckDBSuccess && !tx_prep_ptr.is_null() {
-            let c_ty = unsafe { libduckdb_sys::duckdb_prepared_statement_type(tx_prep_ptr) };
-            if c_ty == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_TRANSACTION {
-                return Err(
-                    "INVALID_ARGUMENT: Explicit SQL transaction control is not allowed via user SQL; use Flight SQL BeginTransaction/EndTransaction API"
-                        .to_string(),
-                );
-            }
-        }
+    // FA-P1-01: Reject lexical Transaction control immediately before early-return DDL shortcuts.
+    // (Note: `StatementKind::Other` falls through to Step 2 below, which prepares index 0 ONCE —
+    // avoiding R2-P2-01 double-consume of DuckDB's moved `unique_ptr<SQLStatement>`!)
+    if cls.kind == StatementKind::Transaction {
+        return Err(
+            "INVALID_ARGUMENT: Explicit SQL transaction control is not allowed via user SQL; use Flight SQL BeginTransaction/EndTransaction API"
+                .to_string(),
+        );
     }
 
     // For DDL / COMMENT / COPY TO / SECRET / SET / TRANSACTION, never rely on dataset_schema

@@ -288,11 +288,13 @@ impl CatalogStore for MemoryCatalogStore {
                             "View '{old_name}' was deleted"
                         )));
                     }
-                    if let Some(dst) = staged.get(&new_key) {
-                        if !dst.deleted {
-                            return Err(FlightSqlError::InvalidArgument(format!(
-                                "Catalog Error: View with name \"{new_name}\" already exists!"
-                            )));
+                    if old_key != new_key {
+                        if let Some(dst) = staged.get(&new_key) {
+                            if !dst.deleted {
+                                return Err(FlightSqlError::InvalidArgument(format!(
+                                    "Catalog Error: View with name \"{new_name}\" already exists!"
+                                )));
+                            }
                         }
                     }
                     if let Some(exp) = expected_base_rev {
@@ -306,7 +308,7 @@ impl CatalogStore for MemoryCatalogStore {
                     staged_rev += 1;
                     let rev_new = staged_rev;
                     staged.insert(
-                        new_key,
+                        new_key.clone(),
                         ViewRecord {
                             view_name: new_name.clone(),
                             view_sql: new_view_sql.clone(),
@@ -317,30 +319,32 @@ impl CatalogStore for MemoryCatalogStore {
                             revision: rev_new,
                         },
                     );
-                    staged_rev += 1;
-                    let rev_old = staged_rev;
-                    staged.insert(
-                        old_key,
-                        ViewRecord {
-                            view_name: src.view_name.clone(),
-                            view_sql: String::new(),
-                            view_comment: None,
-                            column_comments: BTreeMap::new(),
-                            depends_on: Vec::new(),
-                            deleted: true,
-                            revision: rev_old,
-                        },
-                    );
                     assigned.push(AppliedMutationResult {
                         view_name: new_name.clone(),
                         revision: rev_new,
                         applied: true,
                     });
-                    assigned.push(AppliedMutationResult {
-                        view_name: src.view_name,
-                        revision: rev_old,
-                        applied: true,
-                    });
+                    if old_key != new_key {
+                        staged_rev += 1;
+                        let rev_old = staged_rev;
+                        staged.insert(
+                            old_key,
+                            ViewRecord {
+                                view_name: src.view_name.clone(),
+                                view_sql: String::new(),
+                                view_comment: None,
+                                column_comments: BTreeMap::new(),
+                                depends_on: Vec::new(),
+                                deleted: true,
+                                revision: rev_old,
+                            },
+                        );
+                        assigned.push(AppliedMutationResult {
+                            view_name: src.view_name,
+                            revision: rev_old,
+                            applied: true,
+                        });
+                    }
                 }
             }
         }

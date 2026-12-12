@@ -14,6 +14,7 @@ use crate::middleware::metrics::MetricsState;
 #[derive(Clone)]
 pub struct HealthState {
     pub ready: Arc<AtomicBool>,
+    pub catalog_unhealthy: Arc<AtomicBool>,
     pub metrics: Option<MetricsState>,
 }
 
@@ -22,6 +23,7 @@ impl HealthState {
     pub fn new() -> Self {
         Self {
             ready: Arc::new(AtomicBool::new(false)),
+            catalog_unhealthy: Arc::new(AtomicBool::new(false)),
             metrics: None,
         }
     }
@@ -29,6 +31,7 @@ impl HealthState {
     pub fn with_metrics(metrics: MetricsState) -> Self {
         Self {
             ready: Arc::new(AtomicBool::new(false)),
+            catalog_unhealthy: Arc::new(AtomicBool::new(false)),
             metrics: Some(metrics),
         }
     }
@@ -38,7 +41,7 @@ impl HealthState {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::SeqCst)
+        self.ready.load(Ordering::SeqCst) && !self.catalog_unhealthy.load(Ordering::SeqCst)
     }
 }
 

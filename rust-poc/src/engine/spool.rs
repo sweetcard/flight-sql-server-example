@@ -26,6 +26,7 @@ impl MemoryBudget {
         self.max_bytes
     }
 
+    #[cfg(test)]
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)
     }
@@ -86,17 +87,51 @@ impl MemoryReservation {
             return Ok(());
         }
         let extra = self.budget.try_reserve(add)?;
-        self.bytes = self.bytes.saturating_add(extra.bytes);
-        std::mem::forget(extra);
+        // R2-P2-03: Use absorb() (sets extra.bytes = 0 and drops normally) instead of
+        // mem::forget so extra's Arc<MemoryBudget> strong count is never leaked!
+        self.absorb(extra);
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn absorb(&mut self, mut other: MemoryReservation) {
         if Arc::ptr_eq(&self.budget, &other.budget) {
             self.bytes = self.bytes.saturating_add(other.bytes);
             other.bytes = 0;
         }
+    }
+}
+
+/// Shared immutable Arrow batch bundle coupled tightly to its `MemoryReservation` (FA-P1-04).
+/// Passing `Arc<ReservedBatches>` to execution workers guarantees that rebinding, closing a
+/// prepared statement, or TTL eviction can NEVER release the memory reservation while any
+/// in-flight worker is still using the underlying `RecordBatch` buffers.
+pub struct ReservedBatches {
+    batches: Vec<RecordBatch>,
+    _reservation: MemoryReservation,
+}
+
+impl ReservedBatches {
+    pub fn new(batches: Vec<RecordBatch>, reservation: MemoryReservation) -> Self {
+        Self {
+            batches,
+            _reservation: reservation,
+        }
+    }
+
+    pub fn empty(budget: Arc<MemoryBudget>) -> Self {
+        Self {
+            batches: Vec::new(),
+            _reservation: MemoryReservation::empty(budget),
+        }
+    }
+
+    pub fn batches(&self) -> &[RecordBatch] {
+        &self.batches
+    }
+
+    #[allow(dead_code)]
+    pub fn reserved_bytes(&self) -> usize {
+        self._reservation.bytes()
     }
 }
 
@@ -131,6 +166,7 @@ struct SpoolInner {
 pub struct ResultSpool {
     inner: Mutex<SpoolInner>,
     total_bytes_atomic: AtomicUsize,
+    #[cfg_attr(not(test), allow(dead_code))]
     memory_budget: Arc<MemoryBudget>,
     max_entries: usize,
     max_bytes: usize,
@@ -138,6 +174,7 @@ pub struct ResultSpool {
 }
 
 impl ResultSpool {
+    #[cfg(test)]
     pub fn new(max_entries: usize, max_bytes: usize, ttl_secs: u64) -> Self {
         let budget = Arc::new(MemoryBudget::new(max_bytes));
         Self::with_budget(max_entries, max_bytes, ttl_secs, budget)
@@ -167,6 +204,7 @@ impl ResultSpool {
         self.max_bytes
     }
 
+    #[cfg(test)]
     pub fn insert(
         &self,
         key: Vec<u8>,
@@ -389,5 +427,27 @@ mod tests {
         assert!(taken.2.bytes() > 0);
         drop(taken);
         assert_eq!(spool.memory_budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn test_r2_p2_03_reserve_more_does_not_leak_arc_strong_count() {
+        let budget = Arc::new(MemoryBudget::new(1024 * 1024));
+        assert_eq!(Arc::strong_count(&budget), 1);
+        {
+            let mut res = budget.try_reserve(1024).unwrap();
+            assert_eq!(Arc::strong_count(&budget), 2);
+            for _ in 0..10 {
+                res.reserve_more(512).unwrap();
+                assert_eq!(
+                    Arc::strong_count(&budget),
+                    2,
+                    "R2-P2-03: reserve_more must not leak extra Arc strong references!"
+                );
+            }
+            assert_eq!(res.bytes(), 1024 + 10 * 512);
+            assert_eq!(budget.used_bytes(), 1024 + 10 * 512);
+        }
+        assert_eq!(Arc::strong_count(&budget), 1);
+        assert_eq!(budget.used_bytes(), 0);
     }
 }

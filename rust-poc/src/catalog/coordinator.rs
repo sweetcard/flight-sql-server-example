@@ -78,7 +78,8 @@ impl CatalogCoordinator {
         self
     }
 
-    /// Execute a Catalog DDL without an external deadline (primarily used in tests).
+    /// Execute a Catalog DDL without an external deadline (used in tests).
+    #[cfg(test)]
     pub async fn execute_catalog_ddl(&self, sql: &str) -> Result<i64, FlightSqlError> {
         self.execute_catalog_ddl_with_deadline(sql, None).await
     }
@@ -290,13 +291,46 @@ async fn execute_catalog_ddl_locked(
         let engine_c = engine.clone();
         let sql_owned = sql.clone();
         let mutations = tokio::task::spawn_blocking(move || -> Result<Vec<CatalogMutation>, String> {
+            // FA-P1-01 + FA-P1-09: Native parse & transaction-control check via DuckDB PEG
+            // parser BEFORE precheck & transaction validation.
+            // Multi-statement Catalog DDL is allowed ONLY for homogeneous `COMMENT ON` batches
+            // (DataEase / Suite A2 pattern); mixed or multi CREATE/DROP/ALTER DDL is rejected.
+            let sub_stmts = {
+                let raw_chk = engine_c.open_raw_connection()?;
+                let native_cnt = crate::engine::readonly_exec::reject_native_transaction_control(
+                    &raw_chk,
+                    &sql_owned,
+                    true,
+                )?;
+                let subs = crate::engine::classify::split_sql_statements(&sql_owned);
+                if subs.is_empty() || subs.len() != native_cnt {
+                    return Err("Catalog DDL statement count mismatch".to_string());
+                }
+                if subs.len() > 1 {
+                    for sub in &subs {
+                        let kw = crate::engine::classify::leading_keywords(sub, 2);
+                        if !(kw.first().map(|s| s.as_str()) == Some("COMMENT")
+                            && kw.get(1).map(|s| s.as_str()) == Some("ON"))
+                        {
+                            return Err(
+                                "Multi-statement catalog DDL is only supported for homogeneous COMMENT ON batches; submit CREATE/DROP/ALTER VIEW one statement at a time"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                subs
+            };
+
             let conn = engine_c.open_dedicated_connection()?;
             let current_db: String = conn
                 .query_row("SELECT current_database()", [], |r| r.get(0))
                 .map_err(|e| format!("Query current_database failed: {e}"))?;
 
-            // FA-P1-09: Reject foreign-catalog, non-main, or unresolvable Catalog DDL targets BEFORE validation!
-            validate_catalog_ddl_target_precheck(&sql_owned, &current_db)?;
+            // FA-P1-09: Reject foreign-catalog, non-main, trailing-space, or malformed targets on EVERY sub-statement BEFORE validation!
+            for sub in &sub_stmts {
+                validate_catalog_ddl_target_precheck(sub, &current_db)?;
+            }
 
             let before = snapshot_local_views(&conn)?;
             let before_non_main = snapshot_non_main_views(&conn)?;
@@ -361,9 +395,25 @@ async fn execute_catalog_ddl_locked(
                 .map(|(_, (name, _))| (*name).clone())
                 .collect();
 
-            // P0-04 / P1-02: Emit atomic authoritative `RenameView` with mandatory `expected_base_rev`
-            // so a stale replica refreshes to authoritative D2 before DuckDB rewrites `new_view_sql`
-            // and can NEVER overwrite D2 or drop its comments!
+            // P0-04 / P1-02 / FA-P1-10: Emit atomic authoritative `RenameView` with mandatory `expected_base_rev`
+            // (including case-only renames where `old_name != new_name` share the same canonical key!).
+            let case_only_rename: Option<(String, String)> = if is_alter_rename
+                && dropped.is_empty()
+                && created.is_empty()
+            {
+                before_by_ckey.iter().find_map(|(ck, (old_n, _))| {
+                    after_by_ckey.get(ck).and_then(|(new_n, _)| {
+                        if old_n != new_n {
+                            Some(((*old_n).clone(), (*new_n).clone()))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            } else {
+                None
+            };
+
             if is_alter_rename && dropped.len() == 1 && created.len() == 1 {
                 let old_name = dropped[0].clone();
                 let new_name = created[0].clone();
@@ -376,7 +426,29 @@ async fn execute_catalog_ddl_locked(
                     &after_v.view_sql,
                     &known_views,
                 );
-                // Always pass `Some(...)` (default 0 if untracked) so store NEVER skips base-rev check!
+                let base_rev = Some(
+                    local_revs
+                        .get(&canonical_view_key(&old_name))
+                        .copied()
+                        .unwrap_or(0),
+                );
+                muts.push(CatalogMutation::RenameView {
+                    old_name,
+                    new_name,
+                    new_view_sql: after_v.view_sql.clone(),
+                    depends_on: deps,
+                    expected_base_rev: base_rev,
+                });
+            } else if let Some((old_name, new_name)) = case_only_rename {
+                let after_v = after
+                    .get(&new_name)
+                    .ok_or_else(|| format!("Renamed view '{new_name}' missing from post-DDL snapshot"))?;
+                let deps = extract_view_dependencies(
+                    &conn,
+                    &new_name,
+                    &after_v.view_sql,
+                    &known_views,
+                );
                 let base_rev = Some(
                     local_revs
                         .get(&canonical_view_key(&old_name))
@@ -482,6 +554,66 @@ async fn execute_catalog_ddl_locked(
             // 2) CREATE OR REPLACE VIEW whose SQL matches local stale copy while store holds D2
             // 3) COMMENT ON VIEW / COLUMN setting value equal to local stale cache (e.g. C1->C2->C1)
             if muts.is_empty() {
+                if sub_stmts.len() > 1 {
+                    for sub in &sub_stmts {
+                        if let Some(target_name) = parse_comment_on_view_target(sub, &current_db) {
+                            let matched = after.get_key_value(&target_name).or_else(|| {
+                                after
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&target_name))
+                            });
+                            if let Some((actual_name, after_v)) = matched {
+                                muts.push(CatalogMutation::UpdateViewComment {
+                                    view_name: actual_name.clone(),
+                                    comment: after_v.view_comment.clone(),
+                                    expected_base_rev: Some(
+                                        local_revs
+                                            .get(&canonical_view_key(actual_name))
+                                            .copied()
+                                            .unwrap_or(0),
+                                    ),
+                                });
+                            }
+                        } else if let Some((target_view, target_col)) =
+                            parse_comment_on_column_target(sub, &current_db)
+                        {
+                            let matched = after.get_key_value(&target_view).or_else(|| {
+                                after
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&target_view))
+                            });
+                            if let Some((actual_name, after_v)) = matched {
+                                let (actual_col, col_comment) = match after_v
+                                    .column_comments
+                                    .iter()
+                                    .find(|(c, _)| c.eq_ignore_ascii_case(&target_col))
+                                {
+                                    Some((c, v)) => (c.clone(), Some(v.clone())),
+                                    None => {
+                                        let resolved = resolve_live_view_column_name(
+                                            &conn,
+                                            actual_name,
+                                            &target_col,
+                                        )
+                                        .unwrap_or(target_col);
+                                        (resolved, None)
+                                    }
+                                };
+                                muts.push(CatalogMutation::UpsertColumnComment {
+                                    view_name: actual_name.clone(),
+                                    column_name: actual_col,
+                                    comment: col_comment,
+                                    expected_base_rev: Some(
+                                        local_revs
+                                            .get(&canonical_view_key(actual_name))
+                                            .copied()
+                                            .unwrap_or(0),
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                } else {
                 match parse_drop_view_target_checked(&sql_owned, &current_db) {
                     DropParseResult::ManagedMain(dropped_name) => {
                         muts.push(CatalogMutation::DeleteView {
@@ -548,14 +680,27 @@ async fn execute_catalog_ddl_locked(
                                     .find(|(k, _)| k.eq_ignore_ascii_case(&target_view))
                             });
                             if let Some((actual_name, after_v)) = matched {
-                                let col_comment = after_v
+                                // FA-P1-10: Resolve actual column spelling from live DuckDB catalog /
+                                // snapshot (never emit caller's mismatched casing `x` for column `X`!).
+                                let (actual_col, col_comment) = match after_v
                                     .column_comments
                                     .iter()
                                     .find(|(c, _)| c.eq_ignore_ascii_case(&target_col))
-                                    .map(|(_, v)| v.clone());
+                                {
+                                    Some((c, v)) => (c.clone(), Some(v.clone())),
+                                    None => {
+                                        let resolved = resolve_live_view_column_name(
+                                            &conn,
+                                            actual_name,
+                                            &target_col,
+                                        )
+                                        .unwrap_or(target_col);
+                                        (resolved, None)
+                                    }
+                                };
                                 muts.push(CatalogMutation::UpsertColumnComment {
                                     view_name: actual_name.clone(),
-                                    column_name: target_col,
+                                    column_name: actual_col,
                                     comment: col_comment,
                                     expected_base_rev: Some(
                                         local_revs
@@ -567,6 +712,7 @@ async fn execute_catalog_ddl_locked(
                             }
                         }
                     }
+                }
                 }
             }
 
@@ -614,14 +760,18 @@ async fn execute_catalog_ddl_locked(
                 tracing::debug!(
                     op_id = %op_id,
                     attempt = attempt + 1,
-                    error = %e,
+                    error = %crate::config::sanitize_error_message(&e.to_string()),
                     "Stale base revision detected during catalog DDL; refreshing local catalog and retrying"
                 );
                 refresh_local_under_ddl_lock(&store, &engine, &state).await?;
                 continue;
             }
             Err(e) => {
-                tracing::warn!(op_id = %op_id, error = %e, "Catalog DDL commit failed");
+                tracing::warn!(
+                    op_id = %op_id,
+                    error = %crate::config::sanitize_error_message(&e.to_string()),
+                    "Catalog DDL commit failed"
+                );
                 return Err(e);
             }
         };
@@ -785,12 +935,27 @@ fn validate_catalog_ddl_target_precheck(sql: &str, current_db: &str) -> Result<(
         {
             idx += 3;
         }
-        let (parts, _) = read_qualified(&tokens, idx)?;
-        let _ = extract_managed_main_name(&parts, current_db)?;
+        let (parts, next_i) = read_qualified(&tokens, idx)?;
+        let view_name = extract_managed_main_name(&parts, current_db)?;
+        reject_trailing_space_ident("view", &view_name)?;
+        // FA-P1-09: Enforce strict grammar boundary immediately after `<target>` so a truncated
+        // prefix can NEVER hide trailing `.schema.view` qualifiers!
+        match tokens.get(next_i).map(|s| s.as_str()) {
+            Some("(") => {}
+            Some(tok) if tok.eq_ignore_ascii_case("AS") => {}
+            other => {
+                return Err(format!(
+                    "Unexpected token {other:?} after CREATE VIEW target name (expected '(' or 'AS')"
+                ));
+            }
+        }
         Ok(())
     } else if first.eq_ignore_ascii_case("DROP") {
         match parse_drop_view_target_checked(sql, current_db) {
-            DropParseResult::ManagedMain(_) => Ok(()),
+            DropParseResult::ManagedMain(name) => {
+                reject_trailing_space_ident("view", &name)?;
+                Ok(())
+            }
             DropParseResult::RejectedForeign(msg) => Err(msg),
             DropParseResult::NotDropView => {
                 Err("Only DROP VIEW [IF EXISTS] in managed main schema is supported".to_string())
@@ -808,12 +973,22 @@ fn validate_catalog_ddl_target_precheck(sql: &str, current_db: &str) -> Result<(
             idx += 2;
         }
         let (src_parts, next_i) = read_qualified(&tokens, idx)?;
-        let _ = extract_managed_main_name(&src_parts, current_db)?;
-        if tokens.get(next_i).map(|s| s.eq_ignore_ascii_case("RENAME")).unwrap_or(false)
-            && tokens.get(next_i + 1).map(|s| s.eq_ignore_ascii_case("TO")).unwrap_or(false)
+        let src_name = extract_managed_main_name(&src_parts, current_db)?;
+        reject_trailing_space_ident("view", &src_name)?;
+        if !(tokens.get(next_i).map(|s| s.eq_ignore_ascii_case("RENAME")).unwrap_or(false)
+            && tokens.get(next_i + 1).map(|s| s.eq_ignore_ascii_case("TO")).unwrap_or(false))
         {
-            let (dst_parts, _) = read_qualified(&tokens, next_i + 2)?;
-            let _ = extract_managed_main_name(&dst_parts, current_db)?;
+            return Err("Only ALTER VIEW <name> RENAME TO <new_name> is supported in catalog DDL".to_string());
+        }
+        let (dst_parts, after_dst) = read_qualified(&tokens, next_i + 2)?;
+        let dst_name = extract_managed_main_name(&dst_parts, current_db)?;
+        reject_trailing_space_ident("view", &dst_name)?;
+        for tok in tokens.iter().skip(after_dst) {
+            if tok != ";" {
+                return Err(format!(
+                    "Unexpected trailing token '{tok}' after ALTER VIEW RENAME target"
+                ));
+            }
         }
         Ok(())
     } else if first.eq_ignore_ascii_case("COMMENT") {
@@ -827,15 +1002,25 @@ fn validate_catalog_ddl_target_precheck(sql: &str, current_db: &str) -> Result<(
             .ok_or_else(|| "Missing object kind in COMMENT ON".to_string())?;
         idx += 1;
         if obj_kind.eq_ignore_ascii_case("VIEW") {
-            let (parts, _) = read_qualified(&tokens, idx)?;
-            let _ = extract_managed_main_name(&parts, current_db)?;
+            let (parts, next_i) = read_qualified(&tokens, idx)?;
+            let view_name = extract_managed_main_name(&parts, current_db)?;
+            reject_trailing_space_ident("view", &view_name)?;
+            if !tokens.get(next_i).map(|s| s.eq_ignore_ascii_case("IS")).unwrap_or(false) {
+                return Err("Expected 'IS' after COMMENT ON VIEW target".to_string());
+            }
             Ok(())
         } else if obj_kind.eq_ignore_ascii_case("COLUMN") {
-            let (parts, _) = read_qualified(&tokens, idx)?;
+            let (parts, next_i) = read_qualified(&tokens, idx)?;
             if parts.len() < 2 {
                 return Err("COMMENT ON COLUMN requires <view>.<column>".to_string());
             }
-            let _ = extract_managed_main_name(&parts[..parts.len() - 1], current_db)?;
+            let col_name = unquote_ident_token(parts[parts.len() - 1]);
+            let view_name = extract_managed_main_name(&parts[..parts.len() - 1], current_db)?;
+            reject_trailing_space_ident("view", &view_name)?;
+            reject_trailing_space_ident("column", &col_name)?;
+            if !tokens.get(next_i).map(|s| s.eq_ignore_ascii_case("IS")).unwrap_or(false) {
+                return Err("Expected 'IS' after COMMENT ON COLUMN target".to_string());
+            }
             Ok(())
         } else {
             Err(format!(
@@ -847,6 +1032,41 @@ fn validate_catalog_ddl_target_precheck(sql: &str, current_db: &str) -> Result<(
             "Unsupported catalog DDL statement starting with '{first}'"
         ))
     }
+}
+
+/// Reject trailing ASCII space on managed catalog identifiers (FA-P1-10) so Rust's `canonical_view_key`
+/// forms an exact 1-to-1 bijection with MySQL/OceanBase `utf8mb4_bin` (PAD SPACE collation).
+fn reject_trailing_space_ident(kind: &str, name: &str) -> Result<(), String> {
+    if name.ends_with(' ') {
+        return Err(format!(
+            "Catalog {kind} name '{name}' with trailing space is not supported in stateless multi-instance mode"
+        ));
+    }
+    Ok(())
+}
+
+/// Look up the canonical column spelling of `target_col` on managed view `view_name` inside DuckDB.
+fn resolve_live_view_column_name(
+    conn: &duckdb::Connection,
+    view_name: &str,
+    target_col: &str,
+) -> Option<String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT column_name FROM duckdb_columns() \
+             WHERE internal = false AND database_name = current_database() \
+               AND schema_name = 'main' AND table_name = ?",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([view_name], |r| r.get::<_, String>(0))
+        .ok()?;
+    for col in rows.flatten() {
+        if col.eq_ignore_ascii_case(target_col) {
+            return Some(col);
+        }
+    }
+    None
 }
 
 /// Determine authoritative upsert mode from leading SQL keywords (P1-02).
@@ -1050,7 +1270,8 @@ fn parse_comment_on_column_target(sql: &str, current_db: &str) -> Option<(String
     Some((view_name, col_name))
 }
 
-/// Tokenize SQL preserving original identifier casing and stripping `--` / `/* */` comments (P1-21).
+/// Tokenize SQL preserving original identifier casing and stripping `--` (CR & LF terminated,
+/// matching DuckDB `base_tokenizer.cpp:591-598`) / nested `/* */` comments (P1-21 & FA-P1-09).
 fn tokenize_preserving_case(sql: &str) -> Vec<String> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -1058,7 +1279,7 @@ fn tokenize_preserving_case(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
 
     while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == 0x0b) {
             i += 1;
         }
         if i >= len {
@@ -1066,7 +1287,8 @@ fn tokenize_preserving_case(sql: &str) -> Vec<String> {
         }
         if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            // Match DuckDB base_tokenizer.cpp:591-598 — `--` ends on EITHER `\n` OR `\r`!
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -1085,6 +1307,24 @@ fn tokenize_preserving_case(sql: &str) -> Vec<String> {
                     i += 1;
                 }
             }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(sql[start..i].to_string());
             continue;
         }
         if bytes[i] == b'"' {
@@ -1114,6 +1354,7 @@ fn tokenize_preserving_case(sql: &str) -> Vec<String> {
         while i < len {
             let b = bytes[i];
             if b.is_ascii_whitespace()
+                || b == 0x0b
                 || matches!(b, b'.' | b';' | b',' | b'(' | b')' | b'"' | b'\'')
                 || (b == b'-' && i + 1 < len && bytes[i + 1] == b'-')
                 || (b == b'/' && i + 1 < len && bytes[i + 1] == b'*')
@@ -1868,5 +2109,66 @@ mod tests {
             .query_row("SELECT val FROM CaseView", [], |r| r.get(0))
             .unwrap();
         assert_eq!(val, 2);
+    }
+
+    #[tokio::test]
+    async fn test_r3_fa_p1_09_cr_comment_foreign_ddl_and_fa_p1_10_case_rename_and_trailing_space() {
+        let store = Arc::new(MemoryCatalogStore::new());
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state = Arc::new(CatalogState::new());
+        let coord = CatalogCoordinator::new(store.clone(), engine.clone(), state, "pod-1".into());
+
+        // Create managed view named `aux_cat` + attached foreign catalog `aux_cat`
+        coord
+            .execute_catalog_ddl("CREATE VIEW aux_cat AS SELECT 777 AS safe_val")
+            .await
+            .unwrap();
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch(
+                "ATTACH ':memory:' AS aux_cat;
+                 CREATE VIEW aux_cat.main.ext_v AS SELECT 1 AS x;",
+            )
+            .unwrap();
+        }
+
+        // FA-P1-09: CR-terminated `--` comments + multi-statement mixed DDL MUST be rejected
+        // AND must NEVER tombstone managed view `aux_cat`!
+        for bad_sql in [
+            "CREATE VIEW aux_cat --c\r.main.ext_v2 AS SELECT 1 AS x",
+            "DROP VIEW IF EXISTS aux_cat --c\r.main.ext_v",
+            "COMMENT ON VIEW aux_cat --c\r.main.ext_v IS 'bad'",
+            "CREATE VIEW v_mix_1 AS SELECT 1; DROP VIEW aux_cat.main.ext_v",
+            "COMMENT ON VIEW aux_cat IS 'ok'; COMMENT ON VIEW aux_cat.main.ext_v IS 'bad'",
+            "CREATE VIEW \"v_trail \" AS SELECT 1 AS a",
+            "COMMENT ON COLUMN aux_cat.\"col_trail \" IS 'x'",
+        ] {
+            assert!(
+                coord.execute_catalog_ddl(bad_sql).await.is_err(),
+                "Expected error for '{bad_sql}'"
+            );
+        }
+
+        // Managed view `aux_cat` MUST remain intact and active!
+        let all = store.load_all().await.unwrap();
+        assert!(all.records.iter().any(|r| r.view_name == "aux_cat" && !r.deleted));
+
+        // FA-P1-10: Case-only `ALTER VIEW CaseRen RENAME TO caseren` updates canonical record cleanly!
+        coord
+            .execute_catalog_ddl("CREATE VIEW CaseRen AS SELECT 11 AS k")
+            .await
+            .unwrap();
+        coord
+            .execute_catalog_ddl("ALTER VIEW CaseRen RENAME TO caseren")
+            .await
+            .unwrap();
+        let all2 = store.load_all().await.unwrap();
+        let renamed: Vec<&crate::catalog::ViewRecord> = all2
+            .records
+            .iter()
+            .filter(|r| crate::catalog::canonical_view_key(&r.view_name) == "caseren" && !r.deleted)
+            .collect();
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].view_name, "caseren");
     }
 }

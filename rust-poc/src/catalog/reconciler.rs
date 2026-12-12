@@ -405,11 +405,12 @@ pub fn reconcile_records(
     let mut active: Vec<ViewRecord> = Vec::new();
     let mut deleted: Vec<ViewRecord> = Vec::new();
     for rec in records {
-        // P2-07 + FA-P1-10: Never regress a view if this replica already applied an equal or newer
-        // revision (MUST use canonical ASCII key so mixed-case view_name like `FaLiveCase` matches
-        // `applied_view_revs["falivecase"]`!).
+        // P2-07 + FA-P1-08 + FA-P1-10: Never regress a view if this replica already applied an
+        // equal/newer revision OR already observed & quarantined a STRICTLY NEWER revision (`r3 > r2`)!
+        // Retrying the exact same quarantined revision (`r3 == r3`) remains allowed for self-healing.
         let cur_applied = state.get_applied_rev(&rec.view_name).unwrap_or(0);
-        if rec.revision <= cur_applied {
+        let cur_quarantined = state.get_quarantined_rev(&rec.view_name).unwrap_or(0);
+        if rec.revision <= cur_applied || rec.revision < cur_quarantined {
             continue;
         }
         if rec.deleted {

@@ -1,20 +1,106 @@
 use arrow::array::*;
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DV};
 
 /// Conservative estimate of memory footprint when an Arrow parameter `RecordBatch` is stored and
-/// expanded row-by-row into DuckDB bind values (FA-P1-04). Accounts for both Arrow array buffers
-/// AND per-row / per-cell Rust allocation overhead so compact boolean/null/dictionary columns
-/// cannot amplify past the global memory budget.
+/// expanded row-by-row into DuckDB bind values (FA-P1-04). Accounts for Arrow buffers, variable-
+/// length / complex type stringification & cloning peaks (2x buffer factor for varlen/nested),
+/// and per-row / per-cell Rust allocation overhead.
 pub fn estimate_expanded_param_bytes(batch: &RecordBatch) -> usize {
     let arrow_bytes = batch.get_array_memory_size().max(64);
     let rows = batch.num_rows();
     let cols = batch.num_columns();
+    let mut extra_copy_bytes = 0usize;
+    for col in batch.columns() {
+        extra_copy_bytes = extra_copy_bytes.saturating_add(estimate_varlen_expansion(col.as_ref()));
+    }
     let cell_overhead = rows
         .saturating_mul(cols)
-        .saturating_mul(std::mem::size_of::<DV>().max(32))
-        .saturating_add(rows.saturating_mul(24));
-    arrow_bytes.saturating_add(cell_overhead)
+        .saturating_mul(std::mem::size_of::<DV>().max(48))
+        .saturating_add(rows.saturating_mul(32));
+    arrow_bytes
+        .saturating_add(extra_copy_bytes)
+        .saturating_add(cell_overhead)
+}
+
+fn estimate_varlen_expansion(col: &dyn Array) -> usize {
+    match col.data_type() {
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => col.get_array_memory_size(),
+        DataType::Dictionary(_, _) => {
+            // Dictionary-encoded values can expand dramatically on per-row decoding
+            col.get_array_memory_size()
+                .saturating_mul(2)
+                .saturating_add(col.len().saturating_mul(32))
+        }
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::FixedSizeList(_, _)
+        | DataType::Struct(_)
+        | DataType::Map(_, _)
+        | DataType::Union(_, _) => {
+            // Complex types stringify/expand when bound via text/JSON fallback
+            col.get_array_memory_size()
+                .saturating_mul(2)
+                .saturating_add(col.len().saturating_mul(64))
+        }
+        _ => 0,
+    }
+}
+
+/// Recursively estimate memory size of an Arrow `Schema` (including nested Struct/List/Map/Union
+/// fields and field/schema metadata) for `MemoryBudget` accounting (FA-P1-04).
+pub fn estimate_schema_bytes(schema: &Schema) -> usize {
+    let mut total = 64usize;
+    for (k, v) in schema.metadata() {
+        total = total.saturating_add(k.len()).saturating_add(v.len()).saturating_add(32);
+    }
+    for f in schema.fields() {
+        total = total.saturating_add(estimate_field_bytes(f.as_ref(), 0));
+    }
+    total
+}
+
+fn estimate_field_bytes(field: &Field, depth: usize) -> usize {
+    let mut total = field.name().len().saturating_add(64);
+    for (k, v) in field.metadata() {
+        total = total.saturating_add(k.len()).saturating_add(v.len()).saturating_add(24);
+    }
+    if depth >= 32 {
+        return total;
+    }
+    match field.data_type() {
+        DataType::List(inner)
+        | DataType::LargeList(inner)
+        | DataType::ListView(inner)
+        | DataType::LargeListView(inner)
+        | DataType::FixedSizeList(inner, _)
+        | DataType::Map(inner, _) => {
+            total = total.saturating_add(estimate_field_bytes(inner.as_ref(), depth + 1));
+        }
+        DataType::Struct(fields) => {
+            for child in fields {
+                total = total.saturating_add(estimate_field_bytes(child.as_ref(), depth + 1));
+            }
+        }
+        DataType::Union(fields, _) => {
+            for (_, child) in fields.iter() {
+                total = total.saturating_add(estimate_field_bytes(child.as_ref(), depth + 1));
+            }
+        }
+        DataType::Dictionary(k, v) => {
+            total = total
+                .saturating_add(format!("{k:?}").len())
+                .saturating_add(format!("{v:?}").len());
+        }
+        _ => {}
+    }
+    total
 }
 
 /// Total logical row count across parameter batches.

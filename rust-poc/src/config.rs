@@ -310,9 +310,7 @@ pub fn expand_env_vars(input: &str) -> String {
 /// and HTTP `Bearer`/`Basic` auth tokens.
 pub fn sanitize_error_message(msg: &str) -> String {
     let step1 = redact_sql(msg);
-    let step2 = redact_uri_userinfo(&step1);
-    let step3 = redact_query_secrets(&step2);
-    redact_auth_headers(&step3)
+    redact_auth_headers(&step1)
 }
 
 fn redact_uri_userinfo(input: &str) -> String {
@@ -343,6 +341,26 @@ fn redact_uri_userinfo(input: &str) -> String {
                 out.replace_range(after_scheme..abs_end, "***REDACTED***");
                 search = after_scheme + "***REDACTED***".len() + 1;
                 continue;
+            }
+        } else {
+            // FA-P1-12: Handle DuckDB-truncated SQL error snippets (`LINE 1: ... 's3://user:secret...`)
+            // where the `@host` portion was chopped off by DuckDB's line truncation!
+            // A normal `host:port` authority has a valid u16 numeric port after `:` (or bracketed IPv6);
+            // anything else with `:` inside the authority segment is treated as truncated `user:pass`.
+            let authority = &rest[..delim];
+            if !authority.starts_with('[') {
+                if let Some(colon) = authority.find(':') {
+                    let after_colon = &authority[colon + 1..];
+                    let is_valid_port = !after_colon.is_empty()
+                        && after_colon.bytes().all(|b| b.is_ascii_digit())
+                        && after_colon.parse::<u16>().is_ok();
+                    if !is_valid_port {
+                        let abs_end = after_scheme + delim;
+                        out.replace_range(after_scheme..abs_end, "***REDACTED***");
+                        search = after_scheme + "***REDACTED***".len();
+                        continue;
+                    }
+                }
             }
         }
         search = after_scheme;
@@ -465,9 +483,13 @@ pub fn redact_sql(sql: &str) -> String {
                 out.push(c);
             }
         }
-        return redact_kv_patterns(&out);
+        let step1 = redact_kv_patterns(&out);
+        let step2 = redact_uri_userinfo(&step1);
+        return redact_query_secrets(&step2);
     }
-    redact_kv_patterns(sql)
+    let step1 = redact_kv_patterns(sql);
+    let step2 = redact_uri_userinfo(&step1);
+    redact_query_secrets(&step2)
 }
 
 fn redact_kv_patterns(sql: &str) -> String {
@@ -1040,10 +1062,10 @@ mod tests {
             );
         }
 
-        // Verify URI userinfo, presigned URL params, and Bearer tokens are scrubbed
-        let raw_err = "IO Error: GET https://user:URI_PW_777@minio.local:9000/b/f.parquet?X-Amz-Signature=SIG_SECRET_555&X-Amz-Security-Token=TOK_666 failed; Authorization: Bearer JWT_SECRET_444";
+        // Verify URI userinfo, truncated DuckDB LINE 1 snippets, presigned URL params, and Bearer tokens are scrubbed
+        let raw_err = "IO Error: GET https://user:URI_PW_777@minio.local:9000/b/f.parquet?X-Amz-Signature=SIG_SECRET_555&X-Amz-Security-Token=TOK_666 failed; Authorization: Bearer JWT_SECRET_444\nLINE 1: SELECT * FROM read_parquet('s3://myuser:TRUNC_PW_888...";
         let clean = sanitize_error_message(raw_err);
-        for s in ["URI_PW_777", "SIG_SECRET_555", "TOK_666", "JWT_SECRET_444"] {
+        for s in ["URI_PW_777", "SIG_SECRET_555", "TOK_666", "JWT_SECRET_444", "TRUNC_PW_888"] {
             assert!(!clean.contains(s), "Sanitized error leaked {s}: {clean}");
         }
         assert!(clean.contains("minio.local:9000/b/f.parquet"));

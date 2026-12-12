@@ -451,11 +451,9 @@ pub async fn do_get_tables(
 
                     let mut out_res = MemoryReservation::empty(memory_budget.clone());
                     if include_schema {
-                        let snapshot_cache =
-                            ReadOnlySnapshotCache::load(&raw).map_err(Status::internal)?;
-                        work_res
-                            .reserve_more(snapshot_cache.estimated_bytes())
-                            .map_err(Status::resource_exhausted)?;
+                        // FA-P1-04: Lazy, streaming, pre-copy-budgeted snapshot cache owning its
+                        // own MemoryReservation for the full lifetime of this GetTables snapshot!
+                        let snapshot_cache = ReadOnlySnapshotCache::new_lazy(memory_budget.clone());
 
                         for (cat, sch, tbl, ttype) in table_rows {
                             cancel_ctx.check_abort(deadline)?;
@@ -468,6 +466,9 @@ pub async fn do_get_tables(
                             ) {
                                 Ok(s) => s,
                                 Err(e) => {
+                                    if e.contains("RESOURCE_EXHAUSTED") {
+                                        return Err(Status::resource_exhausted(e));
+                                    }
                                     if e.contains("INTERRUPT") || e.contains("Interrupted") {
                                         if cancel_ctx
                                             .timed_out

@@ -52,14 +52,14 @@ groups:
           summary: "Connection pool borrow failures detected"
           description: "{{ $value }} borrow failures per second."
 
-      # Auth lockout events
-      - alert: FlightSQLAuthLockout
-        expr: increase(flight_sql_auth_lockouts_total[10m]) > 0
+      # Auth failure burst / throttling indicator (FA-P2-06: matches exported flight_sql_auth_failures_total)
+      - alert: FlightSQLAuthFailureBurst
+        expr: increase(flight_sql_auth_failures_total[10m]) >= 10
         labels:
           severity: warning
         annotations:
-          summary: "Auth rate limiter lockout triggered"
-          description: "{{ $value }} lockout events in the last 10 minutes."
+          summary: "Elevated auth failure burst (throttling active)"
+          description: "{{ $value }} authentication failures in the last 10 minutes."
 
       # High auth failure rate
       - alert: FlightSQLAuthFailureRate

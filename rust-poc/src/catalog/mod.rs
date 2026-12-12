@@ -258,8 +258,12 @@ pub struct CatalogState {
     pub last_quarantine_retry_epoch: AtomicU64,
     /// Last snapshot fingerprint whose local reconciliation completed with zero unconfirmed drop errors.
     last_applied_fingerprint: Mutex<Option<CatalogFingerprint>>,
-    /// Set to `true` if runtime incremental sync fails a local `DROP VIEW` so `/ready` immediately
-    /// stops accepting traffic until local drops succeed (FA-P1-08).
+    /// Per-object unresolved local `DROP VIEW` failures (canonical key -> revision whose stale local
+    /// drop failed). ONLY removed when that exact object is successfully dropped or replaced by a
+    /// valid definition at `rev >= failed_rev` (closes FA-P1-08).
+    pub unresolved_drop_failures: DashMap<String, i64>,
+    /// Derived from `!unresolved_drop_failures.is_empty()` and shared with `HealthState` so `/ready`
+    /// immediately returns 503 whenever ANY local drop failure remains unresolved (FA-P1-08).
     pub drop_failure_unhealthy: Arc<AtomicBool>,
 }
 
@@ -275,13 +279,55 @@ impl CatalogState {
             quarantined_view_revs: DashMap::new(),
             last_quarantine_retry_epoch: AtomicU64::new(0),
             last_applied_fingerprint: Mutex::new(None),
+            unresolved_drop_failures: DashMap::new(),
             drop_failure_unhealthy: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn with_drop_failure_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         self.drop_failure_unhealthy = flag;
+        self.sync_drop_health();
         self
+    }
+
+    fn sync_drop_health(&self) {
+        self.drop_failure_unhealthy
+            .store(!self.unresolved_drop_failures.is_empty(), Ordering::SeqCst);
+    }
+
+    /// Record an unresolved local `DROP VIEW` failure for `view_name` at `rev` and immediately
+    /// revoke `/ready` (503) across both background sync AND inline refresh (FA-P1-08).
+    pub fn mark_drop_failed(&self, view_name: &str, rev: i64) {
+        let key = canonical_view_key(view_name);
+        self.unresolved_drop_failures
+            .entry(key)
+            .and_modify(|cur| {
+                if rev > *cur {
+                    *cur = rev;
+                }
+            })
+            .or_insert(rev);
+        self.sync_drop_health();
+    }
+
+    /// Clear an unresolved local `DROP VIEW` failure for `view_name` ONLY once the object has been
+    /// dropped or replaced cleanly at `rev >= failed_rev`, restoring `/ready` only when ALL
+    /// unresolved drop failures have cleared (FA-P1-08).
+    pub fn mark_drop_resolved(&self, view_name: &str, rev: i64) {
+        let key = canonical_view_key(view_name);
+        let _ = self
+            .unresolved_drop_failures
+            .remove_if(&key, |_, failed_rev| rev >= *failed_rev);
+        self.sync_drop_health();
+    }
+
+    pub fn has_unresolved_drop_failures(&self) -> bool {
+        !self.unresolved_drop_failures.is_empty()
+    }
+
+    pub fn has_unresolved_drop_failure(&self, view_name: &str) -> bool {
+        self.unresolved_drop_failures
+            .contains_key(&canonical_view_key(view_name))
     }
 
     pub fn applied_revision(&self) -> i64 {
@@ -311,6 +357,7 @@ impl CatalogState {
             .or_insert(rev);
         self.broken_views.remove(&key);
         self.quarantined_view_revs.remove(&key);
+        self.mark_drop_resolved(view_name, rev);
     }
 
     /// Record a quarantined (broken) view WITHOUT confirming it in `applied_view_revs`.
@@ -355,6 +402,10 @@ impl CatalogState {
         }
         if include_quarantined {
             for e in self.quarantined_view_revs.iter() {
+                // FA-P1-08: NEVER suppress objects with unresolved drop failures from delta polling!
+                if self.unresolved_drop_failures.contains_key(e.key()) {
+                    continue;
+                }
                 map.entry(e.key().clone())
                     .and_modify(|cur| {
                         if *e.value() > *cur {
@@ -363,6 +414,10 @@ impl CatalogState {
                     })
                     .or_insert(*e.value());
             }
+        }
+        // FA-P1-08: Always omit views with unresolved drop failures so load_delta re-fetches & retries them!
+        for e in self.unresolved_drop_failures.iter() {
+            map.remove(e.key());
         }
         map
     }

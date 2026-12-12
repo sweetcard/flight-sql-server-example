@@ -3,7 +3,7 @@ use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::array::{Array, RecordBatch, StringArray, StructArray};
 use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
@@ -15,6 +15,7 @@ use crate::engine::classify::{
     StatementKind,
 };
 use crate::engine::schema::IntrospectedSchema;
+use crate::engine::spool::{MemoryBudget, MemoryReservation};
 use crate::engine::RawConn;
 
 /// Maximum recursive expansion depth when checking nested views / user macros.
@@ -440,8 +441,16 @@ impl<'a> RawPreparedStmt<'a> {
         VerifiedArrowStream::from_result(self.raw, res_guard)
     }
 
-    /// Bind parameters and execute an update statement, returning `duckdb_rows_changed`.
-    pub fn bind_and_execute_update(&self, params: &[DuckValue]) -> Result<i64, String> {
+    /// Bind parameters, invoke `pre_exec_check` AFTER all native binds and IMMEDIATELY BEFORE
+    /// `duckdb_execute_prepared` (closes FA-P1-07 conversion/bind timeout race), then execute!
+    pub fn bind_and_execute_update_checked<F>(
+        &self,
+        params: &[DuckValue],
+        pre_exec_check: F,
+    ) -> Result<i64, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
         let prepared_ptr = self.prepared.0;
         let clr_rc = unsafe { libduckdb_sys::duckdb_clear_bindings(prepared_ptr) };
         if clr_rc != libduckdb_sys::DuckDBSuccess {
@@ -450,6 +459,9 @@ impl<'a> RawPreparedStmt<'a> {
         for (idx, val) in params.iter().enumerate() {
             bind_duckdb_value(prepared_ptr, (idx + 1) as u64, val)?;
         }
+
+        // FA-P1-07: Re-verify cancel/deadline AFTER param conversion & native binding, right before write!
+        pre_exec_check()?;
 
         let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
         let rc = unsafe { libduckdb_sys::duckdb_execute_prepared(prepared_ptr, &mut raw_res) };
@@ -596,14 +608,20 @@ pub fn reject_native_transaction_control(
 }
 
 /// Returns `true` ONLY if `sql` is mathematically proven single-statement, side-effect-free
-/// read-only via DuckDB's `BEGIN TRANSACTION READ ONLY` + recursive view/macro AST verification
-/// (rejecting `nextval`, `setval`, DML, DDL, COPY, unpreparable statements, and volatile writes
-/// even when hidden inside views or macros — closes FA-P1-14).
-pub fn is_sql_proven_side_effect_free(raw: &RawConn, sql: &str, cls: &SqlClassification) -> bool {
+/// read-only via DuckDB's `BEGIN TRANSACTION READ ONLY` + lazy, streaming-budgeted recursive
+/// view/macro AST verification (rejecting `nextval`, `setval`, DML, DDL, COPY, unpreparable
+/// statements, and volatile writes even when hidden inside views or macros — closes FA-P1-14
+/// & FA-P1-04).
+pub fn is_sql_proven_side_effect_free(
+    raw: &RawConn,
+    sql: &str,
+    cls: &SqlClassification,
+    budget: &Arc<MemoryBudget>,
+) -> bool {
     let Ok(_ro_txn) = ReadOnlyTxnRollbackGuard::begin(raw) else {
         return false;
     };
-    prepare_and_verify_readonly(raw, sql, cls, None).is_ok()
+    prepare_and_verify_readonly(raw, sql, cls, None, budget).is_ok()
 }
 
 /// Execute a single-cell scalar string query on `raw` (used for `txid_current()` transaction checks).
@@ -616,63 +634,82 @@ pub fn query_scalar_string_raw(raw: &RawConn, sql: &str) -> Result<String, Strin
         .ok_or_else(|| "Scalar query returned no rows".to_string())
 }
 
-/// Reusable catalog verification snapshot loaded ONCE inside a frozen `BEGIN TRANSACTION READ ONLY`
-/// transaction so multi-object metadata calls (`GetTables(include_schema=true)`) avoid O(N×V)
-/// per-table reloads of `duckdb_functions()` and `duckdb_views()` (FA-P1-07).
+/// Lazy, streaming, pre-copy-budgeted catalog verification snapshot loaded inside a frozen
+/// `BEGIN TRANSACTION READ ONLY` transaction (closes FA-P1-04 & FA-P1-07):
+/// - Constant queries (`SELECT 1`) load ZERO catalog tables and reserve ZERO snapshot bytes.
+/// - Each catalog table (`forbidden_fns`, `views`, `macros`) is streamed chunk-by-chunk via
+///   `duckdb_execute_prepared_streaming` and reserves EVERY row's heap bytes against `MemoryBudget`
+///   BEFORE allocating/copying row strings (aborting immediately with `RESOURCE_EXHAUSTED` if over budget).
+/// - Owns its `MemoryReservation` directly for the full lifetime of the snapshot so concurrent
+///   queries and `GetTables(include_schema=true)` share ONE unified global memory cap.
 pub struct ReadOnlySnapshotCache {
-    forbidden_fns: HashSet<String>,
-    views: Vec<ViewEntry>,
-    macros: HashMap<String, Vec<MacroEntry>>,
+    budget: Arc<MemoryBudget>,
+    reservation: Mutex<MemoryReservation>,
+    forbidden_fns: OnceLock<HashSet<String>>,
+    views: OnceLock<Vec<ViewEntry>>,
+    macros: OnceLock<HashMap<String, Vec<MacroEntry>>>,
 }
 
 impl ReadOnlySnapshotCache {
-    pub fn load(raw: &RawConn) -> Result<Self, String> {
-        Ok(Self {
-            forbidden_fns: load_forbidden_side_effect_functions(raw)?,
-            views: load_all_views(raw)?,
-            macros: load_all_macros(raw)?,
-        })
+    pub fn new_lazy(budget: Arc<MemoryBudget>) -> Self {
+        let reservation = MemoryReservation::empty(budget.clone());
+        Self {
+            budget,
+            reservation: Mutex::new(reservation),
+            forbidden_fns: OnceLock::new(),
+            views: OnceLock::new(),
+            macros: OnceLock::new(),
+        }
     }
 
-    /// Conservative heap memory footprint estimate for `MemoryBudget` accounting (FA-P1-04).
-    pub fn estimated_bytes(&self) -> usize {
-        let fn_bytes: usize = self
-            .forbidden_fns
-            .iter()
-            .map(|s| s.len().saturating_add(32))
-            .sum();
-        let view_bytes: usize = self
-            .views
-            .iter()
-            .map(|v| {
-                v.database_name
-                    .len()
-                    .saturating_add(v.schema_name.len())
-                    .saturating_add(v.view_name.len())
-                    .saturating_add(v.sql.as_ref().map(|s| s.len()).unwrap_or(0))
-                    .saturating_add(96)
-            })
-            .sum();
-        let macro_bytes: usize = self
-            .macros
-            .iter()
-            .map(|(k, list)| {
-                k.len().saturating_add(48).saturating_add(
-                    list.iter()
-                        .map(|m| {
-                            m.macro_definition
-                                .len()
-                                .saturating_add(m.function_type.len())
-                                .saturating_add(64)
-                        })
-                        .sum::<usize>(),
-                )
-            })
-            .sum();
-        fn_bytes
-            .saturating_add(view_bytes)
-            .saturating_add(macro_bytes)
-            .max(1024)
+    pub fn reserve_bytes(&self, bytes: usize) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut g = self.reservation.lock().unwrap_or_else(|e| e.into_inner());
+        g.reserve_more(bytes)
+            .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))
+    }
+
+    pub fn try_temp_reserve(&self, bytes: usize) -> Result<MemoryReservation, String> {
+        self.budget
+            .try_reserve(bytes)
+            .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))
+    }
+
+    #[cfg(test)]
+    pub fn reserved_bytes(&self) -> usize {
+        self.reservation
+            .lock()
+            .map(|g| g.bytes())
+            .unwrap_or(0)
+    }
+
+    fn forbidden_fns(&self, raw: &RawConn) -> Result<&HashSet<String>, String> {
+        if let Some(s) = self.forbidden_fns.get() {
+            return Ok(s);
+        }
+        let loaded = load_forbidden_side_effect_functions_budgeted(raw, self)?;
+        let _ = self.forbidden_fns.set(loaded);
+        Ok(self.forbidden_fns.get().unwrap())
+    }
+
+    fn views(&self, raw: &RawConn) -> Result<&[ViewEntry], String> {
+        if let Some(v) = self.views.get() {
+            return Ok(v.as_slice());
+        }
+        let loaded = load_all_views_budgeted(raw, self)?;
+        let _ = self.views.set(loaded);
+        Ok(self.views.get().unwrap().as_slice())
+    }
+
+    fn macros(&self, raw: &RawConn) -> Result<&HashMap<String, Vec<MacroEntry>>, String> {
+        if let Some(m) = self.macros.get() {
+            return Ok(m);
+        }
+        let loaded = load_all_macros_budgeted(raw, self)?;
+        let _ = self.macros.set(loaded);
+        Ok(self.macros.get().unwrap())
     }
 }
 
@@ -824,19 +861,22 @@ pub fn prepare_and_verify_readonly<'a>(
     sql: &str,
     cls: &SqlClassification,
     binder_counter: Option<&AtomicU64>,
+    budget: &Arc<MemoryBudget>,
 ) -> Result<VerifiedPreparedStmt<'a>, String> {
-    prepare_and_verify_readonly_with_cache(raw, sql, cls, binder_counter, None)
+    let cache = ReadOnlySnapshotCache::new_lazy(budget.clone());
+    prepare_and_verify_readonly_with_cache(raw, sql, cls, binder_counter, &cache)
 }
 
-/// Variant of `prepare_and_verify_readonly` that reuses a preloaded `ReadOnlySnapshotCache`
-/// within the SAME frozen `BEGIN TRANSACTION READ ONLY` snapshot (eliminating O(N×V) reloads
-/// in `GetTables(include_schema=true)`, FA-P1-07).
+/// Variant of `prepare_and_verify_readonly` that reuses a lazy, pre-copy-budgeted
+/// `ReadOnlySnapshotCache` within the SAME frozen `BEGIN TRANSACTION READ ONLY` snapshot
+/// (eliminating O(N×V) reloads in `GetTables(include_schema=true)` while keeping peak catalog
+/// memory strictly bounded by `MemoryBudget`, closes FA-P1-04 & FA-P1-07).
 pub fn prepare_and_verify_readonly_with_cache<'a>(
     raw: &'a RawConn,
     sql: &str,
     cls: &SqlClassification,
     binder_counter: Option<&AtomicU64>,
-    cache: Option<&ReadOnlySnapshotCache>,
+    cache: &ReadOnlySnapshotCache,
 ) -> Result<VerifiedPreparedStmt<'a>, String> {
     if is_explain_analyze(sql) {
         return Err(
@@ -1271,26 +1311,15 @@ struct MacroEntry {
 fn verify_ast_no_side_effects(
     raw: &RawConn,
     sql: &str,
-    cache: Option<&ReadOnlySnapshotCache>,
+    snap: &ReadOnlySnapshotCache,
 ) -> Result<(), String> {
-    let owned_cache;
-    let snap = match cache {
-        Some(c) => c,
-        None => {
-            owned_cache = ReadOnlySnapshotCache::load(raw)?;
-            &owned_cache
-        }
-    };
-
     let mut visited_views: HashSet<(String, String, String)> = HashSet::new();
     let mut visited_macros: HashSet<String> = HashSet::new();
 
     inspect_select_sql_recursive(
         raw,
         sql,
-        &snap.forbidden_fns,
-        &snap.views,
-        &snap.macros,
+        snap,
         &mut visited_views,
         &mut visited_macros,
         0,
@@ -1302,27 +1331,16 @@ fn verify_ast_no_side_effects(
 fn verify_target_object_no_side_effects(
     raw: &RawConn,
     raw_target: &str,
-    cache: Option<&ReadOnlySnapshotCache>,
+    snap: &ReadOnlySnapshotCache,
 ) -> Result<(), String> {
     let (cat, sch, tbl) = parse_qualified_object_name(raw_target)?;
-    let owned_cache;
-    let snap = match cache {
-        Some(c) => c,
-        None => {
-            owned_cache = ReadOnlySnapshotCache::load(raw)?;
-            &owned_cache
-        }
-    };
-
     let mut visited_views: HashSet<(String, String, String)> = HashSet::new();
     let mut visited_macros: HashSet<String> = HashSet::new();
 
     verify_referenced_views_recursive(
         raw,
         &[(cat, sch, tbl)],
-        &snap.forbidden_fns,
-        &snap.views,
-        &snap.macros,
+        snap,
         &mut visited_views,
         &mut visited_macros,
         0,
@@ -1335,19 +1353,10 @@ fn verify_target_object_no_side_effects(
 /// may invoke `ViewColumnHelper -> entry.BindView(context)` on cold/unbound user views).
 fn verify_all_user_views_no_side_effects(
     raw: &RawConn,
-    cache: Option<&ReadOnlySnapshotCache>,
+    snap: &ReadOnlySnapshotCache,
 ) -> Result<(), String> {
-    let owned_cache;
-    let snap = match cache {
-        Some(c) => c,
-        None => {
-            owned_cache = ReadOnlySnapshotCache::load(raw)?;
-            &owned_cache
-        }
-    };
-
-    let user_view_refs: Vec<(String, String, String)> = snap
-        .views
+    let views = snap.views(raw)?;
+    let user_view_refs: Vec<(String, String, String)> = views
         .iter()
         .filter(|v| !v.is_internal)
         .map(|v| {
@@ -1365,9 +1374,7 @@ fn verify_all_user_views_no_side_effects(
     verify_referenced_views_recursive(
         raw,
         &user_view_refs,
-        &snap.forbidden_fns,
-        &snap.views,
-        &snap.macros,
+        snap,
         &mut visited_views,
         &mut visited_macros,
         0,
@@ -1378,9 +1385,7 @@ fn verify_all_user_views_no_side_effects(
 fn inspect_select_sql_recursive(
     raw: &RawConn,
     sql: &str,
-    forbidden_fns: &HashSet<String>,
-    views: &[ViewEntry],
-    macros: &HashMap<String, Vec<MacroEntry>>,
+    snap: &ReadOnlySnapshotCache,
     visited_views: &mut HashSet<(String, String, String)>,
     visited_macros: &mut HashSet<String>,
     depth: usize,
@@ -1392,7 +1397,7 @@ fn inspect_select_sql_recursive(
         );
     }
 
-    let ast_json = serialize_sql_ast(raw, sql)?;
+    let (ast_json, _ast_res) = serialize_sql_ast_budgeted(raw, sql, snap)?;
     let parsed: serde_json::Value = serde_json::from_str(&ast_json).map_err(|e| {
         format!("PERMISSION_DENIED: Failed to parse SQL AST JSON for read-only verification: {e}")
     })?;
@@ -1411,64 +1416,72 @@ fn inspect_select_sql_recursive(
     let mut referenced_fns: Vec<String> = Vec::new();
     let empty_ctes: HashSet<String> = HashSet::new();
     walk_ast_value(
+        raw,
         &parsed,
         &empty_ctes,
-        forbidden_fns,
-        views,
-        macros,
+        snap,
         &mut referenced_tables,
         &mut referenced_fns,
     )?;
 
+    // Drop parsed JSON AST + temporary reservation before recursing into referenced views/macros!
+    drop(parsed);
+    drop(ast_json);
+    drop(_ast_res);
+
     // Recursively inspect any user-defined scalar or table macros invoked by this query
-    for fn_name in referenced_fns {
-        if let Some(entries) = macros.get(&fn_name) {
-            if visited_macros.insert(fn_name.clone()) {
-                for m in entries {
-                    let macro_sql = if m.function_type.eq_ignore_ascii_case("table_macro") {
-                        m.macro_definition.clone()
-                    } else {
-                        format!("SELECT {}", m.macro_definition)
-                    };
-                    inspect_select_sql_recursive(
-                        raw,
-                        &macro_sql,
-                        forbidden_fns,
-                        views,
-                        macros,
-                        visited_views,
-                        visited_macros,
-                        depth + 1,
-                    )?;
+    if !referenced_fns.is_empty() {
+        let macros = snap.macros(raw)?;
+        for fn_name in referenced_fns {
+            if let Some(entries) = macros.get(&fn_name) {
+                if visited_macros.insert(fn_name.clone()) {
+                    for m in entries {
+                        let macro_sql = if m.function_type.eq_ignore_ascii_case("table_macro") {
+                            m.macro_definition.clone()
+                        } else {
+                            format!("SELECT {}", m.macro_definition)
+                        };
+                        inspect_select_sql_recursive(
+                            raw,
+                            &macro_sql,
+                            snap,
+                            visited_views,
+                            visited_macros,
+                            depth + 1,
+                        )?;
+                    }
                 }
             }
         }
     }
 
     // Recursively inspect every referenced view (both user AND internal views!) in the SAME snapshot
-    verify_referenced_views_recursive(
-        raw,
-        &referenced_tables,
-        forbidden_fns,
-        views,
-        macros,
-        visited_views,
-        visited_macros,
-        depth,
-    )
+    if !referenced_tables.is_empty() {
+        verify_referenced_views_recursive(
+            raw,
+            &referenced_tables,
+            snap,
+            visited_views,
+            visited_macros,
+            depth,
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn verify_referenced_views_recursive(
     raw: &RawConn,
     referenced_tables: &[(String, String, String)],
-    forbidden_fns: &HashSet<String>,
-    views: &[ViewEntry],
-    macros: &HashMap<String, Vec<MacroEntry>>,
+    snap: &ReadOnlySnapshotCache,
     visited_views: &mut HashSet<(String, String, String)>,
     visited_macros: &mut HashSet<String>,
     depth: usize,
 ) -> Result<(), String> {
+    if referenced_tables.is_empty() {
+        return Ok(());
+    }
+    let views = snap.views(raw)?;
     for (cat, sch, tbl) in referenced_tables {
         let tbl_lc = tbl.to_ascii_lowercase();
         let sch_lc = sch.to_ascii_lowercase();
@@ -1520,9 +1533,7 @@ fn verify_referenced_views_recursive(
                 inspect_select_sql_recursive(
                     raw,
                     body,
-                    forbidden_fns,
-                    views,
-                    macros,
+                    snap,
                     visited_views,
                     visited_macros,
                     depth + 1,
@@ -1536,11 +1547,10 @@ fn verify_referenced_views_recursive(
 
 #[allow(clippy::too_many_arguments)]
 fn walk_ast_value(
+    raw: &RawConn,
     val: &serde_json::Value,
     active_ctes: &HashSet<String>,
-    forbidden_fns: &HashSet<String>,
-    views: &[ViewEntry],
-    macros: &HashMap<String, Vec<MacroEntry>>,
+    snap: &ReadOnlySnapshotCache,
     referenced_tables: &mut Vec<(String, String, String)>,
     referenced_fns: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -1548,34 +1558,25 @@ fn walk_ast_value(
         serde_json::Value::Array(arr) => {
             for item in arr {
                 walk_ast_value(
+                    raw,
                     item,
                     active_ctes,
-                    forbidden_fns,
-                    views,
-                    macros,
+                    snap,
                     referenced_tables,
                     referenced_fns,
                 )?;
             }
         }
         serde_json::Value::Object(map) => {
-            // Default-deny authorization for ALL `TABLE_FUNCTION` nodes BEFORE DuckDB's binder runs!
-            // 1. Only static allowlisted read-only table functions OR registered non-internal
-            //    `table_macro`s (whose bodies are recursively verified) are permitted.
-            //    This blocks `query(...)`, `query_table(...)`, `duckdb_secrets()`, `read_text()`,
-            //    `duckdb_logs()`, and every unknown table function whose `has_side_effects` is NULL.
-            // 2. Arguments to `TABLE_FUNCTION` MUST be pure constant literals / named constants /
-            //    pure container constructors (`list_value`/`struct_pack`) — ZERO arbitrary scalar
-            //    functions, ZERO subqueries, ZERO runtime parameters (`?`/`$1`), eliminating both
-            //    bind-time `EvaluateScalar` and execute-time table-function parameter re-binding!
             if map.get("type").and_then(|v| v.as_str()) == Some("TABLE_FUNCTION") {
-                verify_table_function_node(map, views, macros, referenced_tables, referenced_fns)?;
+                verify_table_function_node(raw, map, snap, referenced_tables, referenced_fns)?;
             }
 
             // Check function calls (scalar, aggregate, window, table functions)
             if map.get("class").and_then(|v| v.as_str()) == Some("FUNCTION") {
                 if let Some(fn_name) = map.get("function_name").and_then(|v| v.as_str()) {
                     let lc = fn_name.to_ascii_lowercase();
+                    let forbidden_fns = snap.forbidden_fns(raw)?;
                     if forbidden_fns.contains(&lc) {
                         return Err(format!(
                             "PERMISSION_DENIED: Function '{fn_name}' has side effects and is not permitted in read-only / non-admin mode"
@@ -1611,9 +1612,6 @@ fn walk_ast_value(
                 }
             }
 
-            // Handle CTE scope properly:
-            // 1. Always walk every CTE definition query BEFORE shielding its name.
-            // 2. Extend `next_ctes` with CTE names defined on this node for its sibling fields.
             let mut next_ctes_owned: Option<HashSet<String>> = None;
             if let Some(cte_entries) = map
                 .get("cte_map")
@@ -1623,13 +1621,11 @@ fn walk_ast_value(
                 if !cte_entries.is_empty() {
                     let mut extended = active_ctes.clone();
                     for entry in cte_entries {
-                        // First walk the CTE's own query with the outer CTE scope (plus prior CTEs)
                         walk_ast_value(
+                            raw,
                             entry,
                             &extended,
-                            forbidden_fns,
-                            views,
-                            macros,
+                            snap,
                             referenced_tables,
                             referenced_fns,
                         )?;
@@ -1644,14 +1640,13 @@ fn walk_ast_value(
 
             for (k, v) in map {
                 if k == "cte_map" {
-                    continue; // Already walked above with exact scoping
+                    continue;
                 }
                 walk_ast_value(
+                    raw,
                     v,
                     child_ctes,
-                    forbidden_fns,
-                    views,
-                    macros,
+                    snap,
                     referenced_tables,
                     referenced_fns,
                 )?;
@@ -1664,9 +1659,9 @@ fn walk_ast_value(
 
 /// Strictly authorize a `TABLE_FUNCTION` AST node BEFORE DuckDB's binder is invoked.
 fn verify_table_function_node(
+    raw: &RawConn,
     tf_map: &serde_json::Map<String, serde_json::Value>,
-    views: &[ViewEntry],
-    macros: &HashMap<String, Vec<MacroEntry>>,
+    snap: &ReadOnlySnapshotCache,
     referenced_tables: &mut Vec<(String, String, String)>,
     referenced_fns: &mut Vec<String>,
 ) -> Result<(), String> {
@@ -1685,11 +1680,15 @@ fn verify_table_function_node(
     let lc = fn_name.to_ascii_lowercase();
 
     let is_allowlisted = SAFE_READONLY_TABLE_FUNCTIONS.contains(&lc.as_str());
-    let is_registered_user_table_macro = macros.get(&lc).map_or(false, |entries| {
-        entries
-            .iter()
-            .any(|m| !m.is_internal && m.function_type.eq_ignore_ascii_case("table_macro"))
-    });
+    let is_registered_user_table_macro = if is_allowlisted {
+        false
+    } else {
+        snap.macros(raw)?.get(&lc).map_or(false, |entries| {
+            entries
+                .iter()
+                .any(|m| !m.is_internal && m.function_type.eq_ignore_ascii_case("table_macro"))
+        })
+    };
 
     if !is_allowlisted && !is_registered_user_table_macro {
         return Err(format!(
@@ -1766,6 +1765,7 @@ fn verify_table_function_node(
         // `duckdb_columns`, `pg_catalog.pg_attribute`) invokes `ViewColumnHelper -> entry.BindView(context)`
         // on cold/unbound user views (`duckdb_columns.cpp:183-198,245-253`). Register EVERY
         // non-internal view in the frozen snapshot for pre-bind recursive authorization!
+        let views = snap.views(raw)?;
         for v in views {
             if !v.is_internal {
                 referenced_tables.push((
@@ -2009,101 +2009,253 @@ fn extract_view_select_body(ddl: &str) -> Option<&str> {
     None
 }
 
-fn serialize_sql_ast(raw: &RawConn, sql: &str) -> Result<String, String> {
-    let rows = query_string_rows_raw(
+fn serialize_sql_ast_budgeted(
+    raw: &RawConn,
+    sql: &str,
+    snap: &ReadOnlySnapshotCache,
+) -> Result<(String, MemoryReservation), String> {
+    let mut out: Option<(String, MemoryReservation)> = None;
+    stream_string_batches_budgeted(
         raw,
         "SELECT CAST(json_serialize_sql(?) AS VARCHAR)",
         &[DuckValue::Text(sql.to_string())],
+        snap,
+        |batch| {
+            if out.is_none() && batch.num_rows() > 0 && batch.num_columns() > 0 {
+                let col = batch.column(0);
+                if !col.is_null(0) {
+                    let s_ref = if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
+                        sa.value(0).to_string()
+                    } else {
+                        arrow::util::display::array_value_to_string(col.as_ref(), 0)
+                            .map_err(|e| format!("AST string decode failed: {e}"))?
+                    };
+                    // Reserve AST JSON + conservative serde_json DOM expansion (4x) for duration of parse!
+                    let res = snap.try_temp_reserve(s_ref.len().saturating_mul(4).max(256))?;
+                    out = Some((s_ref, res));
+                }
+            }
+            Ok(())
+        },
     )?;
-    rows.into_iter()
-        .next()
-        .and_then(|mut r| r.pop())
-        .flatten()
-        .ok_or_else(|| "json_serialize_sql returned no rows".to_string())
+    out.ok_or_else(|| "json_serialize_sql returned no rows".to_string())
 }
 
-fn load_forbidden_side_effect_functions(raw: &RawConn) -> Result<HashSet<String>, String> {
+fn load_forbidden_side_effect_functions_budgeted(
+    raw: &RawConn,
+    snap: &ReadOnlySnapshotCache,
+) -> Result<HashSet<String>, String> {
     let mut set: HashSet<String> = ALWAYS_FORBIDDEN_FUNCTIONS
         .iter()
         .map(|s| s.to_string())
         .collect();
     let allowlist: HashSet<&str> = SAFE_VOLATILE_READONLY_FUNCTIONS.iter().copied().collect();
 
-    let rows = query_string_rows_raw(
+    stream_string_batches_budgeted(
         raw,
         "SELECT DISTINCT lower(function_name) FROM duckdb_functions() WHERE has_side_effects = true",
         &[],
-    )?;
-    for mut row in rows {
-        if let Some(Some(name)) = row.pop() {
-            if !allowlist.contains(name.as_str()) {
-                set.insert(name);
+        snap,
+        |batch| {
+            let col = batch.column(0);
+            for row_idx in 0..batch.num_rows() {
+                if col.is_null(row_idx) {
+                    continue;
+                }
+                let val_str = batch_cell_str(col.as_ref(), row_idx)?;
+                if !allowlist.contains(val_str.as_str()) && !set.contains(val_str.as_str()) {
+                    snap.reserve_bytes(val_str.len().saturating_add(32))?;
+                    set.insert(val_str);
+                }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(set)
 }
 
-/// Load ALL views (both user AND built-in `internal` views such as `duckdb_logs`,
-/// `information_schema.*`, `pg_catalog.*`) from `duckdb_views()` in the current frozen snapshot.
-/// Preserves `sql: None` so any referenced view lacking verifiable SQL fails closed!
-fn load_all_views(raw: &RawConn) -> Result<Vec<ViewEntry>, String> {
-    let rows = query_string_rows_raw(
+/// Stream ALL views (both user AND built-in `internal` views) from `duckdb_views()` chunk-by-chunk,
+/// reserving every row's bytes against `MemoryBudget` BEFORE allocating/storing strings (closes FA-P1-04).
+fn load_all_views_budgeted(
+    raw: &RawConn,
+    snap: &ReadOnlySnapshotCache,
+) -> Result<Vec<ViewEntry>, String> {
+    let mut out = Vec::new();
+    stream_string_batches_budgeted(
         raw,
         "SELECT database_name, schema_name, view_name, sql, CAST(internal AS VARCHAR) FROM duckdb_views()",
         &[],
-    )?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        if row.len() >= 5 {
-            if let (Some(db), Some(sch), Some(name)) =
-                (row[0].as_ref(), row[1].as_ref(), row[2].as_ref())
-            {
-                let is_internal = row[4]
-                    .as_deref()
-                    .map(|s| s.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
+        snap,
+        |batch| {
+            if batch.num_columns() < 5 {
+                return Ok(());
+            }
+            let c_db = batch.column(0);
+            let c_sch = batch.column(1);
+            let c_name = batch.column(2);
+            let c_sql = batch.column(3);
+            let c_int = batch.column(4);
+            for row_idx in 0..batch.num_rows() {
+                if c_db.is_null(row_idx) || c_sch.is_null(row_idx) || c_name.is_null(row_idx) {
+                    continue;
+                }
+                let db_len = batch_cell_len(c_db.as_ref(), row_idx);
+                let sch_len = batch_cell_len(c_sch.as_ref(), row_idx);
+                let name_len = batch_cell_len(c_name.as_ref(), row_idx);
+                let sql_len = if c_sql.is_null(row_idx) {
+                    0
+                } else {
+                    batch_cell_len(c_sql.as_ref(), row_idx)
+                };
+                // Reserve BEFORE cloning/allocating the row's Strings!
+                snap.reserve_bytes(
+                    db_len
+                        .saturating_add(sch_len)
+                        .saturating_add(name_len)
+                        .saturating_add(sql_len)
+                        .saturating_add(96),
+                )?;
+                let database_name = batch_cell_str(c_db.as_ref(), row_idx)?;
+                let schema_name = batch_cell_str(c_sch.as_ref(), row_idx)?;
+                let view_name = batch_cell_str(c_name.as_ref(), row_idx)?;
+                let sql = if c_sql.is_null(row_idx) {
+                    None
+                } else {
+                    Some(batch_cell_str(c_sql.as_ref(), row_idx)?)
+                };
+                let is_internal = !c_int.is_null(row_idx)
+                    && batch_cell_str(c_int.as_ref(), row_idx)?.eq_ignore_ascii_case("true");
                 out.push(ViewEntry {
-                    database_name: db.clone(),
-                    schema_name: sch.clone(),
-                    view_name: name.clone(),
-                    sql: row[3].clone(),
+                    database_name,
+                    schema_name,
+                    view_name,
+                    sql,
                     is_internal,
                 });
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
-/// Load ALL macros (both user and internal, preserving `is_internal`) so scalar macros like
-/// built-in `assert_true` (which calls `error(...)`) are inspected while internal table macros
-/// (like `histogram_values` calling `query_table`) stay default-denied as `TABLE_FUNCTION`s.
-fn load_all_macros(raw: &RawConn) -> Result<HashMap<String, Vec<MacroEntry>>, String> {
-    let rows = query_string_rows_raw(
+/// Stream ALL macros from `duckdb_functions()` chunk-by-chunk, reserving every row's bytes
+/// against `MemoryBudget` BEFORE allocating/storing strings (closes FA-P1-04).
+fn load_all_macros_budgeted(
+    raw: &RawConn,
+    snap: &ReadOnlySnapshotCache,
+) -> Result<HashMap<String, Vec<MacroEntry>>, String> {
+    let mut map: HashMap<String, Vec<MacroEntry>> = HashMap::new();
+    stream_string_batches_budgeted(
         raw,
         "SELECT lower(function_name), function_type, macro_definition, CAST(internal AS VARCHAR) FROM duckdb_functions() WHERE macro_definition IS NOT NULL",
         &[],
-    )?;
-    let mut map: HashMap<String, Vec<MacroEntry>> = HashMap::new();
-    for row in rows {
-        if row.len() >= 4 {
-            if let (Some(name), Some(ftype), Some(def)) =
-                (row[0].as_ref(), row[1].as_ref(), row[2].as_ref())
-            {
-                let is_internal = row[3]
-                    .as_deref()
-                    .map(|s| s.eq_ignore_ascii_case("true"))
-                    .unwrap_or(true);
-                map.entry(name.clone()).or_default().push(MacroEntry {
-                    function_type: ftype.clone(),
-                    macro_definition: def.clone(),
+        snap,
+        |batch| {
+            if batch.num_columns() < 4 {
+                return Ok(());
+            }
+            let c_name = batch.column(0);
+            let c_type = batch.column(1);
+            let c_def = batch.column(2);
+            let c_int = batch.column(3);
+            for row_idx in 0..batch.num_rows() {
+                if c_name.is_null(row_idx) || c_type.is_null(row_idx) || c_def.is_null(row_idx) {
+                    continue;
+                }
+                let row_bytes = batch_cell_len(c_name.as_ref(), row_idx)
+                    .saturating_add(batch_cell_len(c_type.as_ref(), row_idx))
+                    .saturating_add(batch_cell_len(c_def.as_ref(), row_idx))
+                    .saturating_add(112);
+                snap.reserve_bytes(row_bytes)?;
+                let name = batch_cell_str(c_name.as_ref(), row_idx)?;
+                let function_type = batch_cell_str(c_type.as_ref(), row_idx)?;
+                let macro_definition = batch_cell_str(c_def.as_ref(), row_idx)?;
+                let is_internal = if c_int.is_null(row_idx) {
+                    true
+                } else {
+                    batch_cell_str(c_int.as_ref(), row_idx)?.eq_ignore_ascii_case("true")
+                };
+                map.entry(name).or_default().push(MacroEntry {
+                    function_type,
+                    macro_definition,
                     is_internal,
                 });
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     Ok(map)
+}
+
+#[inline]
+fn batch_cell_len(col: &dyn Array, row_idx: usize) -> usize {
+    if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
+        sa.value(row_idx).len()
+    } else {
+        32
+    }
+}
+
+#[inline]
+fn batch_cell_str(col: &dyn Array, row_idx: usize) -> Result<String, String> {
+    if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
+        Ok(sa.value(row_idx).to_string())
+    } else {
+        arrow::util::display::array_value_to_string(col, row_idx)
+            .map_err(|e| format!("Metadata string decode failed: {e}"))
+    }
+}
+
+/// Stream an internal metadata query on `raw` chunk-by-chunk via `duckdb_execute_prepared_streaming`,
+/// reserving each incoming Arrow batch temporarily against `MemoryBudget` before feeding `on_batch`
+/// (prevents full unbudgeted materialization of wide catalogs, closes FA-P1-04).
+fn stream_string_batches_budgeted<F>(
+    raw: &RawConn,
+    sql: &str,
+    params: &[DuckValue],
+    snap: &ReadOnlySnapshotCache,
+    mut on_batch: F,
+) -> Result<(), String>
+where
+    F: FnMut(&RecordBatch) -> Result<(), String>,
+{
+    let c_sql = CString::new(sql).map_err(|e| e.to_string())?;
+    let mut prep_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
+    let rc = unsafe { libduckdb_sys::duckdb_prepare(raw.as_ptr(), c_sql.as_ptr(), &mut prep_ptr) };
+    let prep = PreparedGuard(prep_ptr);
+    if rc != libduckdb_sys::DuckDBSuccess || prep.0.is_null() {
+        let err = unsafe {
+            let p = libduckdb_sys::duckdb_prepare_error(prep.0);
+            if p.is_null() {
+                "Internal metadata prepare failed".to_string()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        return Err(err);
+    }
+
+    for (i, val) in params.iter().enumerate() {
+        bind_duckdb_value(prep.0, (i + 1) as u64, val)?;
+    }
+
+    let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
+    let exec_rc =
+        unsafe { libduckdb_sys::duckdb_execute_prepared_streaming(prep.0, &mut raw_res) };
+    let mut res_guard = DuckDbResultGuard(raw_res);
+    if exec_rc != libduckdb_sys::DuckDBSuccess {
+        return Err(result_error_string(&mut res_guard.0)
+            .unwrap_or_else(|| "Internal metadata query failed".to_string()));
+    }
+
+    let stream = VerifiedArrowStream::from_result(raw, res_guard)?;
+    for batch_res in stream {
+        let batch = batch_res?;
+        let _batch_res = snap.try_temp_reserve(batch.get_array_memory_size().max(64))?;
+        on_batch(&batch)?;
+    }
+    Ok(())
 }
 
 /// Run an internal metadata query on `raw` (in the current frozen transaction) and collect
@@ -2490,8 +2642,7 @@ mod tests {
 
         let engine = Engine::open(EngineConfig::default()).unwrap();
         let raw = engine.open_raw_connection().unwrap();
-        let forbidden = load_forbidden_side_effect_functions(&raw).unwrap();
-        let macros: HashMap<String, Vec<MacroEntry>> = HashMap::new();
+        let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
 
         // Two distinct views whose dot-joined string "a.b.c.d" would collide:
         //   (db="a", sch="b.c", view="d") -> SAFE
@@ -2512,6 +2663,9 @@ mod tests {
                 is_internal: false,
             },
         ];
+        let snap1 = ReadOnlySnapshotCache::new_lazy(budget.clone());
+        let _ = snap1.views.set(two_safe.clone());
+        let _ = snap1.macros.set(HashMap::new());
         let refs = vec![
             ("a".into(), "b.c".into(), "d".into()),
             ("a.b".into(), "c".into(), "d".into()),
@@ -2521,9 +2675,7 @@ mod tests {
         verify_referenced_views_recursive(
             &raw,
             &refs,
-            &forbidden,
-            &two_safe,
-            &macros,
+            &snap1,
             &mut visited_views,
             &mut visited_macros,
             0,
@@ -2545,14 +2697,15 @@ mod tests {
                 is_internal: false,
             },
         ];
+        let snap2 = ReadOnlySnapshotCache::new_lazy(budget);
+        let _ = snap2.views.set(second_unsafe);
+        let _ = snap2.macros.set(HashMap::new());
         let mut visited_views2: HashSet<(String, String, String)> = HashSet::new();
         let mut visited_macros2: HashSet<String> = HashSet::new();
         let err = verify_referenced_views_recursive(
             &raw,
             &refs,
-            &forbidden,
-            &second_unsafe,
-            &macros,
+            &snap2,
             &mut visited_views2,
             &mut visited_macros2,
             0,
@@ -2562,5 +2715,67 @@ mod tests {
             err.starts_with("PERMISSION_DENIED:"),
             "Colliding-dot second view MUST be inspected and blocked, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_r4_fa_p1_04_lazy_budgeted_snapshot_cache_and_schema_depth() {
+        use crate::engine::params::validate_schema_nesting_and_bytes;
+        use crate::engine::{Engine, EngineConfig};
+
+        let engine = Engine::open(EngineConfig::default()).unwrap();
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            let padding = "x".repeat(1024);
+            for i in 0..40 {
+                conn.execute_batch(&format!(
+                    "CREATE VIEW wide_cat_v_{i} AS SELECT '{padding}' AS pad, {i} AS id;"
+                ))
+                .unwrap();
+            }
+        }
+
+        let raw = engine.open_raw_connection().unwrap();
+        let _ro = ReadOnlyTxnRollbackGuard::begin(&raw).unwrap();
+
+        // 1. Pure constant query `SELECT 1` with lazy cache loads ZERO catalog tables (`reserved_bytes == 0`)!
+        let big_budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
+        let lazy_const = ReadOnlySnapshotCache::new_lazy(big_budget.clone());
+        let cls_const = crate::engine::classify::classify_sql("SELECT 1 AS ok");
+        prepare_and_verify_readonly_with_cache(&raw, "SELECT 1 AS ok", &cls_const, None, &lazy_const)
+            .unwrap();
+        assert_eq!(
+            lazy_const.reserved_bytes(),
+            0,
+            "FA-P1-04: constant SELECT 1 must not materialize catalog snapshot tables!"
+        );
+        drop(lazy_const);
+        assert_eq!(big_budget.used_bytes(), 0);
+
+        // 2. Wide catalog view query under tiny MemoryBudget MUST abort mid-stream with RESOURCE_EXHAUSTED
+        //    BEFORE copying all views, and refund budget to 0 on drop!
+        let tiny_budget = Arc::new(MemoryBudget::new(4096));
+        {
+            let cls_view = crate::engine::classify::classify_sql("SELECT * FROM wide_cat_v_0");
+            let err = prepare_and_verify_readonly(&raw, "SELECT * FROM wide_cat_v_0", &cls_view, None, &tiny_budget)
+                .err()
+                .expect("Wide catalog snapshot must fail under tiny 4KB MemoryBudget");
+            assert!(
+                err.contains("RESOURCE_EXHAUSTED"),
+                "Expected RESOURCE_EXHAUSTED on tight catalog budget, got: {err}"
+            );
+        }
+        assert_eq!(
+            tiny_budget.used_bytes(),
+            0,
+            "MemoryBudget must refund to 0 immediately after snapshot abort!"
+        );
+
+        // 3. Deeply nested Arrow schema (>32 levels) MUST be rejected explicitly!
+        let mut dt = DataType::Int32;
+        for d in 0..35 {
+            dt = DataType::List(Arc::new(Field::new(format!("l{d}"), dt, true)));
+        }
+        let deep_schema = Schema::new(vec![Field::new("root", dt, true)]);
+        assert!(validate_schema_nesting_and_bytes(&deep_schema).is_err());
     }
 }

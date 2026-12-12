@@ -15,7 +15,8 @@ use arrow_flight::sql::{
     DoPutPreparedStatementResult, TicketStatementQuery,
 };
 use arrow_flight::{
-    Action, FlightDescriptor, FlightEndpoint, FlightInfo, IpcMessage, SchemaAsIpc, Ticket,
+    Action, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, IpcMessage, SchemaAsIpc,
+    Ticket,
 };
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::Schema;
@@ -27,7 +28,9 @@ use tonic::{Request, Response, Status};
 
 use crate::engine::classify::{classify_sql, StatementKind};
 use crate::engine::executor::{parse_grpc_timeout, ConnTarget, Executor};
-use crate::engine::params::{estimate_expanded_param_bytes, estimate_schema_bytes};
+use crate::engine::params::{
+    estimate_expanded_param_bytes, estimate_schema_bytes, validate_schema_nesting_and_bytes,
+};
 use crate::engine::spool::{MemoryBudget, MemoryReservation, ReservedBatches};
 use crate::error::FlightSqlError;
 use crate::flight::metadata::DoGetStream;
@@ -40,6 +43,12 @@ use crate::run_mode::RunMode;
 const MAX_PREPARED_STATEMENTS: usize = 10_000;
 /// Maximum concurrent inbound DoPut parameter decodes (bounds pre-decode peak memory, FA-P1-04).
 const MAX_CONCURRENT_PARAM_DECODES: usize = 16;
+/// Maximum requests waiting for a parameter decode permit before immediate `RESOURCE_EXHAUSTED` (R3-P1-01).
+const MAX_PARAM_DECODE_WAITERS: usize = 64;
+/// Default absolute deadline (seconds) for an inbound DoPut parameter upload stream (R3-P1-01).
+const DEFAULT_PARAM_UPLOAD_TIMEOUT_SECS: u64 = 60;
+/// Maximum idle gap (seconds) between inbound FlightData frames during parameter upload (R3-P1-01).
+const PARAM_UPLOAD_IDLE_TIMEOUT_SECS: u64 = 15;
 /// Maximum total weighted memory for inbound bound parameter batches on a single RPC (FA-P1-04).
 const MAX_PARAM_BATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of parameter batches per DoPut RPC (FA-P1-04).
@@ -169,6 +178,7 @@ pub struct PreparedStore {
     reserved_slots: Arc<AtomicUsize>,
     in_flight_rebuilds: Arc<DashMap<[u8; 16], watch::Sender<RebuildOutcome>>>,
     param_decode_sem: Arc<Semaphore>,
+    param_decode_waiters: Arc<AtomicUsize>,
     memory_budget: Arc<MemoryBudget>,
     max_entries: usize,
     ttl_secs: u64,
@@ -191,6 +201,7 @@ impl PreparedStore {
             reserved_slots: Arc::new(AtomicUsize::new(0)),
             in_flight_rebuilds: Arc::new(DashMap::new()),
             param_decode_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PARAM_DECODES)),
+            param_decode_waiters: Arc::new(AtomicUsize::new(0)),
             memory_budget,
             max_entries: max_entries.max(1),
             ttl_secs: ttl_secs.max(1),
@@ -296,30 +307,28 @@ impl PreparedStore {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WriteExecState {
-    Pending,
-    Claimed,
-}
-
 struct WriteExecRecord {
-    state: WriteExecState,
     owner_sub: String,
     owner_role: String,
     created_at: Instant,
 }
 
 /// RAII rollback guard for `WriteExecRegistry::register_pending`: automatically removes the
-/// `Pending` record and refunds the atomic slot if ticket signing fails (R2-P2-02).
+/// `Pending` record and refunds the atomic slot if ticket signing fails, and ONLY enqueues the
+/// TTL entry inside `commit()` AFTER signing succeeds (closes R2-P2-02).
 struct WriteExecRegGuard<'a> {
     registry: &'a WriteExecRegistry,
     exec_id: [u8; 16],
+    created_at: Instant,
     committed: bool,
 }
 
 impl<'a> WriteExecRegGuard<'a> {
     fn commit(mut self) {
         self.committed = true;
+        if let Ok(mut q) = self.registry.expiry_queue.lock() {
+            q.push_back((self.created_at, self.exec_id));
+        }
     }
 }
 
@@ -331,9 +340,14 @@ impl Drop for WriteExecRegGuard<'_> {
     }
 }
 
-/// At-most-once execution registry for write-capable Flight SQL query tickets (closes FA-P1-14
-/// and R2-P2-02). Uses atomic CAS capacity reservation + FIFO expiry deque for O(1)-amortized
-/// incremental eviction without O(N) full-table scans under saturation!
+/// At-most-once execution registry for unclaimed one-shot Flight SQL query tickets (closes FA-P1-14,
+/// R3-P1-02, and R2-P2-02).
+/// - Tracks ONLY unclaimed pending tickets; `claim_once` atomically removes the pending record inside
+///   the DashMap shard write lock and immediately refunds `active_count`, so steady-state RW-txn
+///   `SELECT` traffic NEVER exhausts capacity while replays STILL deterministically hit `Vacant` ->
+///   `FAILED_PRECONDITION`!
+/// - `expiry_queue` is only appended inside `commit()` after signing succeeds, and incremental
+///   eviction bounds TOTAL queue items scanned per call (strict O(k) mutex hold).
 pub struct WriteExecRegistry {
     records: DashMap<[u8; 16], WriteExecRecord>,
     expiry_queue: Mutex<VecDeque<(Instant, [u8; 16])>>,
@@ -362,14 +376,25 @@ impl WriteExecRegistry {
         self.active_count.load(Ordering::Acquire)
     }
 
-    /// Incrementally evict expired entries from the front of the FIFO expiry deque in O(k) time.
-    fn evict_expired_incremental(&self, max_evict: usize) -> usize {
+    #[cfg(test)]
+    pub fn queue_len(&self) -> usize {
+        self.expiry_queue
+            .lock()
+            .map(|q| q.len())
+            .unwrap_or(0)
+    }
+
+    /// Incrementally scan up to `max_scan` entries from the front of the FIFO expiry deque in strict
+    /// O(max_scan) time, discarding already-claimed IDs and evicting expired unclaimed records (R2-P2-02).
+    fn evict_expired_incremental(&self, max_scan: usize) -> usize {
         let now = Instant::now();
         let mut removed = 0usize;
+        let mut scanned = 0usize;
         let mut q = self.expiry_queue.lock().unwrap_or_else(|e| e.into_inner());
-        while removed < max_evict {
+        while scanned < max_scan {
             match q.front() {
                 Some((ts, _)) if now.duration_since(*ts) >= self.ttl => {
+                    scanned += 1;
                     let (_, id) = q.pop_front().unwrap();
                     if self
                         .records
@@ -379,6 +404,11 @@ impl WriteExecRegistry {
                         self.active_count.fetch_sub(1, Ordering::AcqRel);
                         removed += 1;
                     }
+                }
+                // Opportunistically drop front entries that were already claimed & removed from `records`
+                Some((_, id)) if !self.records.contains_key(id) => {
+                    scanned += 1;
+                    q.pop_front();
                 }
                 _ => break,
             }
@@ -416,12 +446,13 @@ impl WriteExecRegistry {
         owner_sub: &str,
         owner_role: &str,
     ) -> Result<WriteExecRegGuard<'_>, Status> {
+        // Opportunistically trim already-claimed queue heads in O(1) so steady-state traffic keeps `expiry_queue` flat!
+        let _ = self.evict_expired_incremental(4);
         self.try_reserve_slot()?;
         let now = Instant::now();
         let replaced = self.records.insert(
             exec_id,
             WriteExecRecord {
-                state: WriteExecState::Pending,
                 owner_sub: owner_sub.to_string(),
                 owner_role: owner_role.to_string(),
                 created_at: now,
@@ -430,46 +461,45 @@ impl WriteExecRegistry {
         if replaced.is_some() {
             self.active_count.fetch_sub(1, Ordering::AcqRel);
         }
-        if let Ok(mut q) = self.expiry_queue.lock() {
-            q.push_back((now, exec_id));
-        }
         Ok(WriteExecRegGuard {
             registry: self,
             exec_id,
+            created_at: now,
             committed: false,
         })
     }
 
-    /// Atomically claim a one-shot write execution ID (`Pending -> Claimed`).
-    /// Rejects replays (`Claimed`), expired records, unknown IDs, or caller mismatches!
+    /// Atomically claim and remove a pending one-shot write execution ID under the DashMap shard
+    /// write lock (closes FA-P1-14 AND R3-P1-02). Immediately refunds `active_count` on consumption
+    /// while all future replays deterministically hit `Vacant` -> `FAILED_PRECONDITION`!
     pub fn claim_once(
         &self,
         exec_id: &[u8; 16],
         req_sub: &str,
         req_role: &str,
     ) -> Result<(), Status> {
-        let mut entry = self.records.get_mut(exec_id).ok_or_else(|| {
-            Status::failed_precondition(
-                "Write query ticket is unknown, expired, or originated on another replica; replay rejected",
-            )
-        })?;
-        if entry.owner_sub != req_sub || entry.owner_role != req_role {
-            return Err(Status::permission_denied(
-                "Write query ticket does not belong to current authenticated caller",
-            ));
+        use dashmap::mapref::entry::Entry;
+        match self.records.entry(*exec_id) {
+            Entry::Vacant(_) => Err(Status::failed_precondition(
+                "Write query ticket has already been executed, expired, or originated on another replica; replay rejected",
+            )),
+            Entry::Occupied(occ) => {
+                if occ.get().owner_sub != req_sub || occ.get().owner_role != req_role {
+                    return Err(Status::permission_denied(
+                        "Write query ticket does not belong to current authenticated caller",
+                    ));
+                }
+                let expired = Instant::now().duration_since(occ.get().created_at) >= self.ttl;
+                occ.remove();
+                self.active_count.fetch_sub(1, Ordering::AcqRel);
+                if expired {
+                    return Err(Status::failed_precondition(
+                        "Write query ticket has expired; replay rejected",
+                    ));
+                }
+                Ok(())
+            }
         }
-        if Instant::now().duration_since(entry.created_at) >= self.ttl {
-            return Err(Status::failed_precondition(
-                "Write query ticket has expired; replay rejected",
-            ));
-        }
-        if entry.state == WriteExecState::Claimed {
-            return Err(Status::failed_precondition(
-                "Write query ticket has already been executed; replay rejected",
-            ));
-        }
-        entry.state = WriteExecState::Claimed;
-        Ok(())
     }
 
     pub fn cleanup_expired(&self) -> usize {
@@ -513,31 +543,53 @@ pub fn schema_to_ipc_bytes(schema: &Schema) -> Result<bytes::Bytes, Status> {
 }
 
 /// Encode streaming `(RecordBatch, MemoryReservation)` pairs while keeping EACH batch's
-/// `MemoryReservation` alive until `FlightDataEncoder` finishes encoding and yielding all frames
-/// for that batch (only replaced on the next batch pull or stream drop — closes FA-P1-04).
+/// `MemoryReservation` AND conservative IPC encoding output buffer reservation alive until
+/// `FlightDataEncoder` finishes encoding and yielding all frames for that batch (closes FA-P1-04).
 fn encode_reserved_result_stream(
     schema: Arc<Schema>,
     batch_stream: std::pin::Pin<
         Box<dyn futures::Stream<Item = Result<(RecordBatch, MemoryReservation), Status>> + Send>,
     >,
+    memory_budget: Arc<MemoryBudget>,
+    metrics: ServerMetrics,
 ) -> DoGetStream {
     let active_res: Arc<Mutex<Option<MemoryReservation>>> = Arc::new(Mutex::new(None));
     let holder_for_feed = active_res.clone();
+    let metrics_feed = metrics.clone();
 
     let flight_stream = stream::unfold(batch_stream, move |mut s| {
         let holder = holder_for_feed.clone();
+        let budget = memory_budget.clone();
+        let m = metrics_feed.clone();
         async move {
             match s.next().await {
-                Some(Ok((batch, res))) => {
-                    if let Ok(mut g) = holder.lock() {
-                        *g = Some(res);
+                Some(Ok((batch, mut res))) => {
+                    // Reserve IPC serialization output buffer overhead before feeding FlightDataEncoder
+                    let enc_overhead = batch.get_array_memory_size().max(64);
+                    match budget.try_reserve(enc_overhead) {
+                        Ok(enc_res) => {
+                            res.absorb(enc_res);
+                            if let Ok(mut g) = holder.lock() {
+                                *g = Some(res);
+                            }
+                            Some((Ok(batch), s))
+                        }
+                        Err(msg) => {
+                            if let Ok(mut g) = holder.lock() {
+                                *g = None;
+                            }
+                            m.record_error("RESOURCE_EXHAUSTED");
+                            Some((Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))), s))
+                        }
                     }
-                    Some((Ok(batch), s))
                 }
                 Some(Err(st)) => {
                     if let Ok(mut g) = holder.lock() {
                         *g = None;
                     }
+                    // FA-P2-06: Record mid-stream gRPC trailer errors into `flight_sql_errors_total`
+                    // (HTTP 200 response headers were already flushed before this batch error!)
+                    m.record_error(&format!("{:?}", st.code()));
                     Some((Err(FlightError::Tonic(Box::new(st))), s))
                 }
                 None => None,
@@ -591,58 +643,164 @@ fn encode_vec_batches_reserved(
     Box::pin(encoder)
 }
 
+/// RAII guard for bounded waiters queued on `param_decode_sem` (closes R3-P1-01).
+struct ParamWaiterGuard {
+    waiters: Arc<AtomicUsize>,
+}
+
+impl ParamWaiterGuard {
+    fn try_enter(waiters: Arc<AtomicUsize>, max_waiters: usize) -> Result<Self, Status> {
+        let mut cur = waiters.load(Ordering::Acquire);
+        loop {
+            if cur >= max_waiters {
+                return Err(Status::resource_exhausted(
+                    "Too many concurrent parameter uploads queued; please retry later",
+                ));
+            }
+            match waiters.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(Self { waiters }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ParamWaiterGuard {
+    fn drop(&mut self) {
+        self.waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Decode inbound parameter batches with:
-/// - bounded concurrent decode semaphore (`param_decode_sem`),
-/// - PRE-DECODE raw Flight IPC frame byte accounting against `MemoryBudget` & `MAX_PARAM_BATCH_BYTES`
-///   BEFORE Arrow allocates decoded/dictionary buffers,
-/// - POST-DECODE batch count, row count, cell count, and weighted expansion reservation coupled into
-///   an immutable `Arc<ReservedBatches>` (closes FA-P1-04).
+/// - bounded waiter queue (`param_decode_waiters`) + bounded concurrency semaphore (`param_decode_sem`),
+/// - shared absolute deadline (`total_deadline`) across BOTH semaphore wait AND frame reads, PLUS
+///   bounded per-frame idle timeout (`idle_timeout`) so paused/slow uploads can NEVER stall the pod (R3-P1-01),
+/// - PRE-DECODE raw Flight IPC frame byte accounting (including `flight_descriptor`) against
+///   `MemoryBudget` & `MAX_PARAM_BATCH_BYTES` BEFORE Arrow allocates decoded/dictionary buffers,
+/// - POST-DECODE schema nesting validation (`<= 32`), schema metadata + weighted expansion reservation
+///   coupled into an immutable `Arc<ReservedBatches>` (closes FA-P1-04).
 async fn collect_flight_data_batches(
     request: Request<PeekableFlightDataStream>,
     param_decode_sem: Arc<Semaphore>,
+    param_decode_waiters: Arc<AtomicUsize>,
     memory_budget: Arc<MemoryBudget>,
+    total_deadline: Instant,
 ) -> Result<Arc<ReservedBatches>, Status> {
-    let _decode_permit = param_decode_sem
-        .acquire_owned()
-        .await
-        .map_err(|_| Status::unavailable("Server parameter decode semaphore closed"))?;
+    collect_flight_data_batches_from_stream(
+        request.into_inner(),
+        param_decode_sem,
+        param_decode_waiters,
+        MAX_PARAM_DECODE_WAITERS,
+        memory_budget,
+        total_deadline,
+        Duration::from_secs(PARAM_UPLOAD_IDLE_TIMEOUT_SECS),
+    )
+    .await
+}
 
-    let raw_stream = request.into_inner();
+async fn collect_flight_data_batches_from_stream<S>(
+    raw_stream: S,
+    param_decode_sem: Arc<Semaphore>,
+    param_decode_waiters: Arc<AtomicUsize>,
+    max_waiters: usize,
+    memory_budget: Arc<MemoryBudget>,
+    total_deadline: Instant,
+    idle_timeout: Duration,
+) -> Result<Arc<ReservedBatches>, Status>
+where
+    S: futures::Stream<Item = Result<FlightData, Status>> + Send + Unpin + 'static,
+{
+    let _decode_permit = {
+        let _waiter = ParamWaiterGuard::try_enter(param_decode_waiters, max_waiters)?;
+        let rem = total_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Status::deadline_exceeded(
+                "Parameter upload deadline expired while waiting for decode permit",
+            ));
+        }
+        match tokio::time::timeout(rem, param_decode_sem.acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                return Err(Status::unavailable(
+                    "Server parameter decode semaphore closed",
+                ))
+            }
+            Err(_) => {
+                return Err(Status::deadline_exceeded(
+                    "Parameter upload timed out while waiting for decode permit",
+                ))
+            }
+        }
+    };
+
     let wire_budget = memory_budget.clone();
     let wire_res = Arc::new(Mutex::new(MemoryReservation::empty(wire_budget)));
     let wire_total = Arc::new(AtomicUsize::new(0));
     let wire_res_stream = wire_res.clone();
     let wire_total_stream = wire_total.clone();
 
-    let bounded_wire_stream = raw_stream.map(move |item| match item {
-        Ok(fd) => {
-            let frame_bytes = fd
-                .data_header
-                .len()
-                .saturating_add(fd.data_body.len())
-                .saturating_add(fd.app_metadata.len())
-                .max(64);
-            let prev = wire_total_stream.fetch_add(frame_bytes, Ordering::AcqRel);
-            if prev.saturating_add(frame_bytes) > MAX_PARAM_BATCH_BYTES {
-                return Err(FlightError::Tonic(Box::new(Status::resource_exhausted(
-                    format!(
-                        "Inbound parameter wire payload exceeded limit ({MAX_PARAM_BATCH_BYTES} bytes)"
-                    ),
-                ))));
+    let bounded_wire_stream = stream::unfold(raw_stream, move |mut s| {
+        let wire_res_s = wire_res_stream.clone();
+        let wire_total_s = wire_total_stream.clone();
+        async move {
+            let now = Instant::now();
+            if now >= total_deadline {
+                return Some((
+                    Err(FlightError::Tonic(Box::new(Status::deadline_exceeded(
+                        "Parameter upload exceeded total deadline",
+                    )))),
+                    s,
+                ));
             }
-            if let Ok(mut g) = wire_res_stream.lock() {
-                if let Err(msg) = g.reserve_more(frame_bytes) {
-                    return Err(FlightError::Tonic(Box::new(Status::resource_exhausted(
-                        msg,
-                    ))));
+            let step_wait = idle_timeout.min(total_deadline.saturating_duration_since(now));
+            match tokio::time::timeout(step_wait, s.next()).await {
+                Err(_) => Some((
+                    Err(FlightError::Tonic(Box::new(Status::deadline_exceeded(
+                        "Parameter upload stalled waiting for next FlightData frame",
+                    )))),
+                    s,
+                )),
+                Ok(None) => None,
+                Ok(Some(Err(st))) => Some((Err(FlightError::Tonic(Box::new(st))), s)),
+                Ok(Some(Ok(fd))) => {
+                    let desc_bytes = fd
+                        .flight_descriptor
+                        .as_ref()
+                        .map(|d| d.encoded_len())
+                        .unwrap_or(0);
+                    let frame_bytes = fd
+                        .data_header
+                        .len()
+                        .saturating_add(fd.data_body.len())
+                        .saturating_add(fd.app_metadata.len())
+                        .saturating_add(desc_bytes)
+                        .max(64);
+                    let prev = wire_total_s.fetch_add(frame_bytes, Ordering::AcqRel);
+                    if prev.saturating_add(frame_bytes) > MAX_PARAM_BATCH_BYTES {
+                        return Some((
+                            Err(FlightError::Tonic(Box::new(Status::resource_exhausted(
+                                format!(
+                                    "Inbound parameter wire payload exceeded limit ({MAX_PARAM_BATCH_BYTES} bytes)"
+                                ),
+                            )))),
+                            s,
+                        ));
+                    }
+                    if let Ok(mut g) = wire_res_s.lock() {
+                        if let Err(msg) = g.reserve_more(frame_bytes) {
+                            return Some((
+                                Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
+                                s,
+                            ));
+                        }
+                    }
+                    Some((Ok(fd), s))
                 }
             }
-            Ok(fd)
         }
-        Err(st) => Err(FlightError::Tonic(Box::new(st))),
     });
 
-    let mut decoder = FlightRecordBatchStream::new_from_flight_data(bounded_wire_stream);
+    let mut decoder = FlightRecordBatchStream::new_from_flight_data(Box::pin(bounded_wire_stream));
     let mut batches = Vec::new();
     let mut total_bytes: usize = 0;
     let mut total_rows: usize = 0;
@@ -672,7 +830,9 @@ async fn collect_flight_data_batches(
                 "Bound parameter cell count exceeded limit ({MAX_PARAM_CELLS})"
             )));
         }
-        let weighted_bytes = estimate_expanded_param_bytes(&batch);
+        let schema_bytes = validate_schema_nesting_and_bytes(batch.schema().as_ref())
+            .map_err(Status::invalid_argument)?;
+        let weighted_bytes = estimate_expanded_param_bytes(&batch).saturating_add(schema_bytes);
         total_bytes = total_bytes.saturating_add(weighted_bytes);
         if total_bytes > MAX_PARAM_BATCH_BYTES {
             return Err(Status::resource_exhausted(format!(
@@ -995,6 +1155,8 @@ pub async fn do_get_statement(
     Ok(Response::new(encode_reserved_result_stream(
         schema,
         batch_stream,
+        executor.engine.memory_budget.clone(),
+        executor.metrics.clone(),
     )))
 }
 
@@ -1176,12 +1338,21 @@ pub async fn do_put_prepared_statement_query(
         ));
     }
 
+    let upload_budget = client_timeout
+        .map(|t| t.min(Duration::from_secs(DEFAULT_PARAM_UPLOAD_TIMEOUT_SECS)))
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_PARAM_UPLOAD_TIMEOUT_SECS));
+    let upload_deadline = Instant::now() + upload_budget;
+    let exec_deadline = client_timeout.map(|t| Instant::now() + t);
+
     let param_bundle = collect_flight_data_batches(
         request,
         prepared_store.param_decode_sem.clone(),
+        prepared_store.param_decode_waiters.clone(),
         executor.engine.memory_budget.clone(),
+        upload_deadline,
     )
     .await?;
+    let rem_client_timeout = exec_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
     do_put_prepared_statement_query_inner(
         executor,
         txns,
@@ -1191,7 +1362,7 @@ pub async fn do_put_prepared_statement_query(
         param_bundle,
         &req_sub,
         &req_role,
-        client_timeout,
+        rem_client_timeout,
         is_grpc_java,
     )
     .await
@@ -1477,6 +1648,8 @@ pub async fn do_get_prepared_statement(
 
     // FA-P2-10: Read metadata & validate ownership/generation FIRST without prematurely consuming
     // `entry.spooled_key` BEFORE transaction liveness & write-once checks succeed!
+    // Always treat ticket's own `payload.spool_key` as authoritative so a stale ticket can NEVER
+    // accidentally consume a newly rebuilt spool entry generated under the same statement ID!
     let (sql, params_bundle, txn_id, has_spooled_key, entry_is_write, from_local_entry) =
         if let Some(entry) = prepared_store.get_mut(&payload.id) {
             if entry.owner_sub != req_sub || entry.owner_role != req_role {
@@ -1489,20 +1662,39 @@ pub async fn do_get_prepared_statement(
                     "Prepared statement parameters changed after GetFlightInfo; stale query ticket rejected",
                 ));
             }
+            let effective_spool = if let Some(ref tk_sp) = payload.spool_key {
+                if entry.spooled_key.as_deref() != Some(tk_sp.as_slice()) {
+                    return Err(Status::failed_precondition(
+                        "Spooled prepared query result expired or was superseded; please re-execute GetFlightInfo",
+                    ));
+                }
+                Some(tk_sp.clone())
+            } else {
+                None
+            };
             (
                 entry.sql.clone(),
                 entry.bound_params.clone(),
                 entry.transaction_id.clone(),
-                entry.spooled_key.clone().or_else(|| payload.spool_key.clone()),
+                effective_spool,
                 entry.is_write,
                 true,
             )
+        } else if payload.spool_key.is_some() {
+            if payload.origin_pod_id == signer.pod_id() {
+                return Err(Status::failed_precondition(
+                    "Spooled prepared query result expired or already consumed; please re-execute GetFlightInfo",
+                ));
+            }
+            return Err(Status::unavailable(
+                "Spooled prepared statement originated on another replica; please re-execute GetFlightInfo",
+            ));
         } else if executor.engine.config.run_mode == RunMode::MultiInstance
             && payload.txn_id.is_none()
         {
-            if payload.has_params || payload.bind_id.is_some() || payload.spool_key.is_some() {
+            if payload.has_params || payload.bind_id.is_some() {
                 return Err(Status::unavailable(
-                    "Stateful or spooled prepared statement moved across replicas; please re-execute GetFlightInfo",
+                    "Stateful prepared statement moved across replicas; please re-execute GetFlightInfo",
                 ));
             }
             let sql = payload
@@ -1574,6 +1766,8 @@ pub async fn do_get_prepared_statement(
     Ok(Response::new(encode_reserved_result_stream(
         schema,
         batch_stream,
+        executor.engine.memory_budget.clone(),
+        executor.metrics.clone(),
     )))
 }
 
@@ -1598,12 +1792,21 @@ pub async fn do_put_prepared_statement_update(
         ));
     }
 
+    let upload_budget = client_timeout
+        .map(|t| t.min(Duration::from_secs(DEFAULT_PARAM_UPLOAD_TIMEOUT_SECS)))
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_PARAM_UPLOAD_TIMEOUT_SECS));
+    let upload_deadline = Instant::now() + upload_budget;
+    let exec_deadline = client_timeout.map(|t| Instant::now() + t);
+
     let inline_bundle = collect_flight_data_batches(
         request,
         prepared_store.param_decode_sem.clone(),
+        prepared_store.param_decode_waiters.clone(),
         executor.engine.memory_budget.clone(),
+        upload_deadline,
     )
     .await?;
+    let rem_client_timeout = exec_deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
 
     do_put_prepared_statement_update_inner(
         executor,
@@ -1614,7 +1817,7 @@ pub async fn do_put_prepared_statement_update(
         inline_bundle,
         &req_sub,
         &req_role,
-        client_timeout,
+        rem_client_timeout,
     )
     .await
 }
@@ -2667,6 +2870,7 @@ mod tests {
             drop(g_abort); // Simulates signing failure -> rolls back cleanly!
         }
         assert_eq!(write_execs.active_len(), 0);
+        assert_eq!(write_execs.queue_len(), 0, "R2-P2-02: uncommitted guard drop must not pollute expiry_queue!");
         write_execs.register_pending_guard(id1, "admin", "admin").unwrap().commit();
         write_execs.register_pending_guard(id2, "admin", "admin").unwrap().commit();
         assert_eq!(write_execs.active_len(), 2);
@@ -2674,21 +2878,24 @@ mod tests {
             write_execs.register_pending_guard(id3, "admin", "admin").err().unwrap().code(),
             tonic::Code::ResourceExhausted
         );
+        // R3-P1-02: Claiming immediately removes pending slot & frees capacity while still rejecting replay!
         write_execs.claim_once(&id1, "admin", "admin").unwrap();
-        // Claimed tombstone stays tracked until TTL so immediate replay is rejected!
-        assert_eq!(write_execs.active_len(), 2);
+        assert_eq!(write_execs.active_len(), 1);
         assert_eq!(
             write_execs.claim_once(&id1, "admin", "admin").unwrap_err().code(),
             tonic::Code::FailedPrecondition
         );
+        // Now id3 fits immediately without waiting 7200s!
+        write_execs.register_pending_guard(id3, "admin", "admin").unwrap().commit();
+        assert_eq!(write_execs.active_len(), 2);
 
-        // Short-TTL registry evicts expired tombstones cleanly and returns active_len to 0
+        // Short-TTL registry evicts expired unclaimed entries cleanly and clears queue_len to 0
         let short_reg = WriteExecRegistry::with_limits(2, Duration::from_millis(20));
         short_reg.register_pending_guard(id1, "admin", "admin").unwrap().commit();
-        short_reg.claim_once(&id1, "admin", "admin").unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(short_reg.cleanup_expired(), 1);
         assert_eq!(short_reg.active_len(), 0);
+        assert_eq!(short_reg.queue_len(), 0);
     }
 
     #[tokio::test]
@@ -2900,5 +3107,238 @@ mod tests {
                 item.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_r4_param_upload_timeout_waiter_cap_txn_registry_and_stale_spool() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use futures::StreamExt;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        // 1. R3-P1-01: Paused parameter uploads MUST time out on idle/deadline, cap waiters,
+        //    release permits + memory budget cleanly, and allow subsequent uploads to succeed!
+        let sem = Arc::new(Semaphore::new(2));
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let budget = Arc::new(MemoryBudget::new(16 * 1024 * 1024));
+
+        // Spawn 2 paused uploads holding both permits (idle_timeout = 80ms)
+        let (_tx1, rx1) = tokio::sync::mpsc::channel::<Result<FlightData, Status>>(1);
+        let (_tx2, rx2) = tokio::sync::mpsc::channel::<Result<FlightData, Status>>(1);
+        let f1 = tokio::spawn(collect_flight_data_batches_from_stream(
+            ReceiverStream::new(rx1),
+            sem.clone(),
+            waiters.clone(),
+            1, // max_waiters = 1 so 4th call immediately gets RESOURCE_EXHAUSTED!
+            budget.clone(),
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(80),
+        ));
+        let f2 = tokio::spawn(collect_flight_data_batches_from_stream(
+            ReceiverStream::new(rx2),
+            sem.clone(),
+            waiters.clone(),
+            1,
+            budget.clone(),
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(80),
+        ));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert_eq!(sem.available_permits(), 0);
+
+        // 3rd call enters waiter queue with short deadline (30ms) -> DeadlineExceeded!
+        let (_tx3, rx3) = tokio::sync::mpsc::channel::<Result<FlightData, Status>>(1);
+        let f3 = tokio::spawn(collect_flight_data_batches_from_stream(
+            ReceiverStream::new(rx3),
+            sem.clone(),
+            waiters.clone(),
+            1,
+            budget.clone(),
+            Instant::now() + Duration::from_millis(35),
+            Duration::from_millis(80),
+        ));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // 4th call while waiter queue (cap=1) is full -> immediate RESOURCE_EXHAUSTED!
+        let (_tx4, rx4) = tokio::sync::mpsc::channel::<Result<FlightData, Status>>(1);
+        let err4 = collect_flight_data_batches_from_stream(
+            ReceiverStream::new(rx4),
+            sem.clone(),
+            waiters.clone(),
+            1,
+            budget.clone(),
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(80),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err4.code(), tonic::Code::ResourceExhausted);
+
+        assert_eq!(f3.await.unwrap().err().unwrap().code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(f1.await.unwrap().err().unwrap().code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(f2.await.unwrap().err().unwrap().code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(sem.available_permits(), 2);
+        assert_eq!(waiters.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // Subsequent normal empty upload succeeds immediately!
+        let (tx_ok, rx_ok) = tokio::sync::mpsc::channel::<Result<FlightData, Status>>(1);
+        drop(tx_ok);
+        let ok_res = collect_flight_data_batches_from_stream(
+            ReceiverStream::new(rx_ok),
+            sem,
+            waiters,
+            1,
+            budget.clone(),
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap();
+        assert!(ok_res.batches().is_empty());
+        assert_eq!(budget.used_bytes(), 0);
+
+        // 2. R3-P1-02: Continuous RW-txn SELECTs far exceeding WriteExecRegistry cap (2) NEVER exhaust!
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch("CREATE TABLE r4_txn_tbl (v INT);").unwrap();
+        }
+        let metrics = MetricsState::new().metrics;
+        let gate = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
+        let executor = Executor::new(engine.clone(), gate, metrics.clone(), None, None);
+        let txns = TransactionManager::new(60, metrics.clone());
+        let prepared_store = PreparedStore::new(60, engine.memory_budget.clone(), metrics);
+        let tiny_write_execs = WriteExecRegistry::with_limits(2, Duration::from_secs(7200));
+        let signer = TicketSigner::new(b"shared-hmac-secret-key-32-bytes!".to_vec(), None);
+        let auth = AuthResult {
+            username: "admin".into(),
+            role: "admin".into(),
+        };
+
+        let tid = txns.begin(engine.clone(), "admin", "admin").await.unwrap();
+        let mut first_ticket = None;
+        for i in 0..15 {
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &tiny_write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: format!("SELECT {i} AS n"),
+                    transaction_id: Some(tid.clone().into()),
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            if first_ticket.is_none() {
+                first_ticket = Some(stmt_ticket.clone());
+            }
+            let mut dg = Request::new(Ticket::default());
+            dg.extensions_mut().insert(auth.clone());
+            let mut st = do_get_statement(&executor, &txns, &tiny_write_execs, &signer, stmt_ticket, dg)
+                .await
+                .unwrap()
+                .into_inner();
+            while let Some(item) = st.next().await {
+                item.unwrap();
+            }
+        }
+        assert_eq!(tiny_write_execs.active_len(), 0);
+        // Replay of 1st consumed ticket STILL fails with FAILED_PRECONDITION!
+        let mut dg_rep = Request::new(Ticket::default());
+        dg_rep.extensions_mut().insert(auth.clone());
+        assert_eq!(
+            do_get_statement(&executor, &txns, &tiny_write_execs, &signer, first_ticket.unwrap(), dg_rep)
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        // Real write ticket inside txn ALSO still works cleanly!
+        let mut fi_w = Request::new(FlightDescriptor::default());
+        fi_w.extensions_mut().insert(auth.clone());
+        let fi_w_res = get_flight_info_statement(
+            &executor,
+            &txns,
+            &tiny_write_execs,
+            &signer,
+            CommandStatementQuery {
+                query: "INSERT INTO r4_txn_tbl VALUES (1)".into(),
+                transaction_id: Some(tid.clone().into()),
+            },
+            fi_w,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let w_any = arrow_flight::sql::Any::decode(
+            fi_w_res.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+        )
+        .unwrap();
+        let w_ticket: TicketStatementQuery = w_any.unpack().unwrap().unwrap();
+        let mut dg_w = Request::new(Ticket::default());
+        dg_w.extensions_mut().insert(auth.clone());
+        let mut st_w = do_get_statement(&executor, &txns, &tiny_write_execs, &signer, w_ticket, dg_w)
+            .await
+            .unwrap()
+            .into_inner();
+        while let Some(item) = st_w.next().await {
+            item.unwrap();
+        }
+        txns.end(&tid, false, "admin", "admin").await.unwrap();
+
+        // 3. FA-P2-10: Stale spooled ticket carrying old `spool_key` MUST fail with FAILED_PRECONDITION
+        //    when the entry was rebuilt/evicted on the same pod (never consume a newer rebuilt spool)!
+        let stale_id = *uuid::Uuid::new_v4().as_bytes();
+        let stale_ticket = signer
+            .sign_handle_full(
+                stale_id,
+                HandleKind::Prepared,
+                Some("PIVOT (SELECT 1 AS a) ON a USING COUNT(*)"),
+                Some(b"old_spool_key".to_vec()),
+                None,
+                false,
+                None,
+                false,
+                true,
+                None,
+                "admin",
+                "admin",
+                300,
+            )
+            .unwrap();
+        let mut dg_sp = Request::new(Ticket::default());
+        dg_sp.extensions_mut().insert(auth);
+        assert_eq!(
+            do_get_prepared_statement(
+                &executor,
+                &txns,
+                &prepared_store,
+                &tiny_write_execs,
+                &signer,
+                CommandPreparedStatementQuery {
+                    prepared_statement_handle: stale_ticket.into(),
+                },
+                dg_sp,
+            )
+            .await
+            .err()
+            .unwrap()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
     }
 }

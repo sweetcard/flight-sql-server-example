@@ -41,6 +41,9 @@ pub struct SqlClassification {
     pub has_returning: bool,
     pub is_copy_to: bool,
     pub is_read_only_unpreparable_candidate: bool,
+    /// True iff `statement_count > 1` and EVERY sub-statement is `COMMENT ON VIEW` / `COMMENT ON COLUMN`
+    /// (the sole multi-statement Catalog DDL batch permitted on unparameterized `StatementUpdate`, FA-P1-09).
+    pub is_homogeneous_comment_batch: bool,
 }
 
 /// Read-only metadata PRAGMAs safe to allow as `Query` even in readonly / non-admin mode.
@@ -242,6 +245,13 @@ pub fn classify_sql(sql: &str) -> SqlClassification {
     let first_kind = kinds.first().copied().unwrap_or(StatementKind::Other);
     let statement_count = kinds.len();
     let is_copy_to = kinds.contains(&StatementKind::CopyTo);
+    let is_homogeneous_comment_batch = statement_count > 1
+        && stmts.iter().all(|seg| {
+            let kw = leading_keywords(seg, 3);
+            kw.first().map(|s| s.as_str()) == Some("COMMENT")
+                && kw.get(1).map(|s| s.as_str()) == Some("ON")
+                && matches!(kw.get(2).map(|s| s.as_str()), Some("VIEW" | "COLUMN"))
+        });
 
     SqlClassification {
         kind: first_kind,
@@ -252,6 +262,7 @@ pub fn classify_sql(sql: &str) -> SqlClassification {
         has_returning: first_has_returning,
         is_copy_to,
         is_read_only_unpreparable_candidate: first_unprep && statement_count == 1,
+        is_homogeneous_comment_batch,
     }
 }
 
@@ -338,9 +349,14 @@ pub fn check_policy(
         }
     }
 
-    // P0-01: In multi-instance mode, disallow multi-statement batches that contain ANY CatalogDdl
-    // or mix writes with queries (prevents `SELECT 1; CREATE VIEW ...` bypassing CatalogCoordinator).
-    if run_mode == RunMode::MultiInstance && cls.statement_count > 1 && (any_catalog_ddl || cls.is_write) {
+    // P0-01 + FA-P1-09: In multi-instance mode, disallow multi-statement batches that contain ANY
+    // CatalogDdl or mix writes with queries, EXCEPT homogeneous `COMMENT ON VIEW/COLUMN` batches
+    // (which are validated per-statement by `CatalogCoordinator` on unparameterized StatementUpdate).
+    if run_mode == RunMode::MultiInstance
+        && cls.statement_count > 1
+        && (any_catalog_ddl || cls.is_write)
+        && !cls.is_homogeneous_comment_batch
+    {
         return Err(FlightSqlError::InvalidArgument(
             "Multi-statement DDL/write batches are not supported in multi-instance mode; submit one statement per request".to_string(),
         ));

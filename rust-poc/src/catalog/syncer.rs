@@ -337,8 +337,10 @@ async fn sync_once_detached_locked(
 
     let now = now_epoch_secs();
     let has_quarantined = !state.broken_views.is_empty();
+    let has_unresolved_drops = state.has_unresolved_drop_failures();
     let last_q_retry = state.last_quarantine_retry_epoch.load(Ordering::Relaxed);
     let retry_quarantined = force_retry_quarantined
+        || has_unresolved_drops
         || (has_quarantined
             && now.saturating_sub(last_q_retry) >= QUARANTINE_RETRY_INTERVAL_SECS);
 
@@ -401,8 +403,10 @@ async fn sync_once_detached_locked(
             "Applied catalog incremental delta"
         );
 
-        if all_drops_ok {
-            state.drop_failure_unhealthy.store(false, Ordering::SeqCst);
+        // FA-P1-08: Readiness (`drop_failure_unhealthy`) is maintained strictly per-object inside
+        // `CatalogState::unresolved_drop_failures` (updated by `reconcile_records`). An unrelated
+        // successful delta NEVER clears an unresolved drop failure on another view!
+        if all_drops_ok && !state.has_unresolved_drop_failures() {
             let cur_rev = state.applied_revision();
             if delta.head_rev >= cur_rev {
                 state.set_applied_fingerprint(Some(delta.fingerprint));
@@ -417,16 +421,20 @@ async fn sync_once_detached_locked(
             metrics.catalog_sync_lag_seconds.set(0);
             return Ok(applied_count);
         } else {
-            // FA-P1-08: Revoke `/ready` immediately when local DROP VIEW fails so stale/deleted
-            // definitions are not served while drop failure persists!
-            state.drop_failure_unhealthy.store(true, Ordering::SeqCst);
             state.set_applied_fingerprint(None);
             state.mark_sync_error();
             metrics.catalog_sync_errors_total.inc();
             return Err(FlightSqlError::Internal(
-                "Incremental catalog sync had failed local DROP VIEW operation(s)".to_string(),
+                "Incremental catalog sync has unresolved local DROP VIEW failure(s)".to_string(),
             ));
         }
+    }
+
+    if state.has_unresolved_drop_failures() {
+        state.set_applied_fingerprint(None);
+        return Err(FlightSqlError::Internal(
+            "Catalog sync still has unresolved local DROP VIEW failure(s)".to_string(),
+        ));
     }
 
     state.set_applied_fingerprint(Some(delta.fingerprint));
@@ -816,5 +824,85 @@ mod tests {
         );
         let conn2 = engine2.open_dedicated_connection().unwrap();
         assert!(conn2.query_row("SELECT * FROM init_only_stale", [], |r| r.get::<_, i32>(0)).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_r4_fa_p1_08_drop_failure_persists_across_unrelated_delta_until_resolved() {
+        use crate::middleware::health::HealthState;
+
+        let store = Arc::new(MemoryCatalogStore::new());
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let health = HealthState::new();
+        health.set_ready(true);
+        let state = Arc::new(
+            CatalogState::new().with_drop_failure_flag(health.catalog_unhealthy.clone()),
+        );
+        let syncer = CatalogSyncer::new(
+            store.clone(),
+            engine.clone(),
+            state.clone(),
+            MetricsState::new().metrics,
+        );
+
+        // Create a local TABLE named `v_stuck` so `DROP VIEW IF EXISTS main."v_stuck"` genuinely
+        // FAILS in DuckDB (`Catalog Error: Existing object v_stuck is of type Table, not type View`)!
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch("CREATE TABLE v_stuck AS SELECT 1 AS old_stale;")
+                .unwrap();
+        }
+        // Authoritative store marks `v_stuck` as deleted at rev=2
+        store.insert_raw_record(ViewRecord {
+            view_name: "v_stuck".into(),
+            view_sql: "CREATE VIEW v_stuck AS SELECT 1 AS x".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: true,
+            revision: 2,
+        });
+
+        // Step 1: Reconcile (same path for BOTH inline refresh & background sync) fails local DROP ->
+        //         `unresolved_drop_failures` tracks `v_stuck` and `/ready` immediately flips to false!
+        assert!(syncer.sync_once().await.is_err());
+        assert!(!health.is_ready(), "FA-P1-08: /ready must be 503 after local DROP failure!");
+        assert!(state.has_unresolved_drop_failure("v_stuck"));
+
+        // Step 2: Unrelated healthy view `v_other` commits at rev=3 -> sync applies `v_other`
+        //         AND retries `v_stuck` (which still fails!), so `/ready` MUST REMAIN 503!
+        store.insert_raw_record(ViewRecord {
+            view_name: "v_other".into(),
+            view_sql: "CREATE VIEW v_other AS SELECT 42 AS val".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 3,
+        });
+        assert!(
+            syncer.sync_once().await.is_err(),
+            "FA-P1-08: unrelated healthy delta MUST NOT mask unresolved drop failure!"
+        );
+        assert!(
+            !health.is_ready(),
+            "FA-P1-08 VIOLATED: unrelated delta prematurely restored /ready to 200!"
+        );
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            let v: i32 = conn
+                .query_row("SELECT val FROM v_other", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 42);
+        }
+
+        // Step 3: Remove blocking local table -> next sync drops/confirms `v_stuck`, clears
+        //         `unresolved_drop_failures`, and restores `/ready` to 200!
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch("DROP TABLE v_stuck;").unwrap();
+        }
+        syncer.sync_once().await.unwrap();
+        assert!(!state.has_unresolved_drop_failures());
+        assert!(health.is_ready(), "FA-P1-08: /ready must recover to 200 once stuck drop resolves!");
     }
 }

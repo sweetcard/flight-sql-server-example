@@ -53,26 +53,37 @@ fn estimate_varlen_expansion(col: &dyn Array) -> usize {
     }
 }
 
-/// Recursively estimate memory size of an Arrow `Schema` (including nested Struct/List/Map/Union
-/// fields and field/schema metadata) for `MemoryBudget` accounting (FA-P1-04).
-pub fn estimate_schema_bytes(schema: &Schema) -> usize {
+/// Maximum permitted nesting depth for Arrow schemas (closes FA-P1-04 unbounded schema depth).
+pub const MAX_SCHEMA_NESTING_DEPTH: usize = 32;
+
+/// Validate Arrow schema nesting depth (`<= MAX_SCHEMA_NESTING_DEPTH`) and compute its conservative
+/// recursive memory estimate including field/schema metadata (FA-P1-04).
+pub fn validate_schema_nesting_and_bytes(schema: &Schema) -> Result<usize, String> {
     let mut total = 64usize;
     for (k, v) in schema.metadata() {
         total = total.saturating_add(k.len()).saturating_add(v.len()).saturating_add(32);
     }
     for f in schema.fields() {
-        total = total.saturating_add(estimate_field_bytes(f.as_ref(), 0));
+        total = total.saturating_add(validate_field_nesting_and_bytes(f.as_ref(), 0)?);
     }
-    total
+    Ok(total)
 }
 
-fn estimate_field_bytes(field: &Field, depth: usize) -> usize {
+/// Recursively estimate memory size of an Arrow `Schema` (including nested Struct/List/Map/Union
+/// fields and field/schema metadata) for `MemoryBudget` accounting (FA-P1-04).
+pub fn estimate_schema_bytes(schema: &Schema) -> usize {
+    validate_schema_nesting_and_bytes(schema).unwrap_or(64 * 1024)
+}
+
+fn validate_field_nesting_and_bytes(field: &Field, depth: usize) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow schema nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
     let mut total = field.name().len().saturating_add(64);
     for (k, v) in field.metadata() {
         total = total.saturating_add(k.len()).saturating_add(v.len()).saturating_add(24);
-    }
-    if depth >= 32 {
-        return total;
     }
     match field.data_type() {
         DataType::List(inner)
@@ -81,16 +92,16 @@ fn estimate_field_bytes(field: &Field, depth: usize) -> usize {
         | DataType::LargeListView(inner)
         | DataType::FixedSizeList(inner, _)
         | DataType::Map(inner, _) => {
-            total = total.saturating_add(estimate_field_bytes(inner.as_ref(), depth + 1));
+            total = total.saturating_add(validate_field_nesting_and_bytes(inner.as_ref(), depth + 1)?);
         }
         DataType::Struct(fields) => {
             for child in fields {
-                total = total.saturating_add(estimate_field_bytes(child.as_ref(), depth + 1));
+                total = total.saturating_add(validate_field_nesting_and_bytes(child.as_ref(), depth + 1)?);
             }
         }
         DataType::Union(fields, _) => {
             for (_, child) in fields.iter() {
-                total = total.saturating_add(estimate_field_bytes(child.as_ref(), depth + 1));
+                total = total.saturating_add(validate_field_nesting_and_bytes(child.as_ref(), depth + 1)?);
             }
         }
         DataType::Dictionary(k, v) => {
@@ -100,7 +111,7 @@ fn estimate_field_bytes(field: &Field, depth: usize) -> usize {
         }
         _ => {}
     }
-    total
+    Ok(total)
 }
 
 /// Total logical row count across parameter batches.

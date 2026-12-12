@@ -69,7 +69,8 @@ pub fn verify_native_readonly(
     sql: &str,
     cls: &SqlClassification,
 ) -> Result<(), String> {
-    prepare_and_verify_readonly(raw_conn, sql, cls, None).map(|_| ())
+    let budget = Arc::new(crate::engine::spool::MemoryBudget::new(64 * 1024 * 1024));
+    prepare_and_verify_readonly(raw_conn, sql, cls, None, &budget).map(|_| ())
 }
 
 /// Introspect both dataset_schema and parameter_schema using DuckDB's native C API
@@ -373,13 +374,13 @@ pub fn introspect_table_schema(
     table: &str,
 ) -> Result<Arc<Schema>, String> {
     let _ro_txn = ReadOnlyTxnRollbackGuard::begin(raw_conn)?;
-    let cache = ReadOnlySnapshotCache::load(raw_conn)?;
+    let budget = Arc::new(crate::engine::spool::MemoryBudget::new(64 * 1024 * 1024));
+    let cache = ReadOnlySnapshotCache::new_lazy(budget);
     introspect_table_schema_cached(raw_conn, &cache, catalog, schema, table)
 }
 
-/// Introspect a table/view's Arrow schema reusing a preloaded `ReadOnlySnapshotCache` inside
-/// an already-open `ReadOnlyTxnRollbackGuard` (eliminates O(N×V) catalog scans in `GetTables`,
-/// FA-P1-07).
+/// Introspect a table/view's Arrow schema reusing a lazy, pre-copy-budgeted `ReadOnlySnapshotCache`
+/// inside an already-open `ReadOnlyTxnRollbackGuard` (closes FA-P1-04 & FA-P1-07).
 pub fn introspect_table_schema_cached(
     raw_conn: &RawConn,
     cache: &ReadOnlySnapshotCache,
@@ -400,7 +401,7 @@ pub fn introspect_table_schema_cached(
 
     let sql = format!("SELECT * FROM {qualified} LIMIT 0");
     let cls = crate::engine::classify::classify_sql(&sql);
-    let verified = prepare_and_verify_readonly_with_cache(raw_conn, &sql, &cls, None, Some(cache))?;
+    let verified = prepare_and_verify_readonly_with_cache(raw_conn, &sql, &cls, None, cache)?;
     let info = verified.introspect_schemas()?;
     Ok(info.dataset_schema)
 }

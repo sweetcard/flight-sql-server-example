@@ -228,15 +228,20 @@ async fn refresh_local_under_ddl_lock(
         .await
         .map_err(|e| FlightSqlError::Internal(format!("Inline refresh join error: {e}")))?
         .map_err(FlightSqlError::Internal)?;
-        if report.failed_drops > 0 {
+        if report.failed_drops > 0 || state.has_unresolved_drop_failures() {
             state.set_applied_fingerprint(None);
             return Err(FlightSqlError::Internal(format!(
-                "Inline catalog refresh had {} failed local DROP VIEW operation(s)",
-                report.failed_drops
+                "Inline catalog refresh had {} failed/unresolved local DROP VIEW operation(s)",
+                report.failed_drops.max(state.unresolved_drop_failures.len())
             )));
         }
         state.set_applied_fingerprint(Some(delta.fingerprint));
         state.advance_revision(delta.head_rev);
+    } else if state.has_unresolved_drop_failures() {
+        state.set_applied_fingerprint(None);
+        return Err(FlightSqlError::Internal(
+            "Inline catalog refresh still has unresolved local DROP VIEW failure(s)".to_string(),
+        ));
     }
     Ok(())
 }
@@ -549,71 +554,93 @@ async fn execute_catalog_ddl_locked(
                 }
             }
 
-            // Empty-diff fallbacks in managed current_db.'main' schema (P0-04, P1-02, P1-21):
-            // 1) DROP VIEW [IF EXISTS] (heals quarantined poison-pill views; rejects foreign catalog/schema)
-            // 2) CREATE OR REPLACE VIEW whose SQL matches local stale copy while store holds D2
-            // 3) COMMENT ON VIEW / COLUMN setting value equal to local stale cache (e.g. C1->C2->C1)
-            if muts.is_empty() {
-                if sub_stmts.len() > 1 {
-                    for sub in &sub_stmts {
-                        if let Some(target_name) = parse_comment_on_view_target(sub, &current_db) {
-                            let matched = after.get_key_value(&target_name).or_else(|| {
-                                after
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(&target_name))
-                            });
-                            if let Some((actual_name, after_v)) = matched {
-                                muts.push(CatalogMutation::UpdateViewComment {
-                                    view_name: actual_name.clone(),
-                                    comment: after_v.view_comment.clone(),
-                                    expected_base_rev: Some(
-                                        local_revs
-                                            .get(&canonical_view_key(actual_name))
-                                            .copied()
-                                            .unwrap_or(0),
-                                    ),
-                                });
+            // FA-P1-09: For pure `COMMENT ON VIEW/COLUMN` statement(s) (single OR homogeneous batch),
+            // ALWAYS generate explicit deduplicated final intents for EVERY targeted view/column from
+            // `after` with per-view `expected_base_rev` — even when some targets matched stale local
+            // cache while other targets in the same batch differed!
+            let all_comment_stmts = sub_stmts.iter().all(|sub| {
+                let kw = crate::engine::classify::leading_keywords(sub, 3);
+                kw.first().map(|s| s.as_str()) == Some("COMMENT")
+                    && kw.get(1).map(|s| s.as_str()) == Some("ON")
+                    && matches!(kw.get(2).map(|s| s.as_str()), Some("VIEW" | "COLUMN"))
+            });
+            if all_comment_stmts {
+                muts.clear();
+                // Deduplicate by target `(canonical_view_key, Option<canonical_col_key>)`, keeping last write
+                let mut seen_idx: HashMap<(String, Option<String>), usize> = HashMap::new();
+                for sub in &sub_stmts {
+                    if let Some(target_name) = parse_comment_on_view_target(sub, &current_db) {
+                        let matched = after.get_key_value(&target_name).or_else(|| {
+                            after
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&target_name))
+                        });
+                        if let Some((actual_name, after_v)) = matched {
+                            let ckey = canonical_view_key(actual_name);
+                            let m = CatalogMutation::UpdateViewComment {
+                                view_name: actual_name.clone(),
+                                comment: after_v.view_comment.clone(),
+                                expected_base_rev: Some(
+                                    local_revs.get(&ckey).copied().unwrap_or(0),
+                                ),
+                            };
+                            let dedup_key = (ckey, None);
+                            if let Some(&pos) = seen_idx.get(&dedup_key) {
+                                muts[pos] = m;
+                            } else {
+                                seen_idx.insert(dedup_key, muts.len());
+                                muts.push(m);
                             }
-                        } else if let Some((target_view, target_col)) =
-                            parse_comment_on_column_target(sub, &current_db)
-                        {
-                            let matched = after.get_key_value(&target_view).or_else(|| {
-                                after
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(&target_view))
-                            });
-                            if let Some((actual_name, after_v)) = matched {
-                                let (actual_col, col_comment) = match after_v
-                                    .column_comments
-                                    .iter()
-                                    .find(|(c, _)| c.eq_ignore_ascii_case(&target_col))
-                                {
-                                    Some((c, v)) => (c.clone(), Some(v.clone())),
-                                    None => {
-                                        let resolved = resolve_live_view_column_name(
-                                            &conn,
-                                            actual_name,
-                                            &target_col,
-                                        )
-                                        .unwrap_or(target_col);
-                                        (resolved, None)
-                                    }
-                                };
-                                muts.push(CatalogMutation::UpsertColumnComment {
-                                    view_name: actual_name.clone(),
-                                    column_name: actual_col,
-                                    comment: col_comment,
-                                    expected_base_rev: Some(
-                                        local_revs
-                                            .get(&canonical_view_key(actual_name))
-                                            .copied()
-                                            .unwrap_or(0),
-                                    ),
-                                });
+                        }
+                    } else if let Some((target_view, target_col)) =
+                        parse_comment_on_column_target(sub, &current_db)
+                    {
+                        let matched = after.get_key_value(&target_view).or_else(|| {
+                            after
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(&target_view))
+                        });
+                        if let Some((actual_name, after_v)) = matched {
+                            let ckey = canonical_view_key(actual_name);
+                            let (actual_col, col_comment) = match after_v
+                                .column_comments
+                                .iter()
+                                .find(|(c, _)| c.eq_ignore_ascii_case(&target_col))
+                            {
+                                Some((c, v)) => (c.clone(), Some(v.clone())),
+                                None => {
+                                    let resolved = resolve_live_view_column_name(
+                                        &conn,
+                                        actual_name,
+                                        &target_col,
+                                    )
+                                    .unwrap_or(target_col);
+                                    (resolved, None)
+                                }
+                            };
+                            let col_ckey = canonical_view_key(&actual_col);
+                            let m = CatalogMutation::UpsertColumnComment {
+                                view_name: actual_name.clone(),
+                                column_name: actual_col,
+                                comment: col_comment,
+                                expected_base_rev: Some(
+                                    local_revs.get(&ckey).copied().unwrap_or(0),
+                                ),
+                            };
+                            let dedup_key = (ckey, Some(col_ckey));
+                            if let Some(&pos) = seen_idx.get(&dedup_key) {
+                                muts[pos] = m;
+                            } else {
+                                seen_idx.insert(dedup_key, muts.len());
+                                muts.push(m);
                             }
                         }
                     }
-                } else {
+                }
+            }
+
+            // Empty-diff fallbacks for DROP VIEW / CREATE OR REPLACE VIEW in managed current_db.'main'
+            if muts.is_empty() && !all_comment_stmts {
                 match parse_drop_view_target_checked(&sql_owned, &current_db) {
                     DropParseResult::ManagedMain(dropped_name) => {
                         muts.push(CatalogMutation::DeleteView {
@@ -651,68 +678,8 @@ async fn execute_catalog_ddl_locked(
                                     });
                                 }
                             }
-                        } else if let Some(target_name) =
-                            parse_comment_on_view_target(&sql_owned, &current_db)
-                        {
-                            let matched = after.get_key_value(&target_name).or_else(|| {
-                                after
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(&target_name))
-                            });
-                            if let Some((actual_name, after_v)) = matched {
-                                muts.push(CatalogMutation::UpdateViewComment {
-                                    view_name: actual_name.clone(),
-                                    comment: after_v.view_comment.clone(),
-                                    expected_base_rev: Some(
-                                        local_revs
-                                            .get(&canonical_view_key(actual_name))
-                                            .copied()
-                                            .unwrap_or(0),
-                                    ),
-                                });
-                            }
-                        } else if let Some((target_view, target_col)) =
-                            parse_comment_on_column_target(&sql_owned, &current_db)
-                        {
-                            let matched = after.get_key_value(&target_view).or_else(|| {
-                                after
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case(&target_view))
-                            });
-                            if let Some((actual_name, after_v)) = matched {
-                                // FA-P1-10: Resolve actual column spelling from live DuckDB catalog /
-                                // snapshot (never emit caller's mismatched casing `x` for column `X`!).
-                                let (actual_col, col_comment) = match after_v
-                                    .column_comments
-                                    .iter()
-                                    .find(|(c, _)| c.eq_ignore_ascii_case(&target_col))
-                                {
-                                    Some((c, v)) => (c.clone(), Some(v.clone())),
-                                    None => {
-                                        let resolved = resolve_live_view_column_name(
-                                            &conn,
-                                            actual_name,
-                                            &target_col,
-                                        )
-                                        .unwrap_or(target_col);
-                                        (resolved, None)
-                                    }
-                                };
-                                muts.push(CatalogMutation::UpsertColumnComment {
-                                    view_name: actual_name.clone(),
-                                    column_name: actual_col,
-                                    comment: col_comment,
-                                    expected_base_rev: Some(
-                                        local_revs
-                                            .get(&canonical_view_key(actual_name))
-                                            .copied()
-                                            .unwrap_or(0),
-                                    ),
-                                });
-                            }
                         }
                     }
-                }
                 }
             }
 
@@ -2170,5 +2137,106 @@ mod tests {
             .collect();
         assert_eq!(renamed.len(), 1);
         assert_eq!(renamed[0].view_name, "caseren");
+    }
+
+    #[tokio::test]
+    async fn test_r4_fa_p1_09_real_flight_homogeneous_comment_batch_and_mixed_stale_target() {
+        use crate::engine::executor::{ConnTarget, Executor};
+        use crate::engine::spool::ReservedBatches;
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use crate::run_mode::RunMode;
+
+        let store = Arc::new(MemoryCatalogStore::new());
+        let mut cfg_a = EngineConfig::default();
+        cfg_a.run_mode = RunMode::MultiInstance;
+        let engine_a = Arc::new(Engine::open(cfg_a.clone()).unwrap());
+        let state_a = Arc::new(CatalogState::new());
+        let coord_a = Arc::new(CatalogCoordinator::new(
+            store.clone(),
+            engine_a.clone(),
+            state_a.clone(),
+            "pod-a".into(),
+        ));
+        let metrics_a = MetricsState::new().metrics;
+        let gate_a = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
+        let exec_a = Executor::new(engine_a.clone(), gate_a, metrics_a, Some(coord_a.clone()), None);
+
+        let engine_b = Arc::new(Engine::open(cfg_a).unwrap());
+        let state_b = Arc::new(CatalogState::new());
+        let coord_b = Arc::new(CatalogCoordinator::new(
+            store.clone(),
+            engine_b.clone(),
+            state_b.clone(),
+            "pod-b".into(),
+        ));
+        let metrics_b = MetricsState::new().metrics;
+        let gate_b = Arc::new(QueryGate::new(16, tokio_util::sync::CancellationToken::new()));
+        let exec_b = Executor::new(engine_b.clone(), gate_b, metrics_b, Some(coord_b.clone()), None);
+
+        // 1. Setup views A & B on Pod A with initial comments (`A = 甲`, `B = 旧`), sync Pod B
+        let empty_a = Arc::new(ReservedBatches::empty(engine_a.memory_budget.clone()));
+        exec_a
+            .execute_update_reserved("CREATE VIEW v_batch_a AS SELECT 1 AS c1", ConnTarget::Pooled, empty_a.clone(), "admin", None)
+            .await
+            .unwrap();
+        exec_a
+            .execute_update_reserved("CREATE VIEW v_batch_b AS SELECT 2 AS c2", ConnTarget::Pooled, empty_a.clone(), "admin", None)
+            .await
+            .unwrap();
+        exec_a
+            .execute_update_reserved(
+                "COMMENT ON VIEW v_batch_a IS '甲'; COMMENT ON VIEW v_batch_b IS '旧';",
+                ConnTarget::Pooled,
+                empty_a.clone(),
+                "admin",
+                None,
+            )
+            .await
+            .unwrap();
+        {
+            let delta = store.load_all().await.unwrap();
+            let conn_b = engine_b.open_dedicated_connection().unwrap();
+            reconcile_records(&conn_b, &delta.records, &state_b);
+        }
+
+        // 2. Pod A changes `v_batch_a` from `甲` -> `乙` (Pod B is now stale on A, fresh on B!)
+        exec_a
+            .execute_update_reserved("COMMENT ON VIEW v_batch_a IS '乙'", ConnTarget::Pooled, empty_a.clone(), "admin", None)
+            .await
+            .unwrap();
+
+        // 3. Stale Pod B submits a homogeneous COMMENT batch through real `Executor::execute_update_reserved`
+        //    restoring A -> `甲` (equal to Pod B's stale local cache!) AND changing B -> `丙`!
+        let empty_b = Arc::new(ReservedBatches::empty(engine_b.memory_budget.clone()));
+        exec_b
+            .execute_update_reserved(
+                "COMMENT ON VIEW v_batch_a IS '甲'; COMMENT ON VIEW v_batch_b IS '丙';",
+                ConnTarget::Pooled,
+                empty_b.clone(),
+                "admin",
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Authoritative store MUST reflect BOTH A='甲' AND B='丙' (never drop A's intent!)
+        let final_delta = store.load_all().await.unwrap();
+        let rec_a = final_delta.records.iter().find(|r| r.view_name == "v_batch_a").unwrap();
+        let rec_b = final_delta.records.iter().find(|r| r.view_name == "v_batch_b").unwrap();
+        assert_eq!(rec_a.view_comment.as_deref(), Some("甲"), "FA-P1-09 VIOLATED: stale target A intent dropped!");
+        assert_eq!(rec_b.view_comment.as_deref(), Some("丙"));
+
+        // Mixed multi-statement DDL (CREATE + COMMENT) MUST STILL be rejected at real Executor entry!
+        assert!(exec_b
+            .execute_update_reserved(
+                "CREATE VIEW v_mixed_no AS SELECT 1; COMMENT ON VIEW v_mixed_no IS 'no';",
+                ConnTarget::Pooled,
+                empty_b,
+                "admin",
+                None,
+            )
+            .await
+            .is_err());
     }
 }

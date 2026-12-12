@@ -410,7 +410,11 @@ pub fn reconcile_records(
         // Retrying the exact same quarantined revision (`r3 == r3`) remains allowed for self-healing.
         let cur_applied = state.get_applied_rev(&rec.view_name).unwrap_or(0);
         let cur_quarantined = state.get_quarantined_rev(&rec.view_name).unwrap_or(0);
-        if rec.revision <= cur_applied || rec.revision < cur_quarantined {
+        let needs_drop_retry = state.has_unresolved_drop_failure(&rec.view_name);
+        if !needs_drop_retry && (rec.revision <= cur_applied || rec.revision < cur_quarantined) {
+            continue;
+        }
+        if needs_drop_retry && rec.revision < cur_quarantined {
             continue;
         }
         if rec.deleted {
@@ -462,14 +466,23 @@ pub fn reconcile_records(
             .unwrap_or_else(|| "Unknown view replay error".to_string());
         let err = crate::config::sanitize_error_message(&raw_err);
         let drop_stale_sql = format!("DROP VIEW IF EXISTS main.{}", quote_ident(&rec.view_name));
-        if let Err(drop_err) = conn.execute_batch(&drop_stale_sql) {
-            report.failed_drops += 1;
-            tracing::error!(
-                view = %rec.view_name,
-                revision = rec.revision,
-                error = %crate::config::sanitize_error_message(&drop_err.to_string()),
-                "Failed to drop stale local view while quarantining broken revision"
-            );
+        match conn.execute_batch(&drop_stale_sql) {
+            Ok(()) => {
+                // Stale local definition confirmed absent -> clear any prior unresolved drop failure!
+                state.mark_drop_resolved(&rec.view_name, rec.revision);
+            }
+            Err(drop_err) => {
+                report.failed_drops += 1;
+                // FA-P1-08: Record per-object unresolved drop failure immediately revoking `/ready`
+                // across BOTH inline refresh and background sync!
+                state.mark_drop_failed(&rec.view_name, rec.revision);
+                tracing::error!(
+                    view = %rec.view_name,
+                    revision = rec.revision,
+                    error = %crate::config::sanitize_error_message(&drop_err.to_string()),
+                    "Failed to drop stale local view while quarantining broken revision"
+                );
+            }
         }
         tracing::error!(
             view = %rec.view_name,
@@ -491,6 +504,7 @@ pub fn reconcile_records(
             }
             Err(e) => {
                 report.failed_drops += 1;
+                state.mark_drop_failed(&rec.view_name, rec.revision);
                 tracing::error!(
                     view = %rec.view_name,
                     revision = rec.revision,

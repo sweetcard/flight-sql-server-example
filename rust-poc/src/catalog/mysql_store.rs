@@ -312,10 +312,10 @@ impl CatalogStore for MysqlCatalogStore {
                 FlightSqlError::CatalogStore(format!("Create column comments table failed: {e}"))
             })?;
 
-            // Inspect existing columns & index compositions strictly (FA-P1-10)
-            let existing_stats: Vec<(String, i64, String)> = conn
+            // Inspect existing columns & FULL-LENGTH index compositions strictly (FA-P1-10: SUB_PART must be NULL!)
+            let existing_stats: Vec<(String, i64, String, Option<i64>)> = conn
                 .query(
-                    "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
+                    "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART \
                      FROM information_schema.STATISTICS \
                      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'engine_catalog_views' \
                      ORDER BY INDEX_NAME, SEQ_IN_INDEX",
@@ -327,12 +327,14 @@ impl CatalogStore for MysqlCatalogStore {
             let has_idx = |name: &str| {
                 existing_stats
                     .iter()
-                    .any(|(idx, _, _)| idx.eq_ignore_ascii_case(name))
+                    .any(|(idx, _, _, _)| idx.eq_ignore_ascii_case(name))
             };
-            let uk_cols: Vec<(i64, String)> = existing_stats
+            let uk_cols: Vec<(i64, String, Option<i64>)> = existing_stats
                 .iter()
-                .filter(|(idx, _, _)| idx.eq_ignore_ascii_case("uk_views_canonical_key"))
-                .map(|(_, non_uniq, col)| (*non_uniq, col.to_ascii_lowercase()))
+                .filter(|(idx, _, _, _)| idx.eq_ignore_ascii_case("uk_views_canonical_key"))
+                .map(|(_, non_uniq, col, sub_part)| {
+                    (*non_uniq, col.to_ascii_lowercase(), *sub_part)
+                })
                 .collect();
 
             if !has_idx("idx_views_updated_at") {
@@ -369,6 +371,24 @@ impl CatalogStore for MysqlCatalogStore {
                 if let Some(prev) = seen_canonical.insert(ckey, name.clone()) {
                     return Err(FlightSqlError::CatalogStore(format!(
                         "Conflicting case-variant views in engine_catalog_views: '{prev}' vs '{name}' (DuckDB identifiers are ASCII case-insensitive)"
+                    )));
+                }
+            }
+
+            // FA-P1-10: Also scan child `engine_catalog_column_comments` keys for trailing ASCII space
+            // so pre-existing child rows cannot collide under MySQL/OceanBase PAD SPACE collation!
+            let existing_child_keys: Vec<(String, String)> = conn
+                .query("SELECT view_name, column_name FROM engine_catalog_column_comments")
+                .await
+                .map_err(|e| {
+                    FlightSqlError::CatalogStore(format!(
+                        "Scan existing column comment keys failed: {e}"
+                    ))
+                })?;
+            for (cv, cc) in &existing_child_keys {
+                if cv.ends_with(' ') || cc.ends_with(' ') {
+                    return Err(FlightSqlError::CatalogStore(format!(
+                        "Unsupported pre-existing column comment key ('{cv}', '{cc}') ends with ASCII space (conflicts with MySQL/OceanBase PAD SPACE collation)"
                     )));
                 }
             }
@@ -469,9 +489,9 @@ impl CatalogStore for MysqlCatalogStore {
                         )));
                     }
                 }
-            } else if uk_cols != vec![(0i64, "canonical_key".to_string())] {
+            } else if uk_cols != vec![(0i64, "canonical_key".to_string(), None)] {
                 return Err(FlightSqlError::CatalogStore(format!(
-                    "Existing index uk_views_canonical_key has invalid composition {uk_cols:?} (expected unique single-column (canonical_key))"
+                    "Existing index uk_views_canonical_key has invalid composition {uk_cols:?} (expected full-length unique single-column (canonical_key) with SUB_PART=NULL)"
                 )));
             }
 
@@ -965,9 +985,9 @@ impl CatalogStore for MysqlCatalogStore {
                                     {
                                         let emsg = e.to_string();
                                         if emsg.contains("1062") || emsg.contains("Duplicate entry") {
-                                            let cur_row: Option<(String, i64)> = tx
+                                            let cur_row: Option<(String, i64, i8)> = tx
                                                 .exec_first(
-                                                    "SELECT view_name, revision FROM engine_catalog_views WHERE canonical_key = ?",
+                                                    "SELECT view_name, revision, deleted FROM engine_catalog_views WHERE canonical_key = ?",
                                                     (&ckey,),
                                                 )
                                                 .await
@@ -977,14 +997,25 @@ impl CatalogStore for MysqlCatalogStore {
                                                         e2,
                                                     )
                                                 })?;
-                                            let (cur_name, cur_rev) =
-                                                cur_row.unwrap_or_else(|| (pk_name.clone(), 0));
-                                            out.push(AppliedMutationResult {
-                                                view_name: cur_name,
-                                                revision: cur_rev,
-                                                applied: false,
-                                            });
-                                            continue;
+                                            match cur_row {
+                                                Some((cur_name, cur_rev, 0))
+                                                    if crate::catalog::canonical_view_key(&cur_name) == ckey =>
+                                                {
+                                                    out.push(AppliedMutationResult {
+                                                        view_name: cur_name,
+                                                        revision: cur_rev,
+                                                        applied: false,
+                                                    });
+                                                    continue;
+                                                }
+                                                other => {
+                                                    return Err(TxAttemptError::Fatal(
+                                                        FlightSqlError::CatalogStore(format!(
+                                                            "Duplicate key on CREATE VIEW IF NOT EXISTS '{pk_name}' did not match an active canonical view (found {other:?})"
+                                                        )),
+                                                    ));
+                                                }
+                                            }
                                         }
                                         return Err(classify_precommit_err(
                                             "Insert if-not-exists view failed",
@@ -1462,11 +1493,17 @@ impl CatalogStore for MysqlCatalogStore {
                                 }
                             }
                             Some((_, _, false)) => {
+                                // FA-P1-10: Case-only `ALTER VIEW CaseRen RENAME TO caseren` MUST
+                                // migrate BOTH parent PK `view_name` AND child `engine_catalog_column_comments`
+                                // keys to exact `new_name` inside the same atomic transaction, then
+                                // verify stored spelling, child count, and revision!
                                 tx.exec_drop(
                                     "UPDATE engine_catalog_views \
-                                     SET view_sql = ?, view_comment = ?, depends_on_json = ?, deleted = 0, revision = ?, updated_by = ? \
+                                     SET view_name = ?, canonical_key = ?, view_sql = ?, view_comment = ?, depends_on_json = ?, deleted = 0, revision = ?, updated_by = ? \
                                      WHERE view_name = ? AND deleted = 0",
                                     (
+                                        new_name,
+                                        &old_ckey,
                                         new_view_sql,
                                         auth_comment.as_deref(),
                                         &auth_deps_json,
@@ -1477,9 +1514,59 @@ impl CatalogStore for MysqlCatalogStore {
                                 )
                                 .await
                                 .map_err(|e| classify_precommit_err("Case-only rename update failed", e))?;
-                                state_map.insert(old_ckey, (old_pk.clone(), rev_new, false));
+
+                                if old_pk != *new_name {
+                                    // Clear any stray orphan rows under `new_name` and migrate all column comments atomically
+                                    tx.exec_drop(
+                                        "DELETE FROM engine_catalog_column_comments WHERE view_name = ?",
+                                        (new_name,),
+                                    )
+                                    .await
+                                    .map_err(|e| classify_precommit_err("Clear orphan target col comments failed", e))?;
+                                    tx.exec_drop(
+                                        "UPDATE engine_catalog_column_comments \
+                                         SET view_name = ?, revision = ? \
+                                         WHERE view_name = ?",
+                                        (new_name, rev_new, &old_pk),
+                                    )
+                                    .await
+                                    .map_err(|e| classify_precommit_err("Migrate case-only rename col comments failed", e))?;
+                                }
+
+                                let stored_row: Option<(String, i64)> = tx
+                                    .exec_first(
+                                        "SELECT view_name, revision FROM engine_catalog_views WHERE canonical_key = ? AND deleted = 0",
+                                        (&old_ckey,),
+                                    )
+                                    .await
+                                    .map_err(|e| classify_precommit_err("Verify case-only rename parent failed", e))?;
+                                if stored_row.as_ref() != Some(&(new_name.clone(), rev_new)) {
+                                    return Err(TxAttemptError::Fatal(
+                                        FlightSqlError::CatalogStore(format!(
+                                            "Case-only rename parent verification failed: expected ({new_name:?}, {rev_new}), stored {stored_row:?}"
+                                        )),
+                                    ));
+                                }
+                                let stored_child_cnt: i64 = tx
+                                    .exec_first(
+                                        "SELECT COUNT(*) FROM engine_catalog_column_comments WHERE view_name = ? AND comment_text IS NOT NULL",
+                                        (new_name,),
+                                    )
+                                    .await
+                                    .map_err(|e| classify_precommit_err("Verify case-only rename child comments failed", e))?
+                                    .unwrap_or(0);
+                                if stored_child_cnt != auth_col_comments.len() as i64 {
+                                    return Err(TxAttemptError::Fatal(
+                                        FlightSqlError::CatalogStore(format!(
+                                            "Case-only rename child comment count mismatch for '{new_name}': expected {}, found {stored_child_cnt}",
+                                            auth_col_comments.len()
+                                        )),
+                                    ));
+                                }
+
+                                state_map.insert(old_ckey, (new_name.clone(), rev_new, false));
                                 out.push(AppliedMutationResult {
-                                    view_name: old_pk,
+                                    view_name: new_name.clone(),
                                     revision: rev_new,
                                     applied: true,
                                 });

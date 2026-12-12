@@ -399,14 +399,37 @@ fn redact_uri_userinfo(input: &str) -> String {
 }
 
 /// Redact the ENTIRE query string (`?...`) of any `scheme://...` URI (FA-P1-12) so unknown
-/// signing/auth parameters (`?sig=`, `?token2=`, `?X-Custom-Auth=`, etc.) can NEVER leak,
-/// plus fallback scrubbing of standalone `?key=val` / `&key=val` fragments.
+/// signing/auth parameters (`?sig=`, `?parts=a,b&custom=CANARY`, etc.) can NEVER leak,
+/// respecting outer quote delimiters (so commas/semicolons/parens inside query values NEVER stop
+/// redaction prematurely!) plus fallback scrubbing of standalone `?key=val` / `&key=val` fragments.
 fn redact_query_secrets(input: &str) -> String {
     let mut out = input.to_string();
     let mut search = 0usize;
     while search < out.len() {
         let Some(rel) = out[search..].find("://") else {
             break;
+        };
+        let scheme_start = {
+            let mut s = search + rel;
+            let bytes = out.as_bytes();
+            while s > 0
+                && (bytes[s - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[s - 1], b'+' | b'-' | b'.'))
+            {
+                s -= 1;
+            }
+            s
+        };
+        let opening_quote: Option<char> = if scheme_start > 0 {
+            let prev = out.as_bytes()[scheme_start - 1];
+            match prev {
+                b'\'' => Some('\''),
+                b'"' => Some('"'),
+                b'`' => Some('`'),
+                _ => None,
+            }
+        } else {
+            None
         };
         let after_scheme = search + rel + 3;
         let rest = &out[after_scheme..];
@@ -416,7 +439,11 @@ fn redact_query_secrets(input: &str) -> String {
             if ch == '?' && q_pos.is_none() {
                 q_pos = Some(idx);
             }
-            if matches!(ch, '#' | '\'' | '"' | ')' | ']' | ',' | ';') || ch.is_whitespace() {
+            let stop = match opening_quote {
+                Some(q) => ch == q || matches!(ch, '\r' | '\n'),
+                None => ch.is_whitespace() || matches!(ch, '#' | '\'' | '"' | '`' | '<' | '>'),
+            };
+            if stop {
                 uri_end = idx;
                 break;
             }
@@ -775,7 +802,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("init_sql_commands_file", &self.init_sql_commands_file)
             .field("run_mode", &self.run_mode)
             .field("catalog_mysql_url", &if self.catalog_mysql_url.is_empty() { "" } else { "[REDACTED]" })
-            .field("s3_endpoint", &sanitize_error_message(&self.s3_endpoint))
+            .field("s3_endpoint", &if self.s3_endpoint.is_empty() { "" } else { "[REDACTED]" })
             .field("s3_access_key", &if self.s3_access_key.is_empty() { "" } else { "[REDACTED]" })
             .field("s3_secret_key", &if self.s3_secret_key.is_empty() { "" } else { "[REDACTED]" })
             .field("readonly", &self.readonly)
@@ -803,13 +830,23 @@ impl ServerConfig {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
 
-        if !self.self_test && self.password.trim().is_empty() {
+        // FA-P1-13: Count ONLY non-whitespace, non-control Unicode characters' UTF-8 bytes so
+        // ASCII spaces, full-width spaces (U+3000), NBSP (U+00A0), and control chars NEVER inflate
+        // password or HMAC secret key strength!
+        let non_ws_bytes = |s: &str| -> usize {
+            s.chars()
+                .filter(|c| !c.is_whitespace() && !c.is_control())
+                .map(|c| c.len_utf8())
+                .sum()
+        };
+
+        if !self.self_test && non_ws_bytes(&self.password) == 0 {
             errors.push("FLIGHT_PASSWORD is required and must not be blank".to_string());
         }
 
         // FA-P1-13: Enforce strict dual-role credential separation when ADMIN_PASSWORD is configured
         if !self.admin_password.is_empty() {
-            if self.admin_password.trim().is_empty() {
+            if non_ws_bytes(&self.admin_password) == 0 {
                 errors.push("ADMIN_PASSWORD must not be whitespace-only".to_string());
             } else if self.admin_password == self.password {
                 errors.push(
@@ -826,7 +863,6 @@ impl ServerConfig {
             );
         }
 
-        let non_ws_bytes = |s: &str| s.bytes().filter(|b| !b.is_ascii_whitespace()).count();
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1201,16 +1237,25 @@ mod tests {
         }
         assert!(clean.contains("minio.local:9000/b/f.parquet"));
 
-        let sql_with_uri = "SELECT * FROM read_parquet('https://u:SQL_URI_PW@h:9000/a.parquet?sig=SQL_SIG_999')";
+        let sql_with_uri = "SELECT * FROM read_parquet('https://u:SQL_URI_PW@h:9000/a.parquet?parts=a,b;c=d&custom=CANARY_999&sig=SQL_SIG_999')";
         let clean_sql = redact_sql(sql_with_uri);
         assert!(!clean_sql.contains("SQL_URI_PW"));
         assert!(!clean_sql.contains("SQL_SIG_999"));
+        assert!(!clean_sql.contains("CANARY_999"));
 
-        // S3_ENDPOINT with embedded userinfo rejected by validate() AND redacted in Debug
+        // Unquoted error text with commas/semicolons in query string MUST also redact trailing CANARY!
+        let unquoted_err = "IO Error: GET https://example.invalid/p?parts=a,b;c=d&custom=UNQUOTED_CANARY_888 failed";
+        let clean_unq = sanitize_error_message(unquoted_err);
+        assert!(!clean_unq.contains("UNQUOTED_CANARY_888"), "Leaked trailing query param: {clean_unq}");
+        assert!(clean_unq.contains("example.invalid/p?***REDACTED***"));
+
+        // S3_ENDPOINT with embedded userinfo rejected by validate() AND even scheme-less endpoint hidden in Debug!
         let mut cfg_s3 = default_config();
         cfg_s3.s3_endpoint = "http://ak:S3_EP_SECRET@minio:9000".into();
         assert!(cfg_s3.validate().is_err());
         assert!(!format!("{cfg_s3:?}").contains("S3_EP_SECRET"));
+        cfg_s3.s3_endpoint = "minio-internal-secret-host:9000".into();
+        assert!(!format!("{cfg_s3:?}").contains("minio-internal-secret-host"));
 
         // EngineConfig Debug must hide init_sql
         let mut eng_cfg = crate::engine::EngineConfig::default();
@@ -1277,7 +1322,36 @@ mod tests {
         cfg.secret_key_previous = cfg.secret_key.clone();
         assert!(cfg.validate().is_err());
 
+        // FA-P1-13: Unicode whitespace (U+3000 full-width space = 3 UTF-8 bytes, U+00A0 NBSP)
+        // MUST NEVER count toward primary or previous key strength or password non-emptiness!
+        cfg.secret_key = "\u{3000}".repeat(12); // 36 UTF-8 bytes of Unicode whitespace -> REJECT!
+        assert!(cfg.validate().is_err());
+        cfg.secret_key = format!("a{}b", "\u{00A0}".repeat(20));
+        assert!(cfg.validate().is_err());
+        cfg.secret_key = "a".repeat(31); // exact lower boundary -> REJECT in multi-instance!
+        assert!(cfg.validate().is_err());
+        cfg.secret_key = "a".repeat(32);
+
+        cfg.secret_key_previous = "\u{3000}".repeat(12);
+        assert!(cfg.validate().is_err());
+        cfg.secret_key_previous = format!("x{}y", "\u{00A0}".repeat(20));
+        assert!(cfg.validate().is_err());
+        cfg.secret_key_previous = "b".repeat(31);
+        assert!(cfg.validate().is_err());
+
         cfg.secret_key_previous = "b".repeat(32);
         assert!(cfg.validate().is_ok());
+
+        // Standalone 15 vs 16 non-whitespace boundary + Unicode whitespace password rejection
+        let mut scfg = default_config();
+        scfg.password = "\u{3000}\u{00A0}".into();
+        assert!(scfg.validate().is_err());
+        scfg.password = "valid_pw".into();
+        scfg.secret_key = "\u{3000}".repeat(8);
+        assert!(scfg.validate().is_err());
+        scfg.secret_key = "k".repeat(15);
+        assert!(scfg.validate().is_err());
+        scfg.secret_key = "k".repeat(16);
+        assert!(scfg.validate().is_ok());
     }
 }

@@ -2,18 +2,45 @@ use arrow::array::*;
 use arrow_schema::{DataType, TimeUnit};
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DV};
 
+/// Conservative estimate of memory footprint when an Arrow parameter `RecordBatch` is stored and
+/// expanded row-by-row into DuckDB bind values (FA-P1-04). Accounts for both Arrow array buffers
+/// AND per-row / per-cell Rust allocation overhead so compact boolean/null/dictionary columns
+/// cannot amplify past the global memory budget.
+pub fn estimate_expanded_param_bytes(batch: &RecordBatch) -> usize {
+    let arrow_bytes = batch.get_array_memory_size().max(64);
+    let rows = batch.num_rows();
+    let cols = batch.num_columns();
+    let cell_overhead = rows
+        .saturating_mul(cols)
+        .saturating_mul(std::mem::size_of::<DV>().max(32))
+        .saturating_add(rows.saturating_mul(24));
+    arrow_bytes.saturating_add(cell_overhead)
+}
+
+/// Total logical row count across parameter batches.
+pub fn count_param_rows(params: &[RecordBatch]) -> usize {
+    params.iter().map(|b| b.num_rows()).sum()
+}
+
+/// Extract a single parameter row directly from a `RecordBatch` without expanding the entire
+/// batch slice into a cloned `Vec<Vec<DV>>` (FA-P1-04).
+pub fn extract_param_row(batch: &RecordBatch, row_idx: usize) -> Result<Vec<DV>, String> {
+    let mut row = Vec::with_capacity(batch.num_columns());
+    for col_idx in 0..batch.num_columns() {
+        let col = batch.column(col_idx);
+        row.push(extract_cell_value(col.as_ref(), row_idx)?);
+    }
+    Ok(row)
+}
+
 /// Convert all rows across all Arrow `RecordBatch`es into DuckDB `Value` parameter rows.
 /// Fixes the P1 defect where only row 0 of batch 0 was bound (batch inserts / multi-row prepared updates).
+#[allow(dead_code)]
 pub fn arrow_params_to_duckdb_rows(params: &[RecordBatch]) -> Result<Vec<Vec<DV>>, String> {
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(count_param_rows(params));
     for batch in params {
         for row_idx in 0..batch.num_rows() {
-            let mut row = Vec::with_capacity(batch.num_columns());
-            for col_idx in 0..batch.num_columns() {
-                let col = batch.column(col_idx);
-                row.push(extract_cell_value(col.as_ref(), row_idx)?);
-            }
-            rows.push(row);
+            rows.push(extract_param_row(batch, row_idx)?);
         }
     }
     Ok(rows)

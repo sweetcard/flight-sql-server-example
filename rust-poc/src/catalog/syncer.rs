@@ -29,6 +29,8 @@ pub struct CatalogSyncer {
     engine: Arc<Engine>,
     state: Arc<CatalogState>,
     metrics: ServerMetrics,
+    /// Optional list of critical view names that MUST be present and non-broken before `/ready=true` (FA-P1-08).
+    critical_views: Vec<String>,
     /// SingleFlight mutex ensuring only one sync executes at a time and propagating outcome to coalesced waiters.
     sync_lock: Arc<Mutex<SyncFlightState>>,
 }
@@ -45,11 +47,17 @@ impl CatalogSyncer {
             engine,
             state,
             metrics,
+            critical_views: Vec::new(),
             sync_lock: Arc::new(Mutex::new(SyncFlightState {
                 last_started: None,
                 last_error: None,
             })),
         }
+    }
+
+    pub fn with_critical_views(mut self, critical_views: Vec<String>) -> Self {
+        self.critical_views = critical_views;
+        self
     }
 
     /// Blocking startup full sync: ensures schema, loads full snapshot (active + tombstones, P1-23),
@@ -66,26 +74,28 @@ impl CatalogSyncer {
         let engine = self.engine.clone();
         let state = self.state.clone();
         let records = delta.records;
-        let report = {
+        let active_total = records.iter().filter(|r| !r.deleted).count();
+        let critical_views = self.critical_views.clone();
+        let (report, missing_critical) = {
             let _ddl_guard = engine.ddl_mutex.lock().await;
             let engine_c = engine.clone();
             let state_c = state.clone();
             tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let conn = engine_c.open_dedicated_connection()?;
 
-                // P1-23: Clean unmanaged local views (including any non-'main' orphan views from INIT_SQL)
+                // P1-23 / FA-P1-10: Clean unmanaged local views (matching by canonical ASCII key)
                 // BEFORE reconciling authoritative views so managed views are never broken by a post-drop!
-                let auth_active: HashSet<&str> = records
+                let auth_active: HashSet<String> = records
                     .iter()
                     .filter(|r| !r.deleted)
-                    .map(|r| r.view_name.as_str())
+                    .map(|r| crate::catalog::canonical_view_key(&r.view_name))
                     .collect();
                 let mut pre_dropped = 0usize;
                 let mut pre_failed_drops = 0usize;
 
                 let local_views = snapshot_local_views(&conn)?;
                 for local_name in local_views.keys() {
-                    if !auth_active.contains(local_name.as_str()) {
+                    if !auth_active.contains(&crate::catalog::canonical_view_key(local_name)) {
                         let drop_sql = format!("DROP VIEW IF EXISTS main.{}", quote_ident(local_name));
                         match conn.execute_batch(&drop_sql) {
                             Ok(()) => pre_dropped += 1,
@@ -142,18 +152,50 @@ impl CatalogSyncer {
                 let mut rep = reconcile_records(&conn, &records, &state_c);
                 rep.dropped_views += pre_dropped;
                 rep.failed_drops += pre_failed_drops;
-                Ok(rep)
+
+                // FA-P1-08: Verify every configured critical view is actually present & non-quarantined!
+                let mut missing_crit = Vec::new();
+                if !critical_views.is_empty() {
+                    let post_local = snapshot_local_views(&conn)?;
+                    let post_keys: HashSet<String> = post_local
+                        .keys()
+                        .map(|k| crate::catalog::canonical_view_key(k))
+                        .collect();
+                    for cv in &critical_views {
+                        let ckey = crate::catalog::canonical_view_key(cv);
+                        if state_c.is_broken(cv) || !post_keys.contains(&ckey) {
+                            missing_crit.push(cv.clone());
+                        }
+                    }
+                }
+                Ok((rep, missing_crit))
             })
             .await
             .map_err(|e| FlightSqlError::Internal(format!("Initial sync join error: {e}")))?
             .map_err(FlightSqlError::Internal)?
         };
 
-        // P0-04: Do NOT mark initial_sync_done / ready if any authoritative drop failed!
+        // P0-04 / FA-P1-08: Refuse readiness on failed drops, total active-view replay failure, or critical-view failure!
         if report.failed_drops > 0 {
             let err_msg = format!(
                 "Initial catalog sync had {} failed view drop(s); refusing readiness",
                 report.failed_drops
+            );
+            flight.last_error = Some(err_msg.clone());
+            return Err(FlightSqlError::Internal(err_msg));
+        }
+        if active_total > 0 && report.applied_views == 0 && report.broken_views > 0 {
+            let err_msg = format!(
+                "Initial catalog sync failed ALL {} active view(s) ({} quarantined); refusing readiness",
+                active_total, report.broken_views
+            );
+            flight.last_error = Some(err_msg.clone());
+            return Err(FlightSqlError::Internal(err_msg));
+        }
+        if !missing_critical.is_empty() {
+            let err_msg = format!(
+                "Initial catalog sync missing/quarantined critical view(s) {:?}; refusing readiness",
+                missing_critical
             );
             flight.last_error = Some(err_msg.clone());
             return Err(FlightSqlError::Internal(err_msg));
@@ -438,7 +480,8 @@ mod tests {
         let state = Arc::new(CatalogState::new());
         let syncer = CatalogSyncer::new(store.clone(), engine.clone(), state.clone(), MetricsState::new().metrics);
 
-        // Broken view referencing not-yet-created `v_dep` is quarantined at rev=1
+        // Broken view referencing not-yet-created `v_dep` is quarantined at rev=1;
+        // because 100% of active views failed, initial_sync refuses readiness (FA-P1-08) while quarantining `v_child`.
         store.insert_raw_record(ViewRecord {
             view_name: "v_child".into(),
             view_sql: "CREATE VIEW v_child AS SELECT * FROM v_dep".into(),
@@ -448,7 +491,10 @@ mod tests {
             deleted: false,
             revision: 1,
         });
-        syncer.initial_sync().await.unwrap();
+        assert!(
+            syncer.initial_sync().await.is_err(),
+            "FA-P1-08: initial_sync must refuse readiness when all active views fail"
+        );
         assert!(state.broken_views.contains_key("v_child"));
         assert!(!state.applied_view_revs.contains_key("v_child"));
 
@@ -572,5 +618,98 @@ mod tests {
             .query_row("SELECT ver FROM v_sync_race", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, 2, "Local DuckDB must hold R2 (ver=2) without R1 overwrite!");
+    }
+
+    #[tokio::test]
+    async fn test_fa_p1_08_quarantined_view_drops_stale_d1_atomic_comments_and_critical_views() {
+        let store = Arc::new(MemoryCatalogStore::new());
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state = Arc::new(CatalogState::new());
+
+        // Pre-populate stale local D1 (simulating INIT_SQL or previous definition)
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch("CREATE VIEW v_stale AS SELECT 1 AS old_val;")
+                .unwrap();
+        }
+
+        // Authoritative store has healthy `v_ok`, broken D2 for `v_stale`, and a view whose column comment fails
+        store.insert_raw_record(ViewRecord {
+            view_name: "v_ok".into(),
+            view_sql: "CREATE VIEW v_ok AS SELECT 10 AS a".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 1,
+        });
+        store.insert_raw_record(ViewRecord {
+            view_name: "v_stale".into(),
+            view_sql: "CREATE VIEW v_stale AS SELECT x FROM missing_upstream_tbl".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec!["missing_upstream_tbl".into()],
+            deleted: false,
+            revision: 2,
+        });
+        let mut bad_col_comments = BTreeMap::new();
+        bad_col_comments.insert("nonexistent_col".to_string(), "should_rollback".to_string());
+        store.insert_raw_record(ViewRecord {
+            view_name: "v_half_comment".into(),
+            view_sql: "CREATE VIEW v_half_comment AS SELECT 7 AS a".into(),
+            view_comment: Some("v_comment".into()),
+            column_comments: bad_col_comments,
+            depends_on: vec![],
+            deleted: false,
+            revision: 3,
+        });
+
+        // 1. With `v_stale` configured as a critical view, initial_sync MUST refuse readiness!
+        let strict_syncer = CatalogSyncer::new(
+            store.clone(),
+            engine.clone(),
+            state.clone(),
+            MetricsState::new().metrics,
+        )
+        .with_critical_views(vec!["v_stale".into()]);
+        assert!(
+            strict_syncer.initial_sync().await.is_err(),
+            "FA-P1-08 VIOLATED: initial_sync passed despite quarantined critical view!"
+        );
+
+        // 2. Stale local D1 for `v_stale` MUST have been DROPPED (never served!) AND `v_half_comment`
+        //    MUST have rolled back atomically so no half-updated view exists locally!
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            assert!(
+                conn.query_row("SELECT * FROM v_stale", [], |r| r.get::<_, i32>(0))
+                    .is_err(),
+                "FA-P1-08 VIOLATED: stale local D1 remained queryable after D2 quarantine!"
+            );
+            assert!(
+                conn.query_row("SELECT * FROM v_half_comment", [], |r| r.get::<_, i32>(0))
+                    .is_err(),
+                "FA-P1-08 VIOLATED: view whose column comment failed was left behind half-updated!"
+            );
+            let ok_v: i32 = conn
+                .query_row("SELECT a FROM v_ok", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ok_v, 10);
+        }
+
+        // 3. Restore upstream dependency for `v_stale` -> critical view recovers & initial_sync succeeds!
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE missing_upstream_tbl (x INT); INSERT INTO missing_upstream_tbl VALUES (99);",
+            )
+            .unwrap();
+        }
+        strict_syncer.initial_sync().await.unwrap();
+        let conn = engine.open_dedicated_connection().unwrap();
+        let recovered: i32 = conn
+            .query_row("SELECT x FROM v_stale", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(recovered, 99);
     }
 }

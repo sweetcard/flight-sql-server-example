@@ -236,6 +236,12 @@ pub trait CatalogStore: Send + Sync {
     }
 }
 
+/// Canonical DuckDB identifier key (ASCII case-insensitive, matching DuckDB `StringUtil::CIEquals`, FA-P1-10).
+/// Used uniformly across `CatalogState`, `CatalogStore`, `CatalogCoordinator`, and `reconciler`.
+pub fn canonical_view_key(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
 /// Runtime observability, local confirmation watermarks, and quarantine state for catalog sync.
 pub struct CatalogState {
     pub applied_revision: AtomicI64,
@@ -279,25 +285,37 @@ impl CatalogState {
 
     /// Record that `view_name` at `rev` has been CONFIRMED applied (or dropped) locally in DuckDB.
     pub fn confirm_applied(&self, view_name: &str, rev: i64) {
+        let key = canonical_view_key(view_name);
         self.applied_view_revs
-            .entry(view_name.to_string())
+            .entry(key.clone())
             .and_modify(|cur| {
                 if rev > *cur {
                     *cur = rev;
                 }
             })
             .or_insert(rev);
-        self.broken_views.remove(view_name);
-        self.quarantined_view_revs.remove(view_name);
+        self.broken_views.remove(&key);
+        self.quarantined_view_revs.remove(&key);
     }
 
     /// Record a quarantined (broken) view WITHOUT confirming it in `applied_view_revs`.
     pub fn mark_quarantined(&self, view_name: &str, rev: i64, err: String) {
-        self.broken_views.insert(view_name.to_string(), err);
-        self.quarantined_view_revs
-            .insert(view_name.to_string(), rev);
+        let key = canonical_view_key(view_name);
+        self.broken_views.insert(key.clone(), err);
+        self.quarantined_view_revs.insert(key, rev);
         self.last_quarantine_retry_epoch
             .store(now_epoch_secs(), Ordering::Relaxed);
+    }
+
+    pub fn is_broken(&self, view_name: &str) -> bool {
+        self.broken_views.contains_key(&canonical_view_key(view_name))
+    }
+
+    #[allow(dead_code)]
+    pub fn get_applied_rev(&self, view_name: &str) -> Option<i64> {
+        self.applied_view_revs
+            .get(&canonical_view_key(view_name))
+            .map(|e| *e.value())
     }
 
     /// Return confirmed local revisions per view. When `include_quarantined` is false,

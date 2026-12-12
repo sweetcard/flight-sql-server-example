@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::run_mode::RunMode;
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Clone)]
 #[command(name = "flight_sql_server", version, about = "Arrow Flight SQL Server (Rust / DuckDB 2.0 LTS)")]
 pub struct ServerConfig {
     #[arg(short = 'B', long, default_value = "duckdb")]
@@ -21,10 +21,10 @@ pub struct ServerConfig {
     #[arg(short = 'U', long, env = "FLIGHT_USERNAME", default_value = "flight_username")]
     pub username: String,
 
-    #[arg(short = 'P', long, env = "FLIGHT_PASSWORD", default_value = "")]
+    #[arg(short = 'P', long, env = "FLIGHT_PASSWORD", default_value = "", hide_env_values = true)]
     pub password: String,
 
-    #[arg(short = 'S', long, env = "SECRET_KEY", default_value = "")]
+    #[arg(short = 'S', long, env = "SECRET_KEY", default_value = "", hide_env_values = true)]
     pub secret_key: String,
 
     /// TLS cert and key file paths (2 values: cert.pem key.pem)
@@ -34,7 +34,7 @@ pub struct ServerConfig {
     #[arg(short = 'M', long)]
     pub mtls_ca_cert_filename: Option<PathBuf>,
 
-    #[arg(short = 'I', long, env = "INIT_SQL_COMMANDS", default_value = "")]
+    #[arg(short = 'I', long, env = "INIT_SQL_COMMANDS", default_value = "", hide_env_values = true)]
     pub init_sql_commands: String,
 
     #[arg(short = 'F', long, env = "INIT_SQL_COMMANDS_FILE", default_value = "")]
@@ -113,12 +113,32 @@ pub struct ServerConfig {
     pub log_format: String,
 
     /// Separate admin password for elevated DDL/COPY/SECRET privileges (optional).
-    #[arg(long, env = "ADMIN_PASSWORD", default_value = "")]
+    #[arg(long, env = "ADMIN_PASSWORD", default_value = "", hide_env_values = true)]
     pub admin_password: String,
 
     /// Previous secret key for zero-downtime key rotation.
-    #[arg(long, env = "SECRET_KEY_PREVIOUS", default_value = "")]
+    #[arg(long, env = "SECRET_KEY_PREVIOUS", default_value = "", hide_env_values = true)]
     pub secret_key_previous: String,
+
+    /// Optional Unix epoch timestamp (seconds) after which SECRET_KEY_PREVIOUS is automatically revoked (0 = no expiry).
+    #[arg(long, env = "SECRET_KEY_PREVIOUS_EXPIRES_AT", default_value = "0")]
+    pub secret_key_previous_expires_at: u64,
+
+    /// Default timeout (seconds) for Prepare operations (guards slow external metadata binds even if QUERY_TIMEOUT=0).
+    #[arg(long, env = "PREPARE_TIMEOUT_SECS", default_value = "30")]
+    pub prepare_timeout_secs: u64,
+
+    /// Default timeout (seconds) for Flight SQL metadata RPCs such as GetTables(include_schema=true).
+    #[arg(long, env = "METADATA_TIMEOUT_SECS", default_value = "60")]
+    pub metadata_timeout_secs: u64,
+
+    /// Comma-separated list of critical view names that MUST succeed during initial_sync before /ready=true.
+    #[arg(long, env = "CRITICAL_VIEWS", default_value = "")]
+    pub critical_views: String,
+
+    /// Global in-flight parameter + output memory budget in bytes (default 256 MiB).
+    #[arg(long, env = "MAX_EXEC_MEMORY_BYTES", default_value = "268435456")]
+    pub max_exec_memory_bytes: usize,
 
     /// JWT token TTL in seconds (default 86400s / 24h; must exceed JDBC/Druid phyTimeoutMillis, e.g. 4h).
     #[arg(long, env = "JWT_TTL_SECS", default_value = "86400")]
@@ -134,7 +154,7 @@ pub struct ServerConfig {
 
     /// OceanBase / MySQL connection URL for multi-instance CatalogStore.
     /// Format: mysql://user:pass@host:port/database
-    #[arg(long, env = "CATALOG_MYSQL_URL", default_value = "")]
+    #[arg(long, env = "CATALOG_MYSQL_URL", default_value = "", hide_env_values = true)]
     pub catalog_mysql_url: String,
 
     /// Catalog sync poll interval in milliseconds (default 1000ms).
@@ -149,10 +169,10 @@ pub struct ServerConfig {
     #[arg(long, env = "S3_ENDPOINT", default_value = "")]
     pub s3_endpoint: String,
 
-    #[arg(long, env = "S3_ACCESS_KEY", default_value = "")]
+    #[arg(long, env = "S3_ACCESS_KEY", default_value = "", hide_env_values = true)]
     pub s3_access_key: String,
 
-    #[arg(long, env = "S3_SECRET_KEY", default_value = "")]
+    #[arg(long, env = "S3_SECRET_KEY", default_value = "", hide_env_values = true)]
     pub s3_secret_key: String,
 
     #[arg(long, env = "S3_REGION", default_value = "us-east-1")]
@@ -283,6 +303,128 @@ pub fn expand_env_vars(input: &str) -> String {
     }
 
     result
+}
+
+/// Sanitize error messages & diagnostics before logging or returning over gRPC (FA-P1-12).
+/// Scrubs SQL secrets, URI userinfo (`scheme://user:pass@host`), presigned URL query params,
+/// and HTTP `Bearer`/`Basic` auth tokens.
+pub fn sanitize_error_message(msg: &str) -> String {
+    let step1 = redact_sql(msg);
+    let step2 = redact_uri_userinfo(&step1);
+    let step3 = redact_query_secrets(&step2);
+    redact_auth_headers(&step3)
+}
+
+fn redact_uri_userinfo(input: &str) -> String {
+    let mut out = input.to_string();
+    let mut search = 0usize;
+    while search < out.len() {
+        let Some(rel) = out[search..].find("://") else {
+            break;
+        };
+        let after_scheme = search + rel + 3;
+        // Scan up to first delimiter (`/` `?` `#` whitespace quote) for an `@` userinfo marker
+        let rest = &out[after_scheme..];
+        let mut delim = rest.len();
+        let mut at_pos = None;
+        for (idx, ch) in rest.char_indices() {
+            if ch == '@' {
+                at_pos = Some(idx);
+                break;
+            }
+            if matches!(ch, '/' | '?' | '#' | '\'' | '"' | ')' | ']' | ',') || ch.is_whitespace() {
+                delim = idx;
+                break;
+            }
+        }
+        if let Some(at) = at_pos {
+            if at < delim {
+                let abs_end = after_scheme + at;
+                out.replace_range(after_scheme..abs_end, "***REDACTED***");
+                search = after_scheme + "***REDACTED***".len() + 1;
+                continue;
+            }
+        }
+        search = after_scheme;
+    }
+    out
+}
+
+fn redact_query_secrets(input: &str) -> String {
+    const SENSITIVE_PARAMS: &[&str] = &[
+        "X-AMZ-SIGNATURE",
+        "X-AMZ-SECURITY-TOKEN",
+        "X-AMZ-CREDENTIAL",
+        "AWSACCESSKEYID",
+        "SIGNATURE",
+        "ACCESS_TOKEN",
+        "SESSION_TOKEN",
+        "API_KEY",
+        "APIKEY",
+        "AUTH",
+        "TOKEN",
+        "PASSWORD",
+        "SECRET",
+    ];
+    let mut out = input.to_string();
+    for key in SENSITIVE_PARAMS {
+        let mut search = 0usize;
+        while search < out.len() {
+            let upper = out[search..].to_ascii_uppercase();
+            let Some(rel) = upper.find(key) else {
+                break;
+            };
+            let abs = search + rel;
+            // Must be preceded by `?` or `&`
+            let preceded_ok = abs > 0 && matches!(out.as_bytes()[abs - 1], b'?' | b'&');
+            let eq_pos = abs + key.len();
+            if preceded_ok && eq_pos < out.len() && out.as_bytes()[eq_pos] == b'=' {
+                let val_start = eq_pos + 1;
+                let mut val_end = val_start;
+                for (i, ch) in out[val_start..].char_indices() {
+                    if matches!(ch, '&' | '#' | '\'' | '"' | ')' | ' ' | '\t' | '\r' | '\n') {
+                        break;
+                    }
+                    val_end = val_start + i + ch.len_utf8();
+                }
+                if val_end > val_start && &out[val_start..val_end] != "***REDACTED***" {
+                    out.replace_range(val_start..val_end, "***REDACTED***");
+                    search = val_start + "***REDACTED***".len();
+                    continue;
+                }
+            }
+            search = eq_pos.min(out.len());
+        }
+    }
+    out
+}
+
+fn redact_auth_headers(input: &str) -> String {
+    let mut out = input.to_string();
+    for prefix in &["BEARER ", "BASIC "] {
+        let mut search = 0usize;
+        while search < out.len() {
+            let upper = out[search..].to_ascii_uppercase();
+            let Some(rel) = upper.find(prefix) else {
+                break;
+            };
+            let val_start = search + rel + prefix.len();
+            let mut val_end = val_start;
+            for (i, ch) in out[val_start..].char_indices() {
+                if ch.is_whitespace() || matches!(ch, '\'' | '"' | ',' | ';' | ')' | '}') {
+                    break;
+                }
+                val_end = val_start + i + ch.len_utf8();
+            }
+            if val_end > val_start && &out[val_start..val_end] != "***REDACTED***" {
+                out.replace_range(val_start..val_end, "***REDACTED***");
+                search = val_start + "***REDACTED***".len();
+                continue;
+            }
+            search = val_start.min(out.len());
+        }
+    }
+    out
 }
 
 /// Redact sensitive credentials from SQL for safe logging.
@@ -509,14 +651,82 @@ impl ServerConfig {
 
         Ok(Some(tls))
     }
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("backend", &self.backend)
+            .field("hostname", &self.hostname)
+            .field("port", &self.port)
+            .field("database_filename", &self.database_filename)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("admin_password", &if self.admin_password.is_empty() { "" } else { "[REDACTED]" })
+            .field("secret_key", &"[REDACTED]")
+            .field("secret_key_previous", &if self.secret_key_previous.is_empty() { "" } else { "[REDACTED]" })
+            .field("secret_key_previous_expires_at", &self.secret_key_previous_expires_at)
+            .field("init_sql_commands", &if self.init_sql_commands.is_empty() { "" } else { "[REDACTED]" })
+            .field("init_sql_commands_file", &self.init_sql_commands_file)
+            .field("run_mode", &self.run_mode)
+            .field("catalog_mysql_url", &if self.catalog_mysql_url.is_empty() { "" } else { "[REDACTED]" })
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_access_key", &if self.s3_access_key.is_empty() { "" } else { "[REDACTED]" })
+            .field("s3_secret_key", &if self.s3_secret_key.is_empty() { "" } else { "[REDACTED]" })
+            .field("readonly", &self.readonly)
+            .field("duckdb_sandbox", &self.duckdb_sandbox)
+            .field("critical_views", &self.critical_views)
+            .field("prepare_timeout_secs", &self.prepare_timeout_secs)
+            .field("metadata_timeout_secs", &self.metadata_timeout_secs)
+            .field("max_exec_memory_bytes", &self.max_exec_memory_bytes)
+            .finish()
+    }
+}
+
+impl ServerConfig {
+    pub fn critical_view_list(&self) -> Vec<String> {
+        self.critical_views
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
+    }
 
     /// Validate configuration values. Returns warnings on Ok, fatal errors on Err.
     pub fn validate(&self) -> Result<Vec<String>, Vec<String>> {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
 
-        if !self.self_test && self.password.is_empty() {
-            errors.push("FLIGHT_PASSWORD is required".to_string());
+        if !self.self_test && self.password.trim().is_empty() {
+            errors.push("FLIGHT_PASSWORD is required and must not be blank".to_string());
+        }
+
+        // FA-P1-13: Enforce strict dual-role credential separation when ADMIN_PASSWORD is configured
+        if !self.admin_password.is_empty() {
+            if self.admin_password.trim().is_empty() {
+                errors.push("ADMIN_PASSWORD must not be whitespace-only".to_string());
+            } else if self.admin_password == self.password {
+                errors.push(
+                    "ADMIN_PASSWORD must be distinct from FLIGHT_PASSWORD to maintain dual-role separation"
+                        .to_string(),
+                );
+            }
+        }
+
+        if !self.secret_key.is_empty() && self.secret_key.trim().is_empty() {
+            errors.push("SECRET_KEY must not be whitespace-only".to_string());
+        }
+
+        if !self.secret_key_previous.is_empty() {
+            if self.secret_key_previous.trim().is_empty() {
+                errors.push("SECRET_KEY_PREVIOUS must not be whitespace-only".to_string());
+            } else if !self.secret_key.is_empty() && self.secret_key_previous == self.secret_key {
+                errors.push(
+                    "SECRET_KEY_PREVIOUS must differ from SECRET_KEY during key rotation"
+                        .to_string(),
+                );
+            }
         }
 
         if self.port == self.health_port {
@@ -594,9 +804,16 @@ impl ServerConfig {
                         "CATALOG_MYSQL_URL is required when RUN_MODE is multi-instance".to_string(),
                     );
                 }
-                if self.secret_key.len() < 32 {
+                if self.secret_key.trim().len() < 32 {
                     errors.push(
-                        "SECRET_KEY must be explicitly set and >= 32 bytes in multi-instance mode"
+                        "SECRET_KEY must be explicitly set and >= 32 non-whitespace bytes in multi-instance mode"
+                            .to_string(),
+                    );
+                }
+                // FA-P1-13: Equivalent strength check for SECRET_KEY_PREVIOUS during key rotation
+                if !self.secret_key_previous.is_empty() && self.secret_key_previous.trim().len() < 32 {
+                    errors.push(
+                        "SECRET_KEY_PREVIOUS must be >= 32 non-whitespace bytes in multi-instance mode"
                             .to_string(),
                     );
                 }
@@ -612,6 +829,12 @@ impl ServerConfig {
                 if self.secret_key.is_empty() && !self.self_test {
                     warnings.push(
                         "SECRET_KEY is empty in standalone mode; an ephemeral random key will be generated"
+                            .to_string(),
+                    );
+                }
+                if !self.secret_key_previous.is_empty() && self.secret_key_previous.trim().len() < 16 {
+                    errors.push(
+                        "SECRET_KEY_PREVIOUS must be >= 16 non-whitespace bytes when configured"
                             .to_string(),
                     );
                 }
@@ -667,6 +890,11 @@ mod tests {
             log_format: "text".to_string(),
             admin_password: "".to_string(),
             secret_key_previous: "".to_string(),
+            secret_key_previous_expires_at: 0,
+            prepare_timeout_secs: 30,
+            metadata_timeout_secs: 60,
+            critical_views: "".to_string(),
+            max_exec_memory_bytes: 256 * 1024 * 1024,
             jwt_ttl_secs: 86400,
             max_connection_age_secs: 300,
             run_mode: "standalone".to_string(),
@@ -763,5 +991,92 @@ mod tests {
         assert!(sql.contains("KEY_ID 'ak''1'"));
         assert!(sql.contains("SECRET 'sk''2'"));
         assert!(sql.contains("ENDPOINT 'minio:9000'"));
+    }
+
+    #[test]
+    fn test_fa_p1_12_redacted_debug_help_and_uri_sanitization() {
+        use clap::CommandFactory;
+
+        let mut cfg = default_config();
+        cfg.password = "SENTINEL_PASS_999".into();
+        cfg.admin_password = "SENTINEL_ADMIN_888".into();
+        cfg.secret_key = "SENTINEL_SECRET_KEY_32_BYTES_XXXX".into();
+        cfg.secret_key_previous = "SENTINEL_PREV_KEY_32_BYTES_YYYYYY".into();
+        cfg.catalog_mysql_url = "mysql://root:SENTINEL_DB_PW@10.0.0.1:2881/cat".into();
+        cfg.s3_access_key = "SENTINEL_S3_AK".into();
+        cfg.s3_secret_key = "SENTINEL_S3_SK".into();
+        cfg.init_sql_commands = "CREATE SECRET s (TYPE S3, SECRET 'SENTINEL_INIT_SK')".into();
+
+        let dbg = format!("{cfg:?}");
+        for sentinel in [
+            "SENTINEL_PASS_999",
+            "SENTINEL_ADMIN_888",
+            "SENTINEL_SECRET_KEY",
+            "SENTINEL_PREV_KEY",
+            "SENTINEL_DB_PW",
+            "SENTINEL_S3_AK",
+            "SENTINEL_S3_SK",
+            "SENTINEL_INIT_SK",
+        ] {
+            assert!(!dbg.contains(sentinel), "Debug leaked sentinel {sentinel}: {dbg}");
+        }
+
+        // Verify sensitive CLI args have hide_env_values enabled
+        let cmd = ServerConfig::command();
+        for arg_id in [
+            "password",
+            "admin_password",
+            "secret_key",
+            "secret_key_previous",
+            "catalog_mysql_url",
+            "s3_access_key",
+            "s3_secret_key",
+            "init_sql_commands",
+        ] {
+            let arg = cmd.get_arguments().find(|a| a.get_id() == arg_id).unwrap();
+            assert!(
+                arg.is_hide_env_values_set(),
+                "Sensitive arg '{arg_id}' must set hide_env_values"
+            );
+        }
+
+        // Verify URI userinfo, presigned URL params, and Bearer tokens are scrubbed
+        let raw_err = "IO Error: GET https://user:URI_PW_777@minio.local:9000/b/f.parquet?X-Amz-Signature=SIG_SECRET_555&X-Amz-Security-Token=TOK_666 failed; Authorization: Bearer JWT_SECRET_444";
+        let clean = sanitize_error_message(raw_err);
+        for s in ["URI_PW_777", "SIG_SECRET_555", "TOK_666", "JWT_SECRET_444"] {
+            assert!(!clean.contains(s), "Sanitized error leaked {s}: {clean}");
+        }
+        assert!(clean.contains("minio.local:9000/b/f.parquet"));
+    }
+
+    #[test]
+    fn test_fa_p1_13_dual_role_and_previous_secret_validation() {
+        let mut cfg = default_config();
+        // Same admin & normal password rejected
+        cfg.admin_password = cfg.password.clone();
+        assert!(cfg.validate().is_err());
+
+        cfg.admin_password = "   ".into();
+        assert!(cfg.validate().is_err());
+
+        cfg.admin_password = "distinct_admin_password".into();
+        assert!(cfg.validate().is_ok());
+
+        // Multi-instance previous key requires >= 32 non-whitespace bytes & distinct from current
+        cfg.run_mode = "multi-instance".into();
+        cfg.catalog_mysql_url = "mysql://root:pw@127.0.0.1:3306/cat".into();
+        cfg.secret_key = "a".repeat(32);
+
+        cfg.secret_key_previous = "short_prev".into();
+        assert!(cfg.validate().is_err());
+
+        cfg.secret_key_previous = " ".repeat(40);
+        assert!(cfg.validate().is_err());
+
+        cfg.secret_key_previous = cfg.secret_key.clone();
+        assert!(cfg.validate().is_err());
+
+        cfg.secret_key_previous = "b".repeat(32);
+        assert!(cfg.validate().is_ok());
     }
 }

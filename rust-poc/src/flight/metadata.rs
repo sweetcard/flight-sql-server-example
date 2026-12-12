@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arrow::array::{Array, Int16Array, RecordBatch, StringArray};
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -13,10 +14,16 @@ use arrow_schema::{DataType, Field, Schema};
 use duckdb::types::Value as DV;
 use futures::{stream, TryStreamExt};
 use prost::Message;
+use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
-use crate::engine::executor::Executor;
-use crate::engine::schema::introspect_table_schema;
+use crate::config::sanitize_error_message;
+use crate::engine::executor::{
+    await_with_deadline, compute_deadline, CancelInterruptGuard, Executor,
+};
+use crate::engine::readonly_exec::{ReadOnlySnapshotCache, ReadOnlyTxnRollbackGuard};
+use crate::engine::schema::introspect_table_schema_cached;
+use crate::engine::spool::MemoryReservation;
 use crate::run_mode::RunMode;
 
 static SQL_KEYWORDS: &[&str] = &[
@@ -111,6 +118,32 @@ fn encode_batches_stream(schema: Arc<Schema>, batches: Vec<RecordBatch>) -> DoGe
     Box::pin(encoder)
 }
 
+/// Encode pre-collected batches while keeping their `MemoryReservation` alive until the gRPC
+/// stream finishes or is dropped by the client (FA-P1-04).
+fn encode_batches_stream_reserved(
+    schema: Arc<Schema>,
+    batches: Vec<RecordBatch>,
+    reservation: MemoryReservation,
+) -> DoGetStream {
+    let batch_stream = stream::unfold(
+        (batches.into_iter(), Some(reservation)),
+        |(mut iter, res)| async move {
+            match iter.next() {
+                Some(b) => Some((Ok(b), (iter, res))),
+                None => {
+                    drop(res);
+                    None
+                }
+            }
+        },
+    );
+    let encoder = FlightDataEncoderBuilder::new()
+        .with_schema(schema)
+        .build(batch_stream)
+        .map_err(Status::from);
+    Box::pin(encoder)
+}
+
 /// Rewrap DuckDB batches into the exact Flight SQL wire schema, returning an explicit error
 /// instead of silently dropping batches on schema mismatch (P1-12).
 fn rewrap_batches(
@@ -186,12 +219,21 @@ pub fn get_flight_info_catalogs(
     flight_info_for_cmd(&query, &catalogs_schema(), request.into_inner())
 }
 
-pub async fn do_get_catalogs(executor: &Executor) -> Result<Response<DoGetStream>, Status> {
+pub async fn do_get_catalogs(
+    executor: &Executor,
+    client_timeout: Option<Duration>,
+) -> Result<Response<DoGetStream>, Status> {
     let sql = "SELECT DISTINCT catalog_name FROM information_schema.schemata ORDER BY catalog_name";
-    let (_, batches) = executor.execute_metadata_query(sql, vec![]).await?;
+    let (_, batches, reservation) = executor
+        .execute_metadata_query(sql, vec![], client_timeout)
+        .await?;
     let expected = catalogs_schema();
     let batches = rewrap_batches(&expected, batches)?;
-    Ok(Response::new(encode_batches_stream(expected, batches)))
+    Ok(Response::new(encode_batches_stream_reserved(
+        expected,
+        batches,
+        reservation,
+    )))
 }
 
 // ---- DbSchemas ----
@@ -213,6 +255,7 @@ pub fn get_flight_info_schemas(
 pub async fn do_get_schemas(
     executor: &Executor,
     query: CommandGetDbSchemas,
+    client_timeout: Option<Duration>,
 ) -> Result<Response<DoGetStream>, Status> {
     let mut sql = "SELECT catalog_name, schema_name AS db_schema_name FROM information_schema.schemata WHERE 1=1".to_string();
     let mut params = Vec::new();
@@ -226,10 +269,16 @@ pub async fn do_get_schemas(
     }
     sql.push_str(" ORDER BY catalog_name, db_schema_name");
 
-    let (_, batches) = executor.execute_metadata_query(&sql, params).await?;
+    let (_, batches, reservation) = executor
+        .execute_metadata_query(&sql, params, client_timeout)
+        .await?;
     let expected = db_schemas_schema();
     let batches = rewrap_batches(&expected, batches)?;
-    Ok(Response::new(encode_batches_stream(expected, batches)))
+    Ok(Response::new(encode_batches_stream_reserved(
+        expected,
+        batches,
+        reservation,
+    )))
 }
 
 // ---- Tables (with full `include_schema = true` support + per-view fault isolation!) ----
@@ -253,7 +302,9 @@ pub fn get_flight_info_tables(
 pub async fn do_get_tables(
     executor: &Executor,
     query: CommandGetTables,
+    client_timeout: Option<Duration>,
 ) -> Result<Response<DoGetStream>, Status> {
+    let deadline = compute_deadline(executor.effective_metadata_timeout(client_timeout));
     let include_schema = query.include_schema;
     let mut sql = "SELECT table_catalog AS catalog_name, table_schema AS db_schema_name, table_name, table_type FROM information_schema.tables WHERE 1=1".to_string();
     let mut params = Vec::new();
@@ -279,7 +330,10 @@ pub async fn do_get_tables(
     }
     sql.push_str(" ORDER BY table_catalog, table_schema, table_name");
 
-    let (_, batches) = executor.execute_metadata_query(&sql, params).await?;
+    let rem_for_meta = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
+    let (_, batches, _list_res) = executor
+        .execute_metadata_query(&sql, params, rem_for_meta)
+        .await?;
 
     // Collect matched table tuples
     let mut table_rows: Vec<(String, String, String, String)> = Vec::new();
@@ -313,65 +367,143 @@ pub async fn do_get_tables(
             ));
         }
     }
+    drop(batches);
+    drop(_list_res);
 
-    // Build Flight SQL GetTables response (including serialized IPC table_schema when requested)
+    // FA-P1-07: Bound concurrent `GetTables(include_schema=true)` work, share ONE frozen
+    // `ReadOnlyTxnRollbackGuard` + `ReadOnlySnapshotCache` across all tables (O(V+N) instead of O(N×V)),
+    // and attach `CancelInterruptGuard` + single absolute deadline!
+    let _prep_permit = await_with_deadline(
+        deadline,
+        executor.prepare_semaphore.clone().acquire_owned(),
+        "GetTables timed out waiting for metadata concurrency budget",
+    )
+    .await?
+    .map_err(|_| Status::unavailable("Server prepare semaphore closed"))?;
+
+    let (mut cancel_guard, cancel_ctx) = CancelInterruptGuard::new_pending();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    cancel_guard.spawn_deadline_watchdog(deadline, done_rx, executor.metrics.clone());
+
     let engine = executor.engine.clone();
-    let (schema, batch) = tokio::task::spawn_blocking(move || -> Result<(Arc<Schema>, RecordBatch), String> {
-        // Clear builder filters since SQL already filtered (avoids double-filtering edge cases on empty strings)
-        let mut builder = GetTablesBuilder::new(
-            Option::<String>::None,
-            Option::<String>::None,
-            Option::<String>::None,
-            Vec::<String>::new(),
-            include_schema,
-        );
-        let raw_conn = if include_schema {
-            Some(engine.open_raw_connection()?)
-        } else {
-            None
-        };
-        let empty_schema = Schema::empty();
+    let memory_budget = executor.engine.memory_budget.clone();
+    let join = await_with_deadline(
+        deadline,
+        tokio::task::spawn_blocking(
+            move || -> Result<(Arc<Schema>, RecordBatch, MemoryReservation), Status> {
+                if cancel_ctx.is_cancelled() {
+                    let _ = done_tx.send(());
+                    return Err(Status::cancelled("GetTables cancelled"));
+                }
 
-        for (cat, sch, tbl, ttype) in table_rows {
-            if let Some(ref raw) = raw_conn {
-                // Per-view fault isolation: broken external view returns empty schema instead of failing getColumns()
-                let tbl_schema = match introspect_table_schema(
-                    raw,
-                    if cat.is_empty() { None } else { Some(cat.as_str()) },
-                    if sch.is_empty() { None } else { Some(sch.as_str()) },
-                    &tbl,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!(
-                            catalog = %cat,
-                            schema = %sch,
-                            table = %tbl,
-                            error = %e,
-                            "Table schema introspection failed during GetTables(include_schema=true); returning empty schema"
-                        );
-                        Arc::new(empty_schema.clone())
+                // Clear builder filters since SQL already filtered (avoids double-filtering edge cases on empty strings)
+                let mut builder = GetTablesBuilder::new(
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    Vec::<String>::new(),
+                    include_schema,
+                );
+                let empty_schema = Schema::empty();
+
+                let out = (|| -> Result<(Arc<Schema>, RecordBatch, MemoryReservation), Status> {
+                    if include_schema {
+                        let raw = engine.open_raw_connection().map_err(Status::internal)?;
+                        let _active = cancel_ctx.bind_raw(&raw)?;
+                        let _ro_txn =
+                            ReadOnlyTxnRollbackGuard::begin(&raw).map_err(Status::internal)?;
+                        let snapshot_cache =
+                            ReadOnlySnapshotCache::load(&raw).map_err(Status::internal)?;
+
+                        for (cat, sch, tbl, ttype) in table_rows {
+                            if cancel_ctx.is_cancelled() {
+                                return Err(Status::cancelled("GetTables cancelled"));
+                            }
+                            if let Some(dl) = deadline {
+                                if Instant::now() >= dl {
+                                    return Err(Status::deadline_exceeded(
+                                        "GetTables(include_schema=true) exceeded timeout",
+                                    ));
+                                }
+                            }
+                            // Per-view fault isolation: broken external view returns empty schema instead of failing getColumns()
+                            let tbl_schema = match introspect_table_schema_cached(
+                                &raw,
+                                &snapshot_cache,
+                                if cat.is_empty() { None } else { Some(cat.as_str()) },
+                                if sch.is_empty() { None } else { Some(sch.as_str()) },
+                                &tbl,
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    if e.contains("INTERRUPT") || e.contains("Interrupted") {
+                                        if deadline.map(|dl| Instant::now() >= dl).unwrap_or(false)
+                                        {
+                                            return Err(Status::deadline_exceeded(
+                                                "GetTables(include_schema=true) exceeded timeout",
+                                            ));
+                                        }
+                                        return Err(Status::cancelled("GetTables interrupted"));
+                                    }
+                                    tracing::warn!(
+                                        catalog = %cat,
+                                        schema = %sch,
+                                        table = %tbl,
+                                        error = %sanitize_error_message(&e),
+                                        "Table schema introspection failed during GetTables(include_schema=true); returning empty schema"
+                                    );
+                                    Arc::new(empty_schema.clone())
+                                }
+                            };
+                            builder
+                                .append(&cat, &sch, &tbl, &ttype, tbl_schema.as_ref())
+                                .map_err(|e| {
+                                    Status::internal(format!("GetTablesBuilder append: {e}"))
+                                })?;
+                        }
+                    } else {
+                        for (cat, sch, tbl, ttype) in table_rows {
+                            builder
+                                .append(&cat, &sch, &tbl, &ttype, &empty_schema)
+                                .map_err(|e| {
+                                    Status::internal(format!("GetTablesBuilder append: {e}"))
+                                })?;
+                        }
                     }
-                };
-                builder
-                    .append(&cat, &sch, &tbl, &ttype, tbl_schema.as_ref())
-                    .map_err(|e| format!("GetTablesBuilder append: {e}"))?;
-            } else {
-                builder
-                    .append(&cat, &sch, &tbl, &ttype, &empty_schema)
-                    .map_err(|e| format!("GetTablesBuilder append: {e}"))?;
-            }
+
+                    let out_schema = builder.schema();
+                    let batch = builder
+                        .build()
+                        .map_err(|e| Status::internal(format!("GetTablesBuilder build: {e}")))?;
+                    let res = memory_budget
+                        .try_reserve(batch.get_array_memory_size().max(64))
+                        .map_err(Status::resource_exhausted)?;
+                    Ok((out_schema, batch, res))
+                })();
+                let _ = done_tx.send(());
+                out
+            },
+        ),
+        "GetTables exceeded metadata timeout",
+    )
+    .await;
+
+    let (schema, batch, reservation) = match join {
+        Ok(jr) => {
+            cancel_guard.disarm();
+            jr.map_err(|e| Status::internal(format!("GetTables join error: {e}")))??
         }
+        Err(st) => {
+            drop(cancel_guard);
+            return Err(st);
+        }
+    };
 
-        let out_schema = builder.schema();
-        let batch = builder.build().map_err(|e| format!("GetTablesBuilder build: {e}"))?;
-        Ok((out_schema, batch))
-    })
-    .await
-    .map_err(|e| Status::internal(format!("GetTables join error: {e}")))?
-    .map_err(Status::internal)?;
-
-    Ok(Response::new(encode_batches_stream(schema, vec![batch])))
+    Ok(Response::new(encode_batches_stream_reserved(
+        schema,
+        vec![batch],
+        reservation,
+    )))
 }
 
 // ---- Table Types ----
@@ -391,12 +523,21 @@ pub fn get_flight_info_table_types(
     flight_info_for_cmd(&query, &table_types_schema(), request.into_inner())
 }
 
-pub async fn do_get_table_types(executor: &Executor) -> Result<Response<DoGetStream>, Status> {
+pub async fn do_get_table_types(
+    executor: &Executor,
+    client_timeout: Option<Duration>,
+) -> Result<Response<DoGetStream>, Status> {
     let sql = "SELECT DISTINCT table_type FROM information_schema.tables ORDER BY table_type";
-    let (_, batches) = executor.execute_metadata_query(sql, vec![]).await?;
+    let (_, batches, reservation) = executor
+        .execute_metadata_query(sql, vec![], client_timeout)
+        .await?;
     let expected = table_types_schema();
     let batches = rewrap_batches(&expected, batches)?;
-    Ok(Response::new(encode_batches_stream(expected, batches)))
+    Ok(Response::new(encode_batches_stream_reserved(
+        expected,
+        batches,
+        reservation,
+    )))
 }
 
 // ---- Primary Keys (Apache Arrow Flight SQL CommandGetPrimaryKeys spec, P1-12) ----
@@ -422,6 +563,7 @@ pub fn get_flight_info_primary_keys(
 pub async fn do_get_primary_keys(
     executor: &Executor,
     query: CommandGetPrimaryKeys,
+    client_timeout: Option<Duration>,
 ) -> Result<Response<DoGetStream>, Status> {
     let mut sql = "SELECT \
             database_name AS catalog_name, \
@@ -447,13 +589,19 @@ pub async fn do_get_primary_keys(
     let expected = primary_keys_schema();
     // Propagate SQL errors instead of masking failures as empty results (P1-12);
     // views and tables without PK constraints legitimately return 0 rows with Ok.
-    let (_, raw_batches) = executor.execute_metadata_query(&sql, params).await?;
+    let (_, raw_batches, reservation) = executor
+        .execute_metadata_query(&sql, params, client_timeout)
+        .await?;
     let batches = if raw_batches.is_empty() {
         vec![RecordBatch::new_empty(expected.clone())]
     } else {
         rewrap_batches(&expected, raw_batches)?
     };
-    Ok(Response::new(encode_batches_stream(expected, batches)))
+    Ok(Response::new(encode_batches_stream_reserved(
+        expected,
+        batches,
+        reservation,
+    )))
 }
 
 // ---- Imported / Exported / CrossReference Keys (empty valid Flight SQL spec schema) ----

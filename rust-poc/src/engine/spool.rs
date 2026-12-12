@@ -6,10 +6,114 @@ use std::time::{Duration, Instant};
 use arrow::array::RecordBatch;
 use arrow_schema::Schema;
 
+/// Process-wide lock-free memory budget shared across inbound parameter decoding, stored bound
+/// parameters, unpreparable result spooling, and in-flight output channels (closes FA-P1-04).
+pub struct MemoryBudget {
+    used: AtomicUsize,
+    max_bytes: usize,
+}
+
+impl MemoryBudget {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            max_bytes: max_bytes.max(1024),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<MemoryReservation, String> {
+        if bytes == 0 {
+            return Ok(MemoryReservation {
+                budget: Arc::clone(self),
+                bytes: 0,
+            });
+        }
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return Err(format!(
+                    "Execution memory budget overflow ({bytes} bytes requested)"
+                ));
+            };
+            if next > self.max_bytes {
+                return Err(format!(
+                    "Global execution memory budget exceeded (used={cur}, requested={bytes}, limit={})",
+                    self.max_bytes
+                ));
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return Ok(MemoryReservation {
+                        budget: Arc::clone(self),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// RAII memory reservation guard — automatically releases reserved bytes on drop, error, or cancel.
+pub struct MemoryReservation {
+    budget: Arc<MemoryBudget>,
+    bytes: usize,
+}
+
+impl MemoryReservation {
+    pub fn empty(budget: Arc<MemoryBudget>) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn reserve_more(&mut self, add: usize) -> Result<(), String> {
+        if add == 0 {
+            return Ok(());
+        }
+        let extra = self.budget.try_reserve(add)?;
+        self.bytes = self.bytes.saturating_add(extra.bytes);
+        std::mem::forget(extra);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn absorb(&mut self, mut other: MemoryReservation) {
+        if Arc::ptr_eq(&self.budget, &other.budget) {
+            self.bytes = self.bytes.saturating_add(other.bytes);
+            other.bytes = 0;
+        }
+    }
+}
+
+impl Drop for MemoryReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.bytes = 0;
+        }
+    }
+}
+
 struct SpoolEntry {
     schema: Arc<Schema>,
     batches: Vec<RecordBatch>,
     byte_size: usize,
+    reservation: MemoryReservation,
     created_at: Instant,
     /// Authenticated subject that created this spool entry (prevents cross-user spool theft).
     owner_sub: String,
@@ -21,12 +125,13 @@ struct SpoolInner {
     total_bytes: usize,
 }
 
-/// Bounded TTL result spool used ONLY for unpreparable read-only queries (e.g. PIVOT/UNPIVOT)
-/// or temp-table queries that had to be materialized during schema introspection.
-/// Uses atomic mutex-guarded budget accounting so concurrent inserts can NEVER exceed `max_bytes`.
+/// Bounded TTL result spool used ONLY for unpreparable read-only queries (e.g. PIVOT/UNPIVOT).
+/// Shares the process-wide `MemoryBudget` so spooled batches stay counted even AFTER `take_authorized`
+/// until the gRPC response stream finishes or drops (FA-P1-04), and rejects expired reads atomically (FA-P2-10).
 pub struct ResultSpool {
     inner: Mutex<SpoolInner>,
     total_bytes_atomic: AtomicUsize,
+    memory_budget: Arc<MemoryBudget>,
     max_entries: usize,
     max_bytes: usize,
     ttl: Duration,
@@ -34,18 +139,30 @@ pub struct ResultSpool {
 
 impl ResultSpool {
     pub fn new(max_entries: usize, max_bytes: usize, ttl_secs: u64) -> Self {
+        let budget = Arc::new(MemoryBudget::new(max_bytes));
+        Self::with_budget(max_entries, max_bytes, ttl_secs, budget)
+    }
+
+    pub fn with_budget(
+        max_entries: usize,
+        max_bytes: usize,
+        ttl_secs: u64,
+        memory_budget: Arc<MemoryBudget>,
+    ) -> Self {
         Self {
             inner: Mutex::new(SpoolInner {
                 entries: HashMap::new(),
                 total_bytes: 0,
             }),
             total_bytes_atomic: AtomicUsize::new(0),
+            memory_budget,
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(1),
             ttl: Duration::from_secs(ttl_secs.max(1)),
         }
     }
 
+    #[allow(dead_code)]
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
     }
@@ -85,18 +202,80 @@ impl ResultSpool {
                 Some(k) => {
                     if let Some(removed) = g.entries.remove(&k) {
                         g.total_bytes = g.total_bytes.saturating_sub(removed.byte_size);
+                        drop(removed);
                     }
                 }
                 None => break,
             }
         }
 
+        // Reserve against the global process MemoryBudget (FA-P1-04) AFTER freeing expired/evicted entries
+        let reservation = self.memory_budget.try_reserve(byte_size)?;
+        self.insert_with_reservation_locked(&mut g, key, schema, batches, byte_size, reservation, owner_sub, owner_role);
+        Ok(())
+    }
+
+    /// Insert batches whose memory is ALREADY reserved in `MemoryReservation` (avoids transient
+    /// double-accounting between `execute_collect_batches` and `ResultSpool`, FA-P1-04).
+    pub fn insert_reserved(
+        &self,
+        key: Vec<u8>,
+        schema: Arc<Schema>,
+        batches: Vec<RecordBatch>,
+        reservation: MemoryReservation,
+        owner_sub: String,
+        owner_role: String,
+    ) -> Result<(), String> {
+        let byte_size = reservation.bytes().max(1);
+        if byte_size > self.max_bytes {
+            return Err(format!(
+                "Unpreparable query result ({} bytes) exceeds spool budget ({} bytes)",
+                byte_size, self.max_bytes
+            ));
+        }
+
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_expired_locked(&mut g, self.ttl);
+        while g.entries.len() >= self.max_entries || g.total_bytes + byte_size > self.max_bytes {
+            let oldest_key = g
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.created_at)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    if let Some(removed) = g.entries.remove(&k) {
+                        g.total_bytes = g.total_bytes.saturating_sub(removed.byte_size);
+                        drop(removed);
+                    }
+                }
+                None => break,
+            }
+        }
+
+        self.insert_with_reservation_locked(&mut g, key, schema, batches, byte_size, reservation, owner_sub, owner_role);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_with_reservation_locked(
+        &self,
+        g: &mut SpoolInner,
+        key: Vec<u8>,
+        schema: Arc<Schema>,
+        batches: Vec<RecordBatch>,
+        byte_size: usize,
+        reservation: MemoryReservation,
+        owner_sub: String,
+        owner_role: String,
+    ) {
         if let Some(old) = g.entries.insert(
             key,
             SpoolEntry {
                 schema,
                 batches,
                 byte_size,
+                reservation,
                 created_at: Instant::now(),
                 owner_sub,
                 owner_role,
@@ -107,30 +286,42 @@ impl ResultSpool {
         g.total_bytes += byte_size;
         self.total_bytes_atomic
             .store(g.total_bytes, Ordering::Relaxed);
-        Ok(())
     }
 
-    /// Take a spooled entry ONLY if the caller matches its authenticated subject and role.
+    /// Take a non-expired spooled entry ONLY if the caller matches its authenticated subject and role.
+    /// Returns the `MemoryReservation` along with the batches so memory stays budgeted while streaming!
     pub fn take_authorized(
         &self,
         key: &[u8],
         sub: &str,
         role: &str,
-    ) -> Option<(Arc<Schema>, Vec<RecordBatch>)> {
+    ) -> Option<(Arc<Schema>, Vec<RecordBatch>, MemoryReservation)> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let matches_owner = g
-            .entries
-            .get(key)
-            .map(|e| e.owner_sub == sub && e.owner_role == role)
-            .unwrap_or(false);
-        if !matches_owner {
-            return None;
+        let now = Instant::now();
+        let state = g.entries.get(key).map(|e| {
+            let expired = now.duration_since(e.created_at) >= self.ttl;
+            let owner_ok = e.owner_sub == sub && e.owner_role == role;
+            (expired, owner_ok)
+        });
+        match state {
+            Some((true, _)) => {
+                // FA-P2-10: Evict expired entry atomically and never serve stale spooled data!
+                if let Some(expired_entry) = g.entries.remove(key) {
+                    g.total_bytes = g.total_bytes.saturating_sub(expired_entry.byte_size);
+                    self.total_bytes_atomic
+                        .store(g.total_bytes, Ordering::Relaxed);
+                }
+                None
+            }
+            Some((false, true)) => {
+                let removed = g.entries.remove(key)?;
+                g.total_bytes = g.total_bytes.saturating_sub(removed.byte_size);
+                self.total_bytes_atomic
+                    .store(g.total_bytes, Ordering::Relaxed);
+                Some((removed.schema, removed.batches, removed.reservation))
+            }
+            _ => None,
         }
-        let removed = g.entries.remove(key)?;
-        g.total_bytes = g.total_bytes.saturating_sub(removed.byte_size);
-        self.total_bytes_atomic
-            .store(g.total_bytes, Ordering::Relaxed);
-        Some((removed.schema, removed.batches))
     }
 
     /// Remove a spooled entry on close (caller must own it).
@@ -192,8 +383,11 @@ mod tests {
         assert!(spool.total_bytes() > 0);
         // Different role cannot steal spooled result
         assert!(spool.take_authorized(b"k1", "root", "user").is_none());
-        // Matching owner takes it cleanly
-        assert!(spool.take_authorized(b"k1", "root", "admin").is_some());
+        // Matching owner takes it cleanly and holds reservation until dropped
+        let taken = spool.take_authorized(b"k1", "root", "admin").unwrap();
         assert_eq!(spool.total_bytes(), 0);
+        assert!(taken.2.bytes() > 0);
+        drop(taken);
+        assert_eq!(spool.memory_budget.used_bytes(), 0);
     }
 }

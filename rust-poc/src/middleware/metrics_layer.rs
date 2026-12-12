@@ -37,6 +37,17 @@ pub struct MetricsMiddleware<S> {
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// RAII guard so `active_requests` is decremented even if a request future is cancelled mid-flight (FA-P2-06).
+struct ActiveRequestGuard {
+    metrics: ServerMetrics,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.metrics.active_requests.dec();
+    }
+}
+
 impl<S, ReqBody> Service<http::Request<ReqBody>> for MetricsMiddleware<S>
 where
     S: Service<http::Request<ReqBody>, Response = http::Response<tonic::body::Body>>
@@ -59,15 +70,17 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let metrics = self.metrics.clone();
-        let method = extract_grpc_method(req.uri().path());
+        let method = normalize_registered_grpc_method(req.uri().path());
 
         metrics.active_requests.inc();
         let start = Instant::now();
 
         Box::pin(async move {
+            let _active_guard = ActiveRequestGuard {
+                metrics: metrics.clone(),
+            };
             let response = inner.call(req).await;
             let duration = start.elapsed().as_secs_f64();
-            metrics.active_requests.dec();
 
             match &response {
                 Ok(resp) => {
@@ -77,13 +90,13 @@ where
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("0");
                     let status_str = grpc_status_name(grpc_status);
-                    metrics.record_request(&method, status_str, duration);
+                    metrics.record_request(method, status_str, duration);
                     if grpc_status != "0" {
                         metrics.record_error(status_str);
                     }
                 }
                 Err(_) => {
-                    metrics.record_request(&method, "transport_error", duration);
+                    metrics.record_request(method, "transport_error", duration);
                     metrics.record_error("transport_error");
                 }
             }
@@ -93,10 +106,22 @@ where
     }
 }
 
-fn extract_grpc_method(path: &str) -> String {
-    path.rsplit_once('/')
-        .map(|(_, method)| method.to_string())
-        .unwrap_or_else(|| path.to_string())
+/// Whitelist ONLY registered Arrow Flight / Flight SQL gRPC methods (closes FA-P1-11 unbounded cardinality).
+/// Any unauthenticated probe to arbitrary unknown paths collapses to `"__unknown__"`.
+fn normalize_registered_grpc_method(path: &str) -> &'static str {
+    match path {
+        "/arrow.flight.protocol.FlightService/Handshake" => "Handshake",
+        "/arrow.flight.protocol.FlightService/ListFlights" => "ListFlights",
+        "/arrow.flight.protocol.FlightService/GetFlightInfo" => "GetFlightInfo",
+        "/arrow.flight.protocol.FlightService/PollFlightInfo" => "PollFlightInfo",
+        "/arrow.flight.protocol.FlightService/GetSchema" => "GetSchema",
+        "/arrow.flight.protocol.FlightService/DoGet" => "DoGet",
+        "/arrow.flight.protocol.FlightService/DoPut" => "DoPut",
+        "/arrow.flight.protocol.FlightService/DoExchange" => "DoExchange",
+        "/arrow.flight.protocol.FlightService/DoAction" => "DoAction",
+        "/arrow.flight.protocol.FlightService/ListActions" => "ListActions",
+        _ => "__unknown__",
+    }
 }
 
 fn grpc_status_name(code: &str) -> &'static str {
@@ -119,5 +144,34 @@ fn grpc_status_name(code: &str) -> &'static str {
         "15" => "DATA_LOSS",
         "16" => "UNAUTHENTICATED",
         _ => "UNKNOWN",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::middleware::metrics::MetricsState;
+
+    #[test]
+    fn test_fa_p1_11_unknown_paths_collapse_to_fixed_series() {
+        let state = MetricsState::new();
+        for i in 0..500 {
+            let path = format!("/evil.service/random_method_{i}");
+            let m = normalize_registered_grpc_method(&path);
+            assert_eq!(m, "__unknown__");
+            state.metrics.record_request(m, "UNAUTHENTICATED", 0.001);
+        }
+        assert_eq!(
+            normalize_registered_grpc_method("/arrow.flight.protocol.FlightService/DoGet"),
+            "DoGet"
+        );
+        state.metrics.record_request("DoGet", "OK", 0.01);
+
+        let text = state.encode();
+        // No `_total_total` double suffix (FA-P2-06)
+        assert!(text.contains("flight_sql_requests_total{"), "Missing flight_sql_requests_total: {text}");
+        assert!(!text.contains("_total_total"), "Double _total suffix leaked: {text}");
+        assert!(!text.contains("random_method_0"));
+        assert!(text.contains("method=\"__unknown__\""));
     }
 }

@@ -184,7 +184,7 @@ fn classify_single_statement(stmt: &str) -> (StatementKind, bool, bool) {
 
         "SET" | "RESET" | "USE" => StatementKind::SessionSet,
 
-        "BEGIN" | "COMMIT" | "ROLLBACK" | "ABORT" => StatementKind::Transaction,
+        "BEGIN" | "COMMIT" | "ROLLBACK" | "ABORT" | "END" => StatementKind::Transaction,
         "START" if t1 == "TRANSACTION" => StatementKind::Transaction,
 
         _ => StatementKind::Other,
@@ -295,10 +295,11 @@ pub fn check_policy(
     let any_catalog_ddl = cls.statements.contains(&StatementKind::CatalogDdl);
 
     for &stmt_kind in &cls.statements {
-        // P0-06: Forbid ad-hoc SQL transaction control on pooled connections (must use Flight Transaction API)
-        if !in_txn && stmt_kind == StatementKind::Transaction {
+        // P0-06 / FA-P1-01: Forbid ad-hoc SQL transaction control across ALL user SQL paths
+        // (both pooled AND inside explicit Flight transactions — only TransactionManager may execute BEGIN/COMMIT/ROLLBACK!)
+        if stmt_kind == StatementKind::Transaction {
             return Err(FlightSqlError::InvalidArgument(
-                "Explicit SQL transaction control (BEGIN/COMMIT/ROLLBACK) is not allowed on pooled connections; use Flight SQL BeginTransaction/EndTransaction API".to_string(),
+                "Explicit SQL transaction control (BEGIN/COMMIT/ROLLBACK/END/ABORT) is not allowed via user SQL; use Flight SQL BeginTransaction/EndTransaction API".to_string(),
             ));
         }
 
@@ -729,13 +730,15 @@ mod tests {
 
     #[test]
     fn test_p0_06_pooled_sql_transaction_rejected() {
-        let begin = classify_sql("BEGIN TRANSACTION");
-        assert_eq!(begin.kind, StatementKind::Transaction);
-        // Rejected on pooled connection (!in_txn)
-        assert!(check_policy(&begin, false, RunMode::SingleNode, "admin", false, false).is_err());
-        assert!(check_policy(&begin, false, RunMode::MultiInstance, "admin", false, false).is_err());
-        // Allowed only inside explicit Flight transaction
-        assert!(check_policy(&begin, false, RunMode::SingleNode, "admin", false, true).is_ok());
+        for sql in ["BEGIN TRANSACTION", "COMMIT", "ROLLBACK", "ABORT", "END", "START TRANSACTION"] {
+            let cls = classify_sql(sql);
+            assert_eq!(cls.kind, StatementKind::Transaction, "SQL={sql}");
+            // FA-P1-01: Rejected on BOTH pooled connections AND inside explicit Flight transactions!
+            assert!(check_policy(&cls, false, RunMode::SingleNode, "admin", false, false).is_err());
+            assert!(check_policy(&cls, false, RunMode::MultiInstance, "admin", false, false).is_err());
+            assert!(check_policy(&cls, false, RunMode::SingleNode, "admin", false, true).is_err());
+            assert!(check_policy(&cls, false, RunMode::MultiInstance, "admin", false, true).is_err());
+        }
     }
 
     #[test]

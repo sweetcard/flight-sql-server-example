@@ -9,7 +9,9 @@ use arrow_schema::{DataType, Field, Schema};
 use crate::engine::classify::{
     c_stmt_type_is_query, c_stmt_type_is_strictly_readonly, SqlClassification, StatementKind,
 };
+#[cfg(test)]
 use crate::engine::readonly_exec::{prepare_and_verify_readonly, ReadOnlyTxnRollbackGuard};
+use crate::engine::readonly_exec::{prepare_and_verify_readonly_with_cache, ReadOnlySnapshotCache};
 use crate::engine::{quote_ident, RawConn};
 
 /// Result of zero-side-effect C API statement introspection.
@@ -115,6 +117,31 @@ pub fn introspect_prepared_schemas(
         );
     }
 
+    // FA-P1-01: Natively reject Transaction statements on statement 0 before early-return for DDL/Other
+    // (multi-statement batches are additionally checked on a fresh isolated RawConn by Executor so
+    // speculative prepares of trailing statements NEVER abort an open user transaction).
+    if matches!(cls.kind, StatementKind::Transaction | StatementKind::Other) {
+        let mut tx_prep_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
+        let st = unsafe {
+            libduckdb_sys::duckdb_prepare_extracted_statement(
+                raw_conn.as_ptr(),
+                extracted_ptr,
+                0,
+                &mut tx_prep_ptr,
+            )
+        };
+        let _tx_prep = PreparedGuard(tx_prep_ptr);
+        if st == libduckdb_sys::DuckDBSuccess && !tx_prep_ptr.is_null() {
+            let c_ty = unsafe { libduckdb_sys::duckdb_prepared_statement_type(tx_prep_ptr) };
+            if c_ty == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_TRANSACTION {
+                return Err(
+                    "INVALID_ARGUMENT: Explicit SQL transaction control is not allowed via user SQL; use Flight SQL BeginTransaction/EndTransaction API"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     // For DDL / COMMENT / COPY TO / SECRET / SET / TRANSACTION, never rely on dataset_schema
     // (JDBC 16 treats empty dataset_schema as an update statement and routes to DoPutPreparedStatementUpdate).
     // Still prepare if it might have '?' parameters (e.g. DML).
@@ -171,6 +198,13 @@ pub fn introspect_prepared_schemas(
     }
 
     let c_stmt_type = unsafe { libduckdb_sys::duckdb_prepared_statement_type(prepared_ptr) };
+
+    if c_stmt_type == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_TRANSACTION {
+        return Err(
+            "INVALID_ARGUMENT: Explicit SQL transaction control is not allowed via user SQL; use Flight SQL BeginTransaction/EndTransaction API"
+                .to_string(),
+        );
+    }
 
     // P0-01 defense-in-depth for statement 0 using the already-prepared handle
     if enforce_readonly_native {
@@ -339,8 +373,24 @@ fn export_logical_types_to_arrow_schema(
 
 /// Introspect a table/view's Arrow schema for `CommandGetTables(include_schema=true)`.
 /// Never executes the view scan (uses `SELECT * FROM <cat>.<sch>.<tbl> LIMIT 0` prepared via C API).
+#[cfg(test)]
 pub fn introspect_table_schema(
     raw_conn: &RawConn,
+    catalog: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+) -> Result<Arc<Schema>, String> {
+    let _ro_txn = ReadOnlyTxnRollbackGuard::begin(raw_conn)?;
+    let cache = ReadOnlySnapshotCache::load(raw_conn)?;
+    introspect_table_schema_cached(raw_conn, &cache, catalog, schema, table)
+}
+
+/// Introspect a table/view's Arrow schema reusing a preloaded `ReadOnlySnapshotCache` inside
+/// an already-open `ReadOnlyTxnRollbackGuard` (eliminates O(N×V) catalog scans in `GetTables`,
+/// FA-P1-07).
+pub fn introspect_table_schema_cached(
+    raw_conn: &RawConn,
+    cache: &ReadOnlySnapshotCache,
     catalog: Option<&str>,
     schema: Option<&str>,
     table: &str,
@@ -358,8 +408,7 @@ pub fn introspect_table_schema(
 
     let sql = format!("SELECT * FROM {qualified} LIMIT 0");
     let cls = crate::engine::classify::classify_sql(&sql);
-    let _ro_txn = ReadOnlyTxnRollbackGuard::begin(raw_conn)?;
-    let verified = prepare_and_verify_readonly(raw_conn, &sql, &cls, None)?;
+    let verified = prepare_and_verify_readonly_with_cache(raw_conn, &sql, &cls, None, Some(cache))?;
     let info = verified.introspect_schemas()?;
     Ok(info.dataset_schema)
 }

@@ -54,7 +54,8 @@ pub enum FlightSqlError {
 
 impl From<FlightSqlError> for Status {
     fn from(err: FlightSqlError) -> Self {
-        let msg = truncate_error_message(&err.to_string());
+        let sanitized = crate::config::sanitize_error_message(&err.to_string());
+        let msg = truncate_error_message(&sanitized);
         match err {
             FlightSqlError::DuckDb(_) => Status::internal(msg),
             FlightSqlError::Arrow(_) => Status::internal(msg),

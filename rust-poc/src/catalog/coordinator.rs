@@ -1,12 +1,41 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use crate::catalog::reconciler::{
     extract_view_dependencies, reconcile_records, snapshot_local_views,
 };
-use crate::catalog::{CatalogMutation, CatalogState, CatalogStore, UpsertMode};
+use crate::catalog::{canonical_view_key, CatalogMutation, CatalogState, CatalogStore, UpsertMode};
 use crate::engine::Engine;
 use crate::error::FlightSqlError;
+
+/// Maximum concurrent queued + active Catalog DDL operations per replica (FA-P1-06).
+const MAX_PENDING_CATALOG_DDL: usize = 64;
+
+struct DdlCallerCancelGuard {
+    token: CancellationToken,
+    armed: bool,
+}
+
+impl DdlCallerCancelGuard {
+    fn new(token: CancellationToken) -> Self {
+        Self { token, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DdlCallerCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.token.cancel();
+        }
+    }
+}
 
 /// Single authoritative entry point for all Catalog DDL (`CREATE/DROP/ALTER VIEW`,
 /// `COMMENT ON VIEW`, `COMMENT ON COLUMN`) in multi-instance stateless mode.
@@ -24,6 +53,7 @@ pub struct CatalogCoordinator {
     engine: Arc<Engine>,
     state: Arc<CatalogState>,
     instance_id: String,
+    ddl_queue: Arc<Semaphore>,
 }
 
 impl CatalogCoordinator {
@@ -38,28 +68,140 @@ impl CatalogCoordinator {
             engine,
             state,
             instance_id,
+            ddl_queue: Arc::new(Semaphore::new(MAX_PENDING_CATALOG_DDL)),
         }
     }
 
-    /// Execute a Catalog DDL inside a cancel-safe detached task that OWNS `ddl_mutex` through
-    /// Phase 1 validation, Phase 2 authoritative commit, Phase 3 local DuckDB apply, and `confirm_applied`.
-    /// (Closes R3-P0-01: RPC timeout or client cancellation can NEVER release `ddl_mutex` while a
-    /// blocking local write or inline refresh is still in flight!)
+    #[allow(dead_code)]
+    pub fn with_max_pending_ddl(mut self, max_pending: usize) -> Self {
+        self.ddl_queue = Arc::new(Semaphore::new(max_pending.max(1)));
+        self
+    }
+
+    /// Execute a Catalog DDL without an external deadline (primarily used in tests).
     pub async fn execute_catalog_ddl(&self, sql: &str) -> Result<i64, FlightSqlError> {
+        self.execute_catalog_ddl_with_deadline(sql, None).await
+    }
+
+    /// Execute a Catalog DDL with bounded queue depth, pre-commit deadline/cancellation checks,
+    /// and a cancel-safe detached commit boundary (closes R3-P0-01 AND FA-P1-06).
+    /// - If the caller times out or disconnects BEFORE Phase 2 (`store.apply_mutations`), the
+    ///   queued/validating DDL aborts cleanly and NEVER commits to CatalogStore.
+    /// - Once Phase 2 begins, the detached task retains `ddl_mutex` through Phase 2 + Phase 3
+    ///   local apply + `confirm_applied`, logging `op_id` and final outcome.
+    pub async fn execute_catalog_ddl_with_deadline(
+        &self,
+        sql: &str,
+        deadline: Option<Instant>,
+    ) -> Result<i64, FlightSqlError> {
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return Err(FlightSqlError::DeadlineExceeded(
+                    "Catalog DDL deadline expired before enqueueing".to_string(),
+                ));
+            }
+        }
+        let queue_permit = self.ddl_queue.clone().try_acquire_owned().map_err(|_| {
+            FlightSqlError::ResourceExhausted(format!(
+                "Catalog DDL queue limit ({MAX_PENDING_CATALOG_DDL}) reached; please retry"
+            ))
+        })?;
+
         let store = self.store.clone();
         let engine = self.engine.clone();
         let state = self.state.clone();
         let instance_id = self.instance_id.clone();
         let sql_owned = sql.to_string();
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let cancel_tok = CancellationToken::new();
+        let mut cancel_guard = DdlCallerCancelGuard::new(cancel_tok.clone());
 
+        let task_cancel = cancel_tok.clone();
         let handle = tokio::spawn(async move {
-            let _ddl_guard = engine.ddl_mutex.clone().lock_owned().await;
-            execute_catalog_ddl_locked(store, engine, state, instance_id, sql_owned).await
+            let _queue_permit = queue_permit;
+            // Acquire `ddl_mutex` bounded by BOTH caller cancellation AND absolute deadline (FA-P1-06)
+            let _ddl_guard = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() || task_cancel.is_cancelled() {
+                        tracing::info!(op_id = %op_id, "Catalog DDL aborted in queue before acquiring ddl_mutex");
+                        return Err(FlightSqlError::DeadlineExceeded(
+                            "Catalog DDL timed out or cancelled while waiting in queue".to_string(),
+                        ));
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => {
+                            tracing::info!(op_id = %op_id, "Catalog DDL cancelled by caller while waiting for ddl_mutex");
+                            return Err(FlightSqlError::DeadlineExceeded(
+                                "Catalog DDL cancelled before acquiring ddl_mutex".to_string(),
+                            ));
+                        }
+                        res = tokio::time::timeout(rem, engine.ddl_mutex.clone().lock_owned()) => {
+                            match res {
+                                Ok(guard) => guard,
+                                Err(_) => {
+                                    tracing::info!(op_id = %op_id, "Catalog DDL deadline expired while waiting for ddl_mutex");
+                                    return Err(FlightSqlError::DeadlineExceeded(
+                                        "Catalog DDL deadline expired while waiting for ddl_mutex".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => {
+                            tracing::info!(op_id = %op_id, "Catalog DDL cancelled by caller while waiting for ddl_mutex");
+                            return Err(FlightSqlError::DeadlineExceeded(
+                                "Catalog DDL cancelled before acquiring ddl_mutex".to_string(),
+                            ));
+                        }
+                        guard = engine.ddl_mutex.clone().lock_owned() => guard,
+                    }
+                }
+            };
+
+            execute_catalog_ddl_locked(
+                store,
+                engine,
+                state,
+                instance_id,
+                sql_owned,
+                op_id,
+                deadline,
+                task_cancel,
+            )
+            .await
         });
 
-        handle
-            .await
-            .map_err(|e| FlightSqlError::Internal(format!("Catalog DDL task panicked: {e}")))?
+        let res = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(FlightSqlError::DeadlineExceeded(
+                        "Catalog DDL exceeded execution timeout".to_string(),
+                    ));
+                }
+                match tokio::time::timeout(rem, handle).await {
+                    Ok(joined) => joined
+                        .map_err(|e| FlightSqlError::Internal(format!("Catalog DDL task panicked: {e}")))?,
+                    Err(_) => {
+                        // Drop `cancel_guard` -> cancels `cancel_tok` if Phase 2 hasn't started yet!
+                        return Err(FlightSqlError::DeadlineExceeded(
+                            "Catalog DDL exceeded execution timeout".to_string(),
+                        ));
+                    }
+                }
+            }
+            None => handle
+                .await
+                .map_err(|e| FlightSqlError::Internal(format!("Catalog DDL task panicked: {e}")))?,
+        };
+        cancel_guard.disarm();
+        res
     }
 }
 
@@ -98,28 +240,50 @@ async fn refresh_local_under_ddl_lock(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_catalog_ddl_locked(
     store: Arc<dyn CatalogStore>,
     engine: Arc<Engine>,
     state: Arc<CatalogState>,
     instance_id: String,
     sql: String,
+    op_id: String,
+    deadline: Option<Instant>,
+    cancel_tok: CancellationToken,
 ) -> Result<i64, FlightSqlError> {
+    let check_precommit_abort = |stage: &str| -> Result<(), FlightSqlError> {
+        if cancel_tok.is_cancelled() {
+            tracing::info!(op_id = %op_id, stage, "Catalog DDL aborted due to caller cancellation before commit");
+            return Err(FlightSqlError::DeadlineExceeded(format!(
+                "Catalog DDL cancelled before {stage}"
+            )));
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                tracing::info!(op_id = %op_id, stage, "Catalog DDL aborted due to deadline before commit");
+                return Err(FlightSqlError::DeadlineExceeded(format!(
+                    "Catalog DDL deadline expired before {stage}"
+                )));
+            }
+        }
+        Ok(())
+    };
+
     let upsert_mode = detect_upsert_mode(&sql);
     let is_create_or_replace = is_create_or_replace_view(&sql);
     let is_alter_rename = is_alter_view_rename(&sql);
 
-    // Retry bounded times after inline authoritative refresh on `STALE_BASE_REV`
-    // (closes P0-04 stale writer masking while maintaining liveness under multi-pod contention).
     const MAX_STALE_ATTEMPTS: u8 = 32;
     let mut ine_refreshed = false;
 
     for attempt in 0..MAX_STALE_ATTEMPTS {
-        // Snapshot locally confirmed per-view revisions BEFORE Phase 1 validation
+        check_precommit_abort("validation")?;
+
+        // Snapshot locally confirmed per-view revisions keyed by canonical ASCII key (FA-P1-10)
         let local_revs: HashMap<String, i64> = state
             .applied_view_revs
             .iter()
-            .map(|e| (e.key().clone(), *e.value()))
+            .map(|e| (canonical_view_key(e.key()), *e.value()))
             .collect();
 
         // Phase 1: Validate inside a rolled-back DuckDB transaction & compute exact semantic diff
@@ -130,6 +294,10 @@ async fn execute_catalog_ddl_locked(
             let current_db: String = conn
                 .query_row("SELECT current_database()", [], |r| r.get(0))
                 .map_err(|e| format!("Query current_database failed: {e}"))?;
+
+            // FA-P1-09: Reject foreign-catalog, non-main, or unresolvable Catalog DDL targets BEFORE validation!
+            validate_catalog_ddl_target_precheck(&sql_owned, &current_db)?;
+
             let before = snapshot_local_views(&conn)?;
             let before_non_main = snapshot_non_main_views(&conn)?;
 
@@ -142,7 +310,7 @@ async fn execute_catalog_ddl_locked(
                 return Err(format!("DDL validation failed: {e}"));
             }
 
-            // P1-05: Enforce single-schema 'main' contract via full snapshot diff (catches count-preserving edits!)
+            // P1-05 / FA-P1-09: Enforce single-catalog, single-schema 'main' contract across ALL attached catalogs!
             let after_non_main = match snapshot_non_main_views(&conn) {
                 Ok(s) => s,
                 Err(e) => {
@@ -153,7 +321,7 @@ async fn execute_catalog_ddl_locked(
             if after_non_main != before_non_main {
                 let _ = conn.execute_batch("ROLLBACK");
                 return Err(
-                    "Views in non-'main' schemas are not supported in stateless multi-instance mode"
+                    "DDL targeting foreign catalogs or non-'main' schemas is not supported in stateless multi-instance mode"
                         .to_string(),
                 );
             }
@@ -196,7 +364,12 @@ async fn execute_catalog_ddl_locked(
                     &known_views,
                 );
                 // Always pass `Some(...)` (default 0 if untracked) so store NEVER skips base-rev check!
-                let base_rev = Some(local_revs.get(&old_name).copied().unwrap_or(0));
+                let base_rev = Some(
+                    local_revs
+                        .get(&canonical_view_key(&old_name))
+                        .copied()
+                        .unwrap_or(0),
+                );
                 muts.push(CatalogMutation::RenameView {
                     old_name,
                     new_name,
@@ -232,7 +405,12 @@ async fn execute_catalog_ddl_locked(
                         Some(before_v) => {
                             // P0-04 / P1-02: ALWAYS pass `Some(...)` (default 0 if locally unconfirmed/quarantined)
                             // so CatalogStore NEVER skips authoritative base-revision verification!
-                            let base_rev = Some(local_revs.get(name).copied().unwrap_or(0));
+                            let base_rev = Some(
+                                local_revs
+                                    .get(&canonical_view_key(name))
+                                    .copied()
+                                    .unwrap_or(0),
+                            );
                             let comment_changed = before_v.view_comment != after_v.view_comment
                                 || before_v.column_comments != after_v.column_comments;
                             if before_v.view_sql != after_v.view_sql
@@ -341,7 +519,10 @@ async fn execute_catalog_ddl_locked(
                                     view_name: actual_name.clone(),
                                     comment: after_v.view_comment.clone(),
                                     expected_base_rev: Some(
-                                        local_revs.get(actual_name).copied().unwrap_or(0),
+                                        local_revs
+                                            .get(&canonical_view_key(actual_name))
+                                            .copied()
+                                            .unwrap_or(0),
                                     ),
                                 });
                             }
@@ -364,7 +545,10 @@ async fn execute_catalog_ddl_locked(
                                     column_name: target_col,
                                     comment: col_comment,
                                     expected_base_rev: Some(
-                                        local_revs.get(actual_name).copied().unwrap_or(0),
+                                        local_revs
+                                            .get(&canonical_view_key(actual_name))
+                                            .copied()
+                                            .unwrap_or(0),
                                     ),
                                 });
                             }
@@ -374,6 +558,16 @@ async fn execute_catalog_ddl_locked(
             }
 
             let _ = conn.execute_batch("ROLLBACK");
+
+            // FA-P1-09: Only explicit managed `CREATE VIEW IF NOT EXISTS` or `DROP VIEW IF EXISTS`
+            // may return an empty mutation set (no-op); reject any other empty-diff DDL so foreign-catalog
+            // or unresolvable statements can NEVER return a false Ok(0)!
+            if muts.is_empty() && upsert_mode != UpsertMode::CreateIfNotExists {
+                return Err(
+                    "Catalog DDL produced no managed main-schema catalog mutation (foreign catalog, non-view target, or unsupported syntax)"
+                        .to_string(),
+                );
+            }
 
             Ok(muts)
         })
@@ -385,21 +579,27 @@ async fn execute_catalog_ddl_locked(
         // (view exists locally, but another pod may have already dropped it in CatalogStore!),
         // refresh local DuckDB ONCE and re-validate before treating it as a no-op!
         if mutations.is_empty() && upsert_mode == UpsertMode::CreateIfNotExists && !ine_refreshed {
+            check_precommit_abort("ine_refresh")?;
             ine_refreshed = true;
             refresh_local_under_ddl_lock(&store, &engine, &state).await?;
             continue;
         }
 
-        // Phase 2: Commit ALL mutations atomically in ONE database transaction (P1-01, P1-02, P1-07)
+        // FA-P1-06: Final pre-commit check — if caller timed out or cancelled before authoritative DB commit,
+        // abort cleanly WITHOUT writing to CatalogStore!
+        check_precommit_abort("store_commit")?;
+
+        // Phase 2 (point of no return): Commit ALL mutations atomically in ONE database transaction
+        tracing::debug!(op_id = %op_id, attempt, mutations = mutations.len(), "Catalog DDL entering authoritative commit");
         let assigned = match store.apply_mutations(&mutations, &instance_id).await {
             Ok(a) => a,
             Err(e)
                 if attempt + 1 < MAX_STALE_ATTEMPTS
                     && e.to_string().contains("STALE_BASE_REV") =>
             {
-                // P0-04 Blocker #1: Another pod updated the view since our last sync.
-                // Immediately refresh local DuckDB to authoritative definition (D2) and re-validate + retry!
+                check_precommit_abort("stale_retry_refresh")?;
                 tracing::debug!(
+                    op_id = %op_id,
                     attempt = attempt + 1,
                     error = %e,
                     "Stale base revision detected during catalog DDL; refreshing local catalog and retrying"
@@ -407,7 +607,10 @@ async fn execute_catalog_ddl_locked(
                 refresh_local_under_ddl_lock(&store, &engine, &state).await?;
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                tracing::warn!(op_id = %op_id, error = %e, "Catalog DDL commit failed");
+                return Err(e);
+            }
         };
 
         // If `CreateIfNotExists` observed an already-existing authoritative view (applied == false),
@@ -461,44 +664,46 @@ fn snapshot_non_main_views(
     conn: &duckdb::Connection,
 ) -> Result<
     (
-        Vec<(String, String, String, Option<String>)>,
-        Vec<(String, String, String, String)>,
+        Vec<(String, String, String, String, Option<String>)>,
+        Vec<(String, String, String, String, String)>,
     ),
     String,
 > {
+    // FA-P1-09: Cover ALL foreign catalogs (`database_name <> current_database()`) AND non-main schemas!
     let mut stmt = conn
         .prepare(
-            "SELECT schema_name, view_name, COALESCE(sql, ''), comment \
+            "SELECT database_name, schema_name, view_name, COALESCE(sql, ''), comment \
              FROM duckdb_views() \
-             WHERE internal = false AND database_name = current_database() AND schema_name <> 'main' \
-             ORDER BY schema_name, view_name",
+             WHERE internal = false AND (database_name <> current_database() OR schema_name <> 'main') \
+             ORDER BY database_name, schema_name, view_name",
         )
-        .map_err(|e| format!("Prepare non-main views snapshot failed: {e}"))?;
+        .map_err(|e| format!("Prepare non-main/foreign views snapshot failed: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })
-        .map_err(|e| format!("Query non-main views snapshot failed: {e}"))?;
+        .map_err(|e| format!("Query non-main/foreign views snapshot failed: {e}"))?;
     let mut views = Vec::new();
     for r in rows {
-        views.push(r.map_err(|e| format!("Read non-main view row failed: {e}"))?);
+        views.push(r.map_err(|e| format!("Read non-main/foreign view row failed: {e}"))?);
     }
 
-    // P1-05: Also snapshot non-main column comments so `COMMENT ON COLUMN aux.v.x` is detected & rejected!
     let mut cstmt = conn
         .prepare(
-            "SELECT schema_name, table_name, column_name, comment \
+            "SELECT database_name, schema_name, table_name, column_name, comment \
              FROM duckdb_columns() \
-             WHERE internal = false AND database_name = current_database() \
-               AND schema_name <> 'main' AND comment IS NOT NULL \
-             ORDER BY schema_name, table_name, column_name",
+             WHERE internal = false \
+               AND (database_name <> current_database() OR schema_name <> 'main') \
+               AND comment IS NOT NULL \
+             ORDER BY database_name, schema_name, table_name, column_name",
         )
-        .map_err(|e| format!("Prepare non-main col comments snapshot failed: {e}"))?;
+        .map_err(|e| format!("Prepare non-main/foreign col comments snapshot failed: {e}"))?;
     let crows = cstmt
         .query_map([], |r| {
             Ok((
@@ -506,14 +711,129 @@ fn snapshot_non_main_views(
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })
-        .map_err(|e| format!("Query non-main col comments snapshot failed: {e}"))?;
+        .map_err(|e| format!("Query non-main/foreign col comments snapshot failed: {e}"))?;
     let mut col_comments = Vec::new();
     for r in crows {
-        col_comments.push(r.map_err(|e| format!("Read non-main col comment row failed: {e}"))?);
+        col_comments.push(r.map_err(|e| format!("Read non-main/foreign col comment row failed: {e}"))?);
     }
     Ok((views, col_comments))
+}
+
+/// Strict pre-validation target check (FA-P1-09): parses the target object of every Catalog DDL
+/// (`CREATE VIEW`, `DROP VIEW`, `ALTER VIEW`, `COMMENT ON VIEW`, `COMMENT ON COLUMN`) and
+/// explicitly rejects foreign catalogs (`cat != current_db`), non-`main` schemas, or malformed targets!
+fn validate_catalog_ddl_target_precheck(sql: &str, current_db: &str) -> Result<(), String> {
+    let tokens = tokenize_preserving_case(sql);
+    let mut idx = 0usize;
+    let first = tokens
+        .get(idx)
+        .ok_or_else(|| "Empty catalog DDL statement".to_string())?;
+    fn read_qualified<'a>(tokens: &'a [String], start: usize) -> Result<(Vec<&'a str>, usize), String> {
+        let mut i = start;
+        let tok = tokens
+            .get(i)
+            .ok_or_else(|| "Missing target object name in catalog DDL".to_string())?;
+        if matches!(tok.as_str(), "." | ";" | "(" | ")") {
+            return Err(format!("Invalid target token '{tok}' in catalog DDL"));
+        }
+        let mut parts = vec![tok.as_str()];
+        i += 1;
+        while tokens.get(i).map(|s| s.as_str()) == Some(".") {
+            i += 1;
+            let next = tokens
+                .get(i)
+                .ok_or_else(|| "Dangling '.' in catalog DDL target name".to_string())?;
+            if matches!(next.as_str(), "." | ";" | "(" | ")") {
+                return Err(format!("Invalid target token '{next}' after '.' in catalog DDL"));
+            }
+            parts.push(next.as_str());
+            i += 1;
+        }
+        Ok((parts, i))
+    }
+
+    if first.eq_ignore_ascii_case("CREATE") {
+        idx += 1;
+        if tokens.get(idx).map(|s| s.eq_ignore_ascii_case("OR")).unwrap_or(false)
+            && tokens.get(idx + 1).map(|s| s.eq_ignore_ascii_case("REPLACE")).unwrap_or(false)
+        {
+            idx += 2;
+        }
+        if !tokens.get(idx).map(|s| s.eq_ignore_ascii_case("VIEW")).unwrap_or(false) {
+            return Err("Only CREATE [OR REPLACE] VIEW is supported in catalog DDL".to_string());
+        }
+        idx += 1;
+        if tokens.get(idx).map(|s| s.eq_ignore_ascii_case("IF")).unwrap_or(false)
+            && tokens.get(idx + 1).map(|s| s.eq_ignore_ascii_case("NOT")).unwrap_or(false)
+            && tokens.get(idx + 2).map(|s| s.eq_ignore_ascii_case("EXISTS")).unwrap_or(false)
+        {
+            idx += 3;
+        }
+        let (parts, _) = read_qualified(&tokens, idx)?;
+        let _ = extract_managed_main_name(&parts, current_db)?;
+        Ok(())
+    } else if first.eq_ignore_ascii_case("DROP") {
+        match parse_drop_view_target_checked(sql, current_db) {
+            DropParseResult::ManagedMain(_) => Ok(()),
+            DropParseResult::RejectedForeign(msg) => Err(msg),
+            DropParseResult::NotDropView => {
+                Err("Only DROP VIEW [IF EXISTS] in managed main schema is supported".to_string())
+            }
+        }
+    } else if first.eq_ignore_ascii_case("ALTER") {
+        idx += 1;
+        if !tokens.get(idx).map(|s| s.eq_ignore_ascii_case("VIEW")).unwrap_or(false) {
+            return Err("Only ALTER VIEW is supported in catalog DDL".to_string());
+        }
+        idx += 1;
+        if tokens.get(idx).map(|s| s.eq_ignore_ascii_case("IF")).unwrap_or(false)
+            && tokens.get(idx + 1).map(|s| s.eq_ignore_ascii_case("EXISTS")).unwrap_or(false)
+        {
+            idx += 2;
+        }
+        let (src_parts, next_i) = read_qualified(&tokens, idx)?;
+        let _ = extract_managed_main_name(&src_parts, current_db)?;
+        if tokens.get(next_i).map(|s| s.eq_ignore_ascii_case("RENAME")).unwrap_or(false)
+            && tokens.get(next_i + 1).map(|s| s.eq_ignore_ascii_case("TO")).unwrap_or(false)
+        {
+            let (dst_parts, _) = read_qualified(&tokens, next_i + 2)?;
+            let _ = extract_managed_main_name(&dst_parts, current_db)?;
+        }
+        Ok(())
+    } else if first.eq_ignore_ascii_case("COMMENT") {
+        idx += 1;
+        if !tokens.get(idx).map(|s| s.eq_ignore_ascii_case("ON")).unwrap_or(false) {
+            return Err("Malformed COMMENT statement".to_string());
+        }
+        idx += 1;
+        let obj_kind = tokens
+            .get(idx)
+            .ok_or_else(|| "Missing object kind in COMMENT ON".to_string())?;
+        idx += 1;
+        if obj_kind.eq_ignore_ascii_case("VIEW") {
+            let (parts, _) = read_qualified(&tokens, idx)?;
+            let _ = extract_managed_main_name(&parts, current_db)?;
+            Ok(())
+        } else if obj_kind.eq_ignore_ascii_case("COLUMN") {
+            let (parts, _) = read_qualified(&tokens, idx)?;
+            if parts.len() < 2 {
+                return Err("COMMENT ON COLUMN requires <view>.<column>".to_string());
+            }
+            let _ = extract_managed_main_name(&parts[..parts.len() - 1], current_db)?;
+            Ok(())
+        } else {
+            Err(format!(
+                "COMMENT ON {obj_kind} is not supported in stateless multi-instance mode (only VIEW/COLUMN)"
+            ))
+        }
+    } else {
+        Err(format!(
+            "Unsupported catalog DDL statement starting with '{first}'"
+        ))
+    }
 }
 
 /// Determine authoritative upsert mode from leading SQL keywords (P1-02).
@@ -1354,18 +1674,20 @@ mod tests {
         let state = Arc::new(CatalogState::new());
         let coord = CatalogCoordinator::new(store.clone(), engine.clone(), state.clone(), "pod-1".into());
 
-        // Start DDL 1 (R1) with a tight timeout that expires while apply_mutations is paused
+        // Start DDL 1 (R1) and drop the outer RPC future deterministically AFTER Phase 2
+        // (`store.apply_mutations`) has ALREADY begun (simulating timeout/disconnect waiting for DB ACK).
         let entered_c = entered.clone();
-        let entered_fut = entered_c.notified();
-        let timed_out = tokio::time::timeout(
-            std::time::Duration::from_millis(80),
-            coord.execute_catalog_ddl("CREATE OR REPLACE VIEW v_lock AS SELECT 1 AS ver"),
-        )
-        .await;
-        assert!(timed_out.is_err(), "Outer RPC wait should time out while store is paused");
-        entered_fut.await;
+        let rpc_fut = coord.execute_catalog_ddl("CREATE OR REPLACE VIEW v_lock AS SELECT 1 AS ver");
+        tokio::pin!(rpc_fut);
+        tokio::select! {
+            _ = &mut rpc_fut => panic!("DDL 1 should remain paused inside DelayedStore::apply_mutations"),
+            _ = entered_c.notified() => {
+                // Phase 2 has entered `apply_mutations`; now drop the outer RPC future!
+            }
+        }
+        drop(rpc_fut);
 
-        // Even AFTER outer RPC future was dropped on timeout, ddl_mutex MUST STILL be held!
+        // Even AFTER outer RPC future was dropped mid-commit, ddl_mutex MUST STILL be held!
         assert!(
             engine.ddl_mutex.try_lock().is_err(),
             "R3-P0-01 VIOLATED: ddl_mutex was released before detached DDL task finished!"
@@ -1420,19 +1742,113 @@ mod tests {
             revision: 5,
         });
 
-        // Attempting COMMENT ON VIEW v_quar on unconfirmed D1 MUST FAIL with STALE_BASE_REV
-        // (expected 0 != authoritative 5) instead of confirming D1 at rev=6 and masking D2!
+        // Attempting COMMENT ON VIEW v_quar on unconfirmed D1 MUST FAIL (first STALE_BASE_REV
+        // triggers inline refresh which drops stale local D1 on quarantine under FA-P1-08, so retry
+        // fails with `does not exist`), NEVER confirming D1 at rev=6 and leaving stale D1 gone!
         let err = coord
             .execute_catalog_ddl("COMMENT ON VIEW v_quar IS 'should_fail'")
             .await
             .unwrap_err();
+        let err_s = err.to_string();
         assert!(
-            err.to_string().contains("STALE_BASE_REV"),
-            "Expected STALE_BASE_REV rejecting unconfirmed D1 comment, got: {err}"
+            err_s.contains("STALE_BASE_REV") || err_s.contains("does not exist"),
+            "Expected STALE_BASE_REV or quarantined view drop error, got: {err_s}"
         );
         assert!(
             !state.applied_view_revs.contains_key("v_quar"),
             "Unconfirmed local D1 must NEVER be confirmed in applied_view_revs!"
         );
+        let conn = engine.open_dedicated_connection().unwrap();
+        assert!(
+            conn.query_row("SELECT * FROM v_quar", [], |r| r.get::<_, i32>(0))
+                .is_err(),
+            "FA-P1-08: stale local D1 must be dropped after inline refresh quarantines D2!"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fa_p1_06_timed_out_queued_ddl_aborts_before_store_commit() {
+        let store = Arc::new(MemoryCatalogStore::new());
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state = Arc::new(CatalogState::new());
+        let coord = CatalogCoordinator::new(store.clone(), engine.clone(), state, "pod-1".into());
+
+        // Hold ddl_mutex to simulate a slow preceding DDL blocking the queue
+        let held_guard = engine.ddl_mutex.clone().lock_owned().await;
+        let deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        let err = coord
+            .execute_catalog_ddl_with_deadline(
+                "CREATE VIEW v_queued_timeout AS SELECT 1 AS x",
+                deadline,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, FlightSqlError::DeadlineExceeded(_)),
+            "Expected DeadlineExceeded for queued DDL, got: {err}"
+        );
+
+        // Release preceding lock and allow any lingering task to settle
+        drop(held_guard);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let all = store.load_all().await.unwrap();
+        assert!(
+            all.records.is_empty(),
+            "FA-P1-06 VIOLATED: timed-out queued DDL still committed to CatalogStore!"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fa_p1_09_foreign_catalog_ddl_rejected_and_fa_p1_10_case_canonical_key() {
+        let store = Arc::new(MemoryCatalogStore::new());
+        let engine = Arc::new(Engine::open(EngineConfig::default()).unwrap());
+        let state = Arc::new(CatalogState::new());
+        let coord = CatalogCoordinator::new(store.clone(), engine.clone(), state, "pod-1".into());
+
+        {
+            let conn = engine.open_dedicated_connection().unwrap();
+            conn.execute_batch(
+                "ATTACH ':memory:' AS aux_cat;
+                 CREATE VIEW aux_cat.main.ext_v AS SELECT 1 AS x;",
+            )
+            .unwrap();
+        }
+
+        // FA-P1-09: Foreign-catalog DDL (CREATE / COMMENT ON COLUMN / DROP) MUST explicitly fail, NEVER Ok(0)!
+        for foreign_sql in [
+            "COMMENT ON COLUMN aux_cat.main.ext_v.x IS 'ext_comment'",
+            "CREATE VIEW aux_cat.main.ext_v2 AS SELECT 2 AS y",
+            "DROP VIEW aux_cat.main.ext_v",
+            "COMMENT ON VIEW aux_cat.main.ext_v IS 'ext_view_comment'",
+        ] {
+            let res = coord.execute_catalog_ddl(foreign_sql).await;
+            assert!(
+                res.is_err(),
+                "FA-P1-09 VIOLATED: foreign-catalog DDL returned Ok instead of Err: {foreign_sql}"
+            );
+        }
+
+        // FA-P1-10: Case-variant view names (`CaseView` vs `caseview`) map to ONE canonical key!
+        coord
+            .execute_catalog_ddl("CREATE VIEW CaseView AS SELECT 1 AS val")
+            .await
+            .unwrap();
+        coord
+            .execute_catalog_ddl("CREATE OR REPLACE VIEW caseview AS SELECT 2 AS val")
+            .await
+            .unwrap();
+
+        let delta = store.load_all().await.unwrap();
+        assert_eq!(
+            delta.records.len(),
+            1,
+            "FA-P1-10 VIOLATED: case-variant views created duplicate catalog records!"
+        );
+        let conn = engine.open_dedicated_connection().unwrap();
+        let val: i32 = conn
+            .query_row("SELECT val FROM CaseView", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, 2);
     }
 }

@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use duckdb::Connection;
 
-use crate::config::{escape_sql_literal, redact_sql, S3SecretConfig};
+use crate::config::{escape_sql_literal, sanitize_error_message, S3SecretConfig};
 use crate::run_mode::RunMode;
 use pool::{create_pool, DuckDbPool};
-use spool::ResultSpool;
+use spool::{MemoryBudget, ResultSpool};
 
 /// Core DuckDB extensions required for production operation (Fail-Fast if missing when offline dir is set).
 const CORE_EXTENSIONS: &[&str] = &["httpfs", "aws", "icu", "json"];
@@ -143,6 +143,36 @@ impl RawConn {
             Ok(())
         }
     }
+
+    /// Execute a SQL statement/batch via `duckdb_query` and return `duckdb_rows_changed`.
+    pub fn exec_update_sql(&self, sql: &str) -> Result<i64, String> {
+        let c_sql = CString::new(sql).map_err(|e| e.to_string())?;
+        let mut res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
+        let state = unsafe { libduckdb_sys::duckdb_query(self.ptr, c_sql.as_ptr(), &mut res) };
+        let out = if state != libduckdb_sys::DuckDBSuccess {
+            let msg = unsafe {
+                let p = libduckdb_sys::duckdb_result_error(&mut res);
+                if p.is_null() {
+                    "duckdb_query failed".to_string()
+                } else {
+                    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+                }
+            };
+            Err(msg)
+        } else {
+            let changed = unsafe { libduckdb_sys::duckdb_rows_changed(&mut res) };
+            Ok(changed as i64)
+        };
+        unsafe {
+            libduckdb_sys::duckdb_destroy_result(&mut res);
+        }
+        out
+    }
+
+    /// Execute a scalar query returning a single string value (used for `txid_current()` verification).
+    pub fn query_scalar_string(&self, sql: &str) -> Result<String, String> {
+        crate::engine::readonly_exec::query_scalar_string_raw(self, sql)
+    }
 }
 
 impl Drop for RawConn {
@@ -177,6 +207,9 @@ pub struct EngineConfig {
     pub pool_size: usize,
     pub query_timeout: u64,
     pub copy_timeout: u64,
+    pub prepare_timeout_secs: u64,
+    pub metadata_timeout_secs: u64,
+    pub max_exec_memory_bytes: usize,
     pub print_queries: bool,
     pub run_mode: RunMode,
     pub has_admin_password: bool,
@@ -201,6 +234,9 @@ impl Default for EngineConfig {
             pool_size: 8,
             query_timeout: 0,
             copy_timeout: 660,
+            prepare_timeout_secs: 30,
+            metadata_timeout_secs: 60,
+            max_exec_memory_bytes: 256 * 1024 * 1024,
             print_queries: false,
             run_mode: RunMode::SingleNode,
             has_admin_password: false,
@@ -208,10 +244,12 @@ impl Default for EngineConfig {
     }
 }
 
-/// Core DuckDB execution engine encapsulating SharedDb, zero-unsafe pool, spool, and configuration.
+/// Core DuckDB execution engine encapsulating SharedDb, zero-unsafe pool, global memory budget,
+/// spool, and configuration.
 pub struct Engine {
     pub shared_db: Arc<SharedDb>,
     pub pool: DuckDbPool,
+    pub memory_budget: Arc<MemoryBudget>,
     pub spool: Arc<ResultSpool>,
     pub config: EngineConfig,
     pub ddl_mutex: Arc<tokio::sync::Mutex<()>>,
@@ -321,27 +359,31 @@ impl Engine {
             }
         }
 
-        // 7. Silently inject structured S3 TEMPORARY SECRET (never logged or echoed in errors, P1-20)
+        // 7. Silently inject structured S3 TEMPORARY SECRET (never logged or echoed in errors, P1-20 / FA-P1-12)
         if config.s3_secret.is_configured() {
             let secret_sql = config.s3_secret.to_secret_sql();
             conn.execute_batch(&secret_sql).map_err(|e| {
                 format!(
                     "Failed to configure S3 secret (credentials redacted): {}",
-                    redact_sql(&e.to_string())
+                    sanitize_error_message(&e.to_string())
                 )
             })?;
             tracing::info!(
-                endpoint = %config.s3_secret.endpoint,
+                endpoint = %sanitize_error_message(&config.s3_secret.endpoint),
                 region = %config.s3_secret.region,
                 use_ssl = config.s3_secret.use_ssl,
                 "Configured DuckDB TEMPORARY S3 secret"
             );
         }
 
-        // 8. Run user INIT_SQL via execute_batch (redact any sensitive SQL fragments in error diagnostics, P1-20)
+        // 8. Run user INIT_SQL via execute_batch (sanitize any credentials/URIs in error diagnostics, FA-P1-12)
         if !config.init_sql.trim().is_empty() {
-            conn.execute_batch(&config.init_sql)
-                .map_err(|e| format!("INIT_SQL execution failed: {}", redact_sql(&e.to_string())))?;
+            conn.execute_batch(&config.init_sql).map_err(|e| {
+                format!(
+                    "INIT_SQL execution failed: {}",
+                    sanitize_error_message(&e.to_string())
+                )
+            })?;
         }
 
         // 9. Lock kernel sandbox LAST (after extensions, spill dir, S3 secret, and INIT_SQL)
@@ -372,13 +414,20 @@ impl Engine {
             },
         )?;
 
-        // Bounded result spool for unpreparable read-only queries (e.g. PIVOT):
-        // max 128 entries, max 256 MiB, 120s TTL
-        let spool = Arc::new(ResultSpool::new(128, 256 * 1024 * 1024, 120));
+        // Unified process-wide execution/parameter/spool memory budget (FA-P1-04)
+        let budget_bytes = config.max_exec_memory_bytes.max(1024 * 1024);
+        let memory_budget = Arc::new(MemoryBudget::new(budget_bytes));
+        let spool = Arc::new(ResultSpool::with_budget(
+            128,
+            budget_bytes,
+            120,
+            memory_budget.clone(),
+        ));
 
         Ok(Self {
             shared_db,
             pool,
+            memory_budget,
             spool,
             config,
             ddl_mutex: Arc::new(tokio::sync::Mutex::new(())),

@@ -43,6 +43,7 @@ pub struct AuthConfig {
     pub jwt_ttl_secs: u64,
     pub keys: DerivedKeys,
     pub keys_previous: Option<DerivedKeys>,
+    pub previous_expires_at: Option<u64>,
 }
 
 impl std::fmt::Debug for AuthConfig {
@@ -74,6 +75,7 @@ impl AuthConfig {
             jwt_ttl_secs: jwt_ttl_secs.max(60),
             keys,
             keys_previous: None,
+            previous_expires_at: None,
         }
     }
 
@@ -87,6 +89,14 @@ impl AuthConfig {
     pub fn with_previous_secret(mut self, previous_secret: &str) -> Self {
         if !previous_secret.is_empty() {
             self.keys_previous = Some(derive_keys(previous_secret));
+        }
+        self
+    }
+
+    /// Optional Unix epoch deadline (seconds) after which `keys_previous` is automatically revoked (FA-P1-13).
+    pub fn with_previous_secret_expiry(mut self, expires_at: u64) -> Self {
+        if expires_at > 0 {
+            self.previous_expires_at = Some(expires_at);
         }
         self
     }
@@ -119,15 +129,21 @@ impl AuthConfig {
             });
         }
         if let Some(ref prev_keys) = self.keys_previous {
-            if let Ok(data) = decode::<Claims>(
-                token,
-                &DecodingKey::from_secret(&prev_keys.jwt_signing_key),
-                &Validation::default(),
-            ) {
-                return Ok(AuthResult {
-                    username: data.claims.sub,
-                    role: data.claims.role,
-                });
+            let prev_active = self
+                .previous_expires_at
+                .map(|exp| now_secs() < exp)
+                .unwrap_or(true);
+            if prev_active {
+                if let Ok(data) = decode::<Claims>(
+                    token,
+                    &DecodingKey::from_secret(&prev_keys.jwt_signing_key),
+                    &Validation::default(),
+                ) {
+                    return Ok(AuthResult {
+                        username: data.claims.sub,
+                        role: data.claims.role,
+                    });
+                }
             }
         }
         Err(current_result.unwrap_err().to_string())
@@ -176,7 +192,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_secs()
 }
 
@@ -372,6 +388,12 @@ mod tests {
         let res = new_cfg.validate_token(&tok).unwrap();
         assert_eq!(res.username, "u");
         assert_eq!(res.role, "admin");
+
+        // FA-P1-13: Expired previous key immediately revokes old tokens
+        let expired_cfg = AuthConfig::new("u".into(), "p".into(), "new-secret-32-bytes-yyyyyyyyyyyy".into(), 3600)
+            .with_previous_secret("old-secret-32-bytes-xxxxxxxxxxxx")
+            .with_previous_secret_expiry(1);
+        assert!(expired_cfg.validate_token(&tok).is_err());
     }
 
     #[test]

@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use crate::catalog::{
-    AppliedMutationResult, CatalogDelta, CatalogFingerprint, CatalogMutation, CatalogStore,
-    UpsertMode, ViewRecord,
+    canonical_view_key, AppliedMutationResult, CatalogDelta, CatalogFingerprint, CatalogMutation,
+    CatalogStore, UpsertMode, ViewRecord,
 };
 use crate::error::FlightSqlError;
 
@@ -47,7 +47,7 @@ impl MemoryCatalogStore {
         if rec.revision > g.rev {
             g.rev = rec.revision;
         }
-        g.views.insert(rec.view_name.clone(), rec);
+        g.views.insert(canonical_view_key(&rec.view_name), rec);
     }
 }
 
@@ -86,7 +86,15 @@ impl CatalogStore for MemoryCatalogStore {
         let mut records: Vec<ViewRecord> = g
             .views
             .values()
-            .filter(|v| v.revision > applied_revs.get(&v.view_name).copied().unwrap_or(0))
+            .filter(|v| {
+                let ckey = canonical_view_key(&v.view_name);
+                let seen = applied_revs
+                    .get(&ckey)
+                    .or_else(|| applied_revs.get(&v.view_name))
+                    .copied()
+                    .unwrap_or(0);
+                v.revision > seen
+            })
             .cloned()
             .collect();
         records.sort_by_key(|v| v.revision);
@@ -122,7 +130,8 @@ impl CatalogStore for MemoryCatalogStore {
                     depends_on,
                     mode,
                 } => {
-                    if let Some(existing) = staged.get(view_name) {
+                    let vkey = canonical_view_key(view_name);
+                    if let Some(existing) = staged.get(&vkey) {
                         if !existing.deleted {
                             match mode {
                                 UpsertMode::CreateStrict => {
@@ -132,7 +141,7 @@ impl CatalogStore for MemoryCatalogStore {
                                 }
                                 UpsertMode::CreateIfNotExists => {
                                     assigned.push(AppliedMutationResult {
-                                        view_name: view_name.clone(),
+                                        view_name: existing.view_name.clone(),
                                         revision: existing.revision,
                                         applied: false,
                                     });
@@ -145,7 +154,7 @@ impl CatalogStore for MemoryCatalogStore {
                     staged_rev += 1;
                     let rev = staged_rev;
                     staged.insert(
-                        view_name.clone(),
+                        vkey,
                         ViewRecord {
                             view_name: view_name.clone(),
                             view_sql: view_sql.clone(),
@@ -167,7 +176,8 @@ impl CatalogStore for MemoryCatalogStore {
                     comment,
                     expected_base_rev,
                 } => {
-                    let Some(v) = staged.get_mut(view_name) else {
+                    let vkey = canonical_view_key(view_name);
+                    let Some(v) = staged.get_mut(&vkey) else {
                         return Err(FlightSqlError::InvalidArgument(format!(
                             "View '{view_name}' does not exist"
                         )));
@@ -178,7 +188,7 @@ impl CatalogStore for MemoryCatalogStore {
                         )));
                     }
                     if let Some(exp) = expected_base_rev {
-                        let base_rev = initial_revs.get(view_name).copied().unwrap_or(v.revision);
+                        let base_rev = initial_revs.get(&vkey).copied().unwrap_or(v.revision);
                         if base_rev != *exp {
                             return Err(FlightSqlError::CatalogStore(format!(
                                 "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {base_rev}"
@@ -190,7 +200,7 @@ impl CatalogStore for MemoryCatalogStore {
                     v.view_comment = comment.clone();
                     v.revision = rev;
                     assigned.push(AppliedMutationResult {
-                        view_name: view_name.clone(),
+                        view_name: v.view_name.clone(),
                         revision: rev,
                         applied: true,
                     });
@@ -201,7 +211,8 @@ impl CatalogStore for MemoryCatalogStore {
                     comment,
                     expected_base_rev,
                 } => {
-                    let Some(v) = staged.get_mut(view_name) else {
+                    let vkey = canonical_view_key(view_name);
+                    let Some(v) = staged.get_mut(&vkey) else {
                         return Err(FlightSqlError::InvalidArgument(format!(
                             "View '{view_name}' does not exist"
                         )));
@@ -212,7 +223,7 @@ impl CatalogStore for MemoryCatalogStore {
                         )));
                     }
                     if let Some(exp) = expected_base_rev {
-                        let base_rev = initial_revs.get(view_name).copied().unwrap_or(v.revision);
+                        let base_rev = initial_revs.get(&vkey).copied().unwrap_or(v.revision);
                         if base_rev != *exp {
                             return Err(FlightSqlError::CatalogStore(format!(
                                 "STALE_BASE_REV: view '{view_name}' expected rev {exp}, authoritative rev {base_rev}"
@@ -231,16 +242,17 @@ impl CatalogStore for MemoryCatalogStore {
                     }
                     v.revision = rev;
                     assigned.push(AppliedMutationResult {
-                        view_name: view_name.clone(),
+                        view_name: v.view_name.clone(),
                         revision: rev,
                         applied: true,
                     });
                 }
                 CatalogMutation::DeleteView { view_name } => {
+                    let vkey = canonical_view_key(view_name);
                     staged_rev += 1;
                     let rev = staged_rev;
                     staged.insert(
-                        view_name.clone(),
+                        vkey,
                         ViewRecord {
                             view_name: view_name.clone(),
                             view_sql: String::new(),
@@ -264,7 +276,9 @@ impl CatalogStore for MemoryCatalogStore {
                     depends_on,
                     expected_base_rev,
                 } => {
-                    let Some(src) = staged.get(old_name).cloned() else {
+                    let old_key = canonical_view_key(old_name);
+                    let new_key = canonical_view_key(new_name);
+                    let Some(src) = staged.get(&old_key).cloned() else {
                         return Err(FlightSqlError::InvalidArgument(format!(
                             "View '{old_name}' does not exist"
                         )));
@@ -274,7 +288,7 @@ impl CatalogStore for MemoryCatalogStore {
                             "View '{old_name}' was deleted"
                         )));
                     }
-                    if let Some(dst) = staged.get(new_name) {
+                    if let Some(dst) = staged.get(&new_key) {
                         if !dst.deleted {
                             return Err(FlightSqlError::InvalidArgument(format!(
                                 "Catalog Error: View with name \"{new_name}\" already exists!"
@@ -282,7 +296,7 @@ impl CatalogStore for MemoryCatalogStore {
                         }
                     }
                     if let Some(exp) = expected_base_rev {
-                        let base_rev = initial_revs.get(old_name).copied().unwrap_or(src.revision);
+                        let base_rev = initial_revs.get(&old_key).copied().unwrap_or(src.revision);
                         if base_rev != *exp {
                             return Err(FlightSqlError::CatalogStore(format!(
                                 "STALE_BASE_REV: view '{old_name}' expected rev {exp}, authoritative rev {base_rev}"
@@ -292,7 +306,7 @@ impl CatalogStore for MemoryCatalogStore {
                     staged_rev += 1;
                     let rev_new = staged_rev;
                     staged.insert(
-                        new_name.clone(),
+                        new_key,
                         ViewRecord {
                             view_name: new_name.clone(),
                             view_sql: new_view_sql.clone(),
@@ -306,9 +320,9 @@ impl CatalogStore for MemoryCatalogStore {
                     staged_rev += 1;
                     let rev_old = staged_rev;
                     staged.insert(
-                        old_name.clone(),
+                        old_key,
                         ViewRecord {
-                            view_name: old_name.clone(),
+                            view_name: src.view_name.clone(),
                             view_sql: String::new(),
                             view_comment: None,
                             column_comments: BTreeMap::new(),
@@ -323,7 +337,7 @@ impl CatalogStore for MemoryCatalogStore {
                         applied: true,
                     });
                     assigned.push(AppliedMutationResult {
-                        view_name: old_name.clone(),
+                        view_name: src.view_name,
                         revision: rev_old,
                         applied: true,
                     });

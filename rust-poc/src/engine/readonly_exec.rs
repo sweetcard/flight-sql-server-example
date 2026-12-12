@@ -319,8 +319,9 @@ impl<'a> VerifiedPreparedStmt<'a> {
         params: &[DuckValue],
     ) -> Result<VerifiedArrowStream, String> {
         let prepared_ptr = self.prepared.0;
-        unsafe {
-            libduckdb_sys::duckdb_clear_bindings(prepared_ptr);
+        let clr_rc = unsafe { libduckdb_sys::duckdb_clear_bindings(prepared_ptr) };
+        if clr_rc != libduckdb_sys::DuckDBSuccess {
+            return Err("Failed to clear previous DuckDB statement bindings".to_string());
         }
         for (idx, val) in params.iter().enumerate() {
             let one_based = (idx + 1) as u64;
@@ -338,6 +339,209 @@ impl<'a> VerifiedPreparedStmt<'a> {
         }
 
         VerifiedArrowStream::from_result(self.raw, res_guard)
+    }
+}
+
+/// Prepared statement handle for read-write `RawConn` (used by explicit read-write transactions
+/// so Prepare, Stream, and Update all bind and execute directly on the exact same transaction
+/// MVCC snapshot while natively rejecting SQL transaction-control statements, FA-P1-01 / FA-P1-03).
+pub struct RawPreparedStmt<'a> {
+    raw: &'a RawConn,
+    prepared: PreparedGuard,
+}
+
+impl<'a> RawPreparedStmt<'a> {
+    /// Prepare a single SQL statement on `raw`, rejecting native `DUCKDB_STATEMENT_TYPE_TRANSACTION` (FA-P1-01).
+    pub fn prepare(raw: &'a RawConn, sql: &str) -> Result<Self, String> {
+        let c_sql = CString::new(sql).map_err(|e| format!("SQL contains NUL byte: {e}"))?;
+        let mut extracted_ptr: libduckdb_sys::duckdb_extracted_statements = ptr::null_mut();
+        let stmt_count = unsafe {
+            libduckdb_sys::duckdb_extract_statements(raw.as_ptr(), c_sql.as_ptr(), &mut extracted_ptr)
+        };
+        let _extracted = ExtractedGuard(extracted_ptr);
+
+        if stmt_count == 0 {
+            let err_msg = unsafe {
+                let err_ptr = libduckdb_sys::duckdb_extract_statements_error(extracted_ptr);
+                if err_ptr.is_null() {
+                    "Failed to parse SQL statement".to_string()
+                } else {
+                    CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                }
+            };
+            return Err(err_msg);
+        }
+
+        let mut prepared_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
+        let prep_state = unsafe {
+            libduckdb_sys::duckdb_prepare_extracted_statement(
+                raw.as_ptr(),
+                extracted_ptr,
+                0,
+                &mut prepared_ptr,
+            )
+        };
+        let prepared = PreparedGuard(prepared_ptr);
+        if prep_state != libduckdb_sys::DuckDBSuccess || prepared.0.is_null() {
+            let err_msg = unsafe {
+                let err_ptr = libduckdb_sys::duckdb_prepare_error(prepared.0);
+                if err_ptr.is_null() {
+                    "Unknown DuckDB prepare error".to_string()
+                } else {
+                    CStr::from_ptr(err_ptr).to_string_lossy().into_owned()
+                }
+            };
+            return Err(err_msg);
+        }
+
+        let c_type = unsafe { libduckdb_sys::duckdb_prepared_statement_type(prepared.0) };
+        if c_type == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_TRANSACTION {
+            return Err(
+                "INVALID_ARGUMENT: Explicit SQL transaction control is not allowed via user SQL; use Flight SQL BeginTransaction/EndTransaction API"
+                    .to_string(),
+            );
+        }
+
+        Ok(Self { raw, prepared })
+    }
+
+    /// Bind parameters and stream Arrow result batches directly on this transaction handle.
+    pub fn bind_and_execute_streaming(
+        &self,
+        params: &[DuckValue],
+    ) -> Result<VerifiedArrowStream, String> {
+        let prepared_ptr = self.prepared.0;
+        let clr_rc = unsafe { libduckdb_sys::duckdb_clear_bindings(prepared_ptr) };
+        if clr_rc != libduckdb_sys::DuckDBSuccess {
+            return Err("Failed to clear previous DuckDB statement bindings".to_string());
+        }
+        for (idx, val) in params.iter().enumerate() {
+            bind_duckdb_value(prepared_ptr, (idx + 1) as u64, val)?;
+        }
+
+        let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libduckdb_sys::duckdb_execute_prepared_streaming(prepared_ptr, &mut raw_res) };
+        let mut res_guard = DuckDbResultGuard(raw_res);
+
+        if rc != libduckdb_sys::DuckDBSuccess {
+            let err_msg = result_error_string(&mut res_guard.0)
+                .unwrap_or_else(|| "duckdb_execute_prepared_streaming failed".to_string());
+            return Err(err_msg);
+        }
+
+        VerifiedArrowStream::from_result(self.raw, res_guard)
+    }
+
+    /// Bind parameters and execute an update statement, returning `duckdb_rows_changed`.
+    pub fn bind_and_execute_update(&self, params: &[DuckValue]) -> Result<i64, String> {
+        let prepared_ptr = self.prepared.0;
+        let clr_rc = unsafe { libduckdb_sys::duckdb_clear_bindings(prepared_ptr) };
+        if clr_rc != libduckdb_sys::DuckDBSuccess {
+            return Err("Failed to clear previous DuckDB statement bindings".to_string());
+        }
+        for (idx, val) in params.iter().enumerate() {
+            bind_duckdb_value(prepared_ptr, (idx + 1) as u64, val)?;
+        }
+
+        let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libduckdb_sys::duckdb_execute_prepared(prepared_ptr, &mut raw_res) };
+        let mut res_guard = DuckDbResultGuard(raw_res);
+
+        if rc != libduckdb_sys::DuckDBSuccess {
+            let err_msg = result_error_string(&mut res_guard.0)
+                .unwrap_or_else(|| "duckdb_execute_prepared failed".to_string());
+            return Err(err_msg);
+        }
+
+        let changed = unsafe { libduckdb_sys::duckdb_rows_changed(&mut res_guard.0) };
+        Ok(changed as i64)
+    }
+}
+
+/// Execute an unpreparable query (e.g. PIVOT/UNPIVOT/SUMMARIZE/SHOW) on a read-write `RawConn`,
+/// returning a `VerifiedArrowStream`. Callers MUST run `reject_native_transaction_control` on an
+/// isolated connection beforehand so speculative prepare errors never abort an open transaction.
+pub fn execute_raw_query_streaming(
+    raw: &RawConn,
+    sql: &str,
+) -> Result<VerifiedArrowStream, String> {
+    let c_sql = CString::new(sql).map_err(|e| format!("SQL contains NUL byte: {e}"))?;
+    let mut raw_res: libduckdb_sys::duckdb_result = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libduckdb_sys::duckdb_query(raw.as_ptr(), c_sql.as_ptr(), &mut raw_res) };
+    let mut res_guard = DuckDbResultGuard(raw_res);
+    if rc != libduckdb_sys::DuckDBSuccess {
+        let err_msg = result_error_string(&mut res_guard.0)
+            .unwrap_or_else(|| "duckdb_query failed".to_string());
+        return Err(err_msg);
+    }
+    VerifiedArrowStream::from_result(raw, res_guard)
+}
+
+/// Inspect EVERY statement in `sql` via `duckdb_extract_statements` and reject ANY statement
+/// whose native DuckDB statement type is `DUCKDB_STATEMENT_TYPE_TRANSACTION` (covers aliases,
+/// multi-statement batches, and exotic syntax without executing anything, FA-P1-01).
+pub fn reject_native_transaction_control(raw: &RawConn, sql: &str) -> Result<(), String> {
+    let c_sql = CString::new(sql).map_err(|e| format!("SQL contains NUL byte: {e}"))?;
+    let mut extracted_ptr: libduckdb_sys::duckdb_extracted_statements = ptr::null_mut();
+    let stmt_count = unsafe {
+        libduckdb_sys::duckdb_extract_statements(raw.as_ptr(), c_sql.as_ptr(), &mut extracted_ptr)
+    };
+    let _extracted = ExtractedGuard(extracted_ptr);
+
+    if stmt_count == 0 {
+        return Ok(());
+    }
+
+    for idx in 0..stmt_count {
+        let mut prepared_ptr: libduckdb_sys::duckdb_prepared_statement = ptr::null_mut();
+        let prep_state = unsafe {
+            libduckdb_sys::duckdb_prepare_extracted_statement(
+                raw.as_ptr(),
+                extracted_ptr,
+                idx,
+                &mut prepared_ptr,
+            )
+        };
+        let prepared = PreparedGuard(prepared_ptr);
+        if prep_state == libduckdb_sys::DuckDBSuccess && !prepared.0.is_null() {
+            let c_type = unsafe { libduckdb_sys::duckdb_prepared_statement_type(prepared.0) };
+            if c_type == libduckdb_sys::duckdb_statement_type_DUCKDB_STATEMENT_TYPE_TRANSACTION {
+                return Err(
+                    "INVALID_ARGUMENT: Explicit SQL transaction control is not allowed via user SQL; use Flight SQL BeginTransaction/EndTransaction API"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Execute a single-cell scalar string query on `raw` (used for `txid_current()` transaction checks).
+pub fn query_scalar_string_raw(raw: &RawConn, sql: &str) -> Result<String, String> {
+    let rows = query_string_rows_raw(raw, sql, &[])?;
+    rows.into_iter()
+        .next()
+        .and_then(|mut r| r.pop())
+        .flatten()
+        .ok_or_else(|| "Scalar query returned no rows".to_string())
+}
+
+/// Reusable catalog verification snapshot loaded ONCE inside a frozen `BEGIN TRANSACTION READ ONLY`
+/// transaction so multi-object metadata calls (`GetTables(include_schema=true)`) avoid O(N×V)
+/// per-table reloads of `duckdb_functions()` and `duckdb_views()` (FA-P1-07).
+pub struct ReadOnlySnapshotCache {
+    forbidden_fns: HashSet<String>,
+    views: Vec<ViewEntry>,
+    macros: HashMap<String, Vec<MacroEntry>>,
+}
+
+impl ReadOnlySnapshotCache {
+    pub fn load(raw: &RawConn) -> Result<Self, String> {
+        Ok(Self {
+            forbidden_fns: load_forbidden_side_effect_functions(raw)?,
+            views: load_all_views(raw)?,
+            macros: load_all_macros(raw)?,
+        })
     }
 }
 
@@ -490,6 +694,19 @@ pub fn prepare_and_verify_readonly<'a>(
     cls: &SqlClassification,
     binder_counter: Option<&AtomicU64>,
 ) -> Result<VerifiedPreparedStmt<'a>, String> {
+    prepare_and_verify_readonly_with_cache(raw, sql, cls, binder_counter, None)
+}
+
+/// Variant of `prepare_and_verify_readonly` that reuses a preloaded `ReadOnlySnapshotCache`
+/// within the SAME frozen `BEGIN TRANSACTION READ ONLY` snapshot (eliminating O(N×V) reloads
+/// in `GetTables(include_schema=true)`, FA-P1-07).
+pub fn prepare_and_verify_readonly_with_cache<'a>(
+    raw: &'a RawConn,
+    sql: &str,
+    cls: &SqlClassification,
+    binder_counter: Option<&AtomicU64>,
+    cache: Option<&ReadOnlySnapshotCache>,
+) -> Result<VerifiedPreparedStmt<'a>, String> {
     if is_explain_analyze(sql) {
         return Err(
             "PERMISSION_DENIED: EXPLAIN ANALYZE is not permitted in read-only / non-admin mode"
@@ -545,11 +762,11 @@ pub fn prepare_and_verify_readonly<'a>(
                     parsed_pragma.name
                 )
             })?;
-            verify_target_object_no_side_effects(raw, &target)?;
+            verify_target_object_no_side_effects(raw, &target, cache)?;
         } else if parsed_pragma.name == "SHOW_TABLES_EXPANDED" {
             // `PRAGMA show_tables_expanded` enumerates view column definitions; authorize all
             // non-internal views in the frozen snapshot BEFORE entering DuckDB's binder.
-            verify_all_user_views_no_side_effects(raw)?;
+            verify_all_user_views_no_side_effects(raw, cache)?;
         }
         true
     } else if first_kw == "EXPLAIN" {
@@ -557,10 +774,10 @@ pub fn prepare_and_verify_readonly<'a>(
             "PERMISSION_DENIED: Unable to extract inner statement from EXPLAIN for pre-bind verification"
                 .to_string()
         })?;
-        verify_ast_no_side_effects(raw, inner)?;
+        verify_ast_no_side_effects(raw, inner, cache)?;
         false
     } else {
-        verify_ast_no_side_effects(raw, sql)?;
+        verify_ast_no_side_effects(raw, sql, cache)?;
         false
     };
 
@@ -920,10 +1137,19 @@ struct MacroEntry {
 /// `duckdb_logs` internal-view gap) and macros (`duckdb_functions()`) on `raw` inside the
 /// current frozen snapshot. Fails closed on any forbidden side-effecting function,
 /// disallowed table function, NULL view definition, unparseable AST, or excessive depth.
-fn verify_ast_no_side_effects(raw: &RawConn, sql: &str) -> Result<(), String> {
-    let forbidden_fns = load_forbidden_side_effect_functions(raw)?;
-    let views = load_all_views(raw)?;
-    let macros = load_all_macros(raw)?;
+fn verify_ast_no_side_effects(
+    raw: &RawConn,
+    sql: &str,
+    cache: Option<&ReadOnlySnapshotCache>,
+) -> Result<(), String> {
+    let owned_cache;
+    let snap = match cache {
+        Some(c) => c,
+        None => {
+            owned_cache = ReadOnlySnapshotCache::load(raw)?;
+            &owned_cache
+        }
+    };
 
     let mut visited_views: HashSet<(String, String, String)> = HashSet::new();
     let mut visited_macros: HashSet<String> = HashSet::new();
@@ -931,9 +1157,9 @@ fn verify_ast_no_side_effects(raw: &RawConn, sql: &str) -> Result<(), String> {
     inspect_select_sql_recursive(
         raw,
         sql,
-        &forbidden_fns,
-        &views,
-        &macros,
+        &snap.forbidden_fns,
+        &snap.views,
+        &snap.macros,
         &mut visited_views,
         &mut visited_macros,
         0,
@@ -942,11 +1168,20 @@ fn verify_ast_no_side_effects(raw: &RawConn, sql: &str) -> Result<(), String> {
 
 /// Authorize a target object referenced by `PRAGMA table_info('target')` / `PRAGMA storage_info('target')`
 /// BEFORE DuckDB's binder or metadata `FORCE_REBIND` runs (`pragma_table_info.cpp:251-287`).
-fn verify_target_object_no_side_effects(raw: &RawConn, raw_target: &str) -> Result<(), String> {
+fn verify_target_object_no_side_effects(
+    raw: &RawConn,
+    raw_target: &str,
+    cache: Option<&ReadOnlySnapshotCache>,
+) -> Result<(), String> {
     let (cat, sch, tbl) = parse_qualified_object_name(raw_target)?;
-    let forbidden_fns = load_forbidden_side_effect_functions(raw)?;
-    let views = load_all_views(raw)?;
-    let macros = load_all_macros(raw)?;
+    let owned_cache;
+    let snap = match cache {
+        Some(c) => c,
+        None => {
+            owned_cache = ReadOnlySnapshotCache::load(raw)?;
+            &owned_cache
+        }
+    };
 
     let mut visited_views: HashSet<(String, String, String)> = HashSet::new();
     let mut visited_macros: HashSet<String> = HashSet::new();
@@ -954,9 +1189,9 @@ fn verify_target_object_no_side_effects(raw: &RawConn, raw_target: &str) -> Resu
     verify_referenced_views_recursive(
         raw,
         &[(cat, sch, tbl)],
-        &forbidden_fns,
-        &views,
-        &macros,
+        &snap.forbidden_fns,
+        &snap.views,
+        &snap.macros,
         &mut visited_views,
         &mut visited_macros,
         0,
@@ -967,12 +1202,21 @@ fn verify_target_object_no_side_effects(raw: &RawConn, raw_target: &str) -> Resu
 /// DuckDB's binder (used when column-catalog scans such as `duckdb_columns()`,
 /// `information_schema.columns`, `pg_catalog.pg_attribute`, or `PRAGMA show_tables_expanded`
 /// may invoke `ViewColumnHelper -> entry.BindView(context)` on cold/unbound user views).
-fn verify_all_user_views_no_side_effects(raw: &RawConn) -> Result<(), String> {
-    let forbidden_fns = load_forbidden_side_effect_functions(raw)?;
-    let views = load_all_views(raw)?;
-    let macros = load_all_macros(raw)?;
+fn verify_all_user_views_no_side_effects(
+    raw: &RawConn,
+    cache: Option<&ReadOnlySnapshotCache>,
+) -> Result<(), String> {
+    let owned_cache;
+    let snap = match cache {
+        Some(c) => c,
+        None => {
+            owned_cache = ReadOnlySnapshotCache::load(raw)?;
+            &owned_cache
+        }
+    };
 
-    let user_view_refs: Vec<(String, String, String)> = views
+    let user_view_refs: Vec<(String, String, String)> = snap
+        .views
         .iter()
         .filter(|v| !v.is_internal)
         .map(|v| {
@@ -990,9 +1234,9 @@ fn verify_all_user_views_no_side_effects(raw: &RawConn) -> Result<(), String> {
     verify_referenced_views_recursive(
         raw,
         &user_view_refs,
-        &forbidden_fns,
-        &views,
-        &macros,
+        &snap.forbidden_fns,
+        &snap.views,
+        &snap.macros,
         &mut visited_views,
         &mut visited_macros,
         0,

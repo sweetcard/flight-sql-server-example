@@ -54,7 +54,8 @@ pub struct ServerMetrics {
 impl ServerMetrics {
     pub fn new(registry: &mut Registry) -> Self {
         let requests_total = Family::<RequestLabels, Counter>::default();
-        registry.register("flight_sql_requests_total", "Total gRPC requests", requests_total.clone());
+        // prometheus-client 0.22 automatically appends `_total` to Counter names on text encode (FA-P2-06)
+        registry.register("flight_sql_requests", "Total gRPC requests", requests_total.clone());
 
         let request_duration_seconds = Family::<RequestLabels, Histogram>::new_with_constructor(
             || Histogram::new(exponential_buckets(0.001, 2.0, 15)),
@@ -69,16 +70,16 @@ impl ServerMetrics {
         registry.register("flight_sql_active_requests", "Currently active gRPC requests", active_requests.clone());
 
         let errors_total = Family::<ErrorLabels, Counter>::default();
-        registry.register("flight_sql_errors_total", "Total errors by type", errors_total.clone());
+        registry.register("flight_sql_errors", "Total errors by type", errors_total.clone());
 
         let pool_active_connections = Gauge::default();
         registry.register("flight_sql_pool_active_connections", "Active pool connections", pool_active_connections.clone());
 
         let pool_borrows_total = Counter::default();
-        registry.register("flight_sql_pool_borrows_total", "Total pool borrows", pool_borrows_total.clone());
+        registry.register("flight_sql_pool_borrows", "Total pool borrows", pool_borrows_total.clone());
 
         let pool_borrow_errors_total = Counter::default();
-        registry.register("flight_sql_pool_borrow_errors_total", "Pool borrow failures", pool_borrow_errors_total.clone());
+        registry.register("flight_sql_pool_borrow_errors", "Pool borrow failures", pool_borrow_errors_total.clone());
 
         let pool_size = Gauge::default();
         registry.register("flight_sql_pool_size", "Configured pool size", pool_size.clone());
@@ -90,25 +91,25 @@ impl ServerMetrics {
         registry.register("flight_sql_transactions_active", "Active transactions", transactions_active.clone());
 
         let transactions_total = Counter::default();
-        registry.register("flight_sql_transactions_total", "Total transactions created", transactions_total.clone());
+        registry.register("flight_sql_transactions", "Total transactions created", transactions_total.clone());
 
         let transactions_expired_total = Counter::default();
-        registry.register("flight_sql_transactions_expired_total", "Transactions expired by TTL", transactions_expired_total.clone());
+        registry.register("flight_sql_transactions_expired", "Transactions expired by TTL", transactions_expired_total.clone());
 
         let auth_attempts_total = Counter::default();
-        registry.register("flight_sql_auth_attempts_total", "Total auth attempts", auth_attempts_total.clone());
+        registry.register("flight_sql_auth_attempts", "Total auth attempts", auth_attempts_total.clone());
 
         let auth_failures_total = Counter::default();
-        registry.register("flight_sql_auth_failures_total", "Auth failures", auth_failures_total.clone());
+        registry.register("flight_sql_auth_failures", "Auth failures", auth_failures_total.clone());
 
         let catalog_version = Gauge::default();
         registry.register("flight_sql_catalog_version", "Current catalog revision", catalog_version.clone());
 
         let catalog_syncs_total = Counter::default();
-        registry.register("flight_sql_catalog_syncs_total", "Total catalog sync attempts", catalog_syncs_total.clone());
+        registry.register("flight_sql_catalog_syncs", "Total catalog sync attempts", catalog_syncs_total.clone());
 
         let catalog_sync_errors_total = Counter::default();
-        registry.register("flight_sql_catalog_sync_errors_total", "Catalog sync failures", catalog_sync_errors_total.clone());
+        registry.register("flight_sql_catalog_sync_errors", "Catalog sync failures", catalog_sync_errors_total.clone());
 
         let catalog_broken_views_count = Gauge::default();
         registry.register(
@@ -125,10 +126,10 @@ impl ServerMetrics {
         );
 
         let query_timeouts_total = Counter::default();
-        registry.register("flight_sql_query_timeouts_total", "Queries that hit timeout", query_timeouts_total.clone());
+        registry.register("flight_sql_query_timeouts", "Queries that hit timeout", query_timeouts_total.clone());
 
         let query_gate_rejections_total = Counter::default();
-        registry.register("flight_sql_query_gate_rejections_total", "Queries rejected at concurrency gate", query_gate_rejections_total.clone());
+        registry.register("flight_sql_query_gate_rejections", "Queries rejected at concurrency gate", query_gate_rejections_total.clone());
 
         let spool_bytes = Gauge::default();
         registry.register("flight_sql_spool_bytes", "Current bytes held in unpreparable query result spool", spool_bytes.clone());
@@ -195,9 +196,9 @@ impl MetricsState {
     }
 
     pub fn encode(&self) -> String {
-        let registry = self.registry.lock().unwrap();
+        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         let mut buf = String::new();
-        prometheus_client::encoding::text::encode(&mut buf, &registry).unwrap();
+        let _ = prometheus_client::encoding::text::encode(&mut buf, &registry);
         buf
     }
 }

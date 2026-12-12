@@ -454,16 +454,29 @@ pub fn reconcile_records(
         }
     }
 
-    // Quarantine any views that still failed WITHOUT marking them in applied_view_revs (P0-04)
+    // Quarantine any views that still failed WITHOUT marking them in applied_view_revs (P0-04 / FA-P1-08).
+    // FA-P1-08: Drop any stale local `main.<view>` so a quarantined view NEVER continues serving an
+    // outdated local definition (e.g. D1 from INIT_SQL or a prior revision) after authoritative D2 fails!
     for rec in pending {
-        let err = last_errors
+        let raw_err = last_errors
             .remove(&rec.view_name)
             .unwrap_or_else(|| "Unknown view replay error".to_string());
+        let err = crate::config::sanitize_error_message(&raw_err);
+        let drop_stale_sql = format!("DROP VIEW IF EXISTS main.{}", quote_ident(&rec.view_name));
+        if let Err(drop_err) = conn.execute_batch(&drop_stale_sql) {
+            report.failed_drops += 1;
+            tracing::error!(
+                view = %rec.view_name,
+                revision = rec.revision,
+                error = %crate::config::sanitize_error_message(&drop_err.to_string()),
+                "Failed to drop stale local view while quarantining broken revision"
+            );
+        }
         tracing::error!(
             view = %rec.view_name,
             revision = rec.revision,
             error = %err,
-            "Quarantining broken view during catalog reconcile (cluster stays healthy; will retry)"
+            "Quarantining broken view during catalog reconcile (stale local definition dropped; will retry)"
         );
         state.mark_quarantined(&rec.view_name, rec.revision, err);
     }
@@ -493,34 +506,53 @@ pub fn reconcile_records(
     report
 }
 
-/// Apply one view definition + its view comment + all column comments strictly.
-/// Propagates comment failures so local confirmation never masks missing metadata (P0-04).
+/// Apply one view definition + its view comment + all column comments atomically inside a
+/// local DuckDB transaction (FA-P1-08). Any comment failure rolls back the entire view apply so
+/// readers NEVER observe a half-updated view with missing or stale comments!
 fn apply_single_view(conn: &Connection, rec: &ViewRecord) -> Result<(), String> {
-    let create_sql = ensure_create_or_replace_view(&rec.view_sql);
-    conn.execute_batch(&create_sql)
-        .map_err(|e| format!("CREATE VIEW '{}' failed: {e}", rec.view_name))?;
+    conn.execute_batch("BEGIN TRANSACTION")
+        .map_err(|e| format!("BEGIN view apply tx for '{}' failed: {e}", rec.view_name))?;
 
-    let v_ident = quote_ident(&rec.view_name);
-    if let Some(ref comment) = rec.view_comment {
-        let escaped = escape_sql_literal(comment);
-        let sql = format!("COMMENT ON VIEW {v_ident} IS '{escaped}'");
-        conn.execute_batch(&sql)
-            .map_err(|e| format!("COMMENT ON VIEW '{}' failed: {e}", rec.view_name))?;
+    let apply_res = (|| -> Result<(), String> {
+        let create_sql = ensure_create_or_replace_view(&rec.view_sql);
+        conn.execute_batch(&create_sql)
+            .map_err(|e| format!("CREATE VIEW '{}' failed: {e}", rec.view_name))?;
+
+        let v_ident = quote_ident(&rec.view_name);
+        if let Some(ref comment) = rec.view_comment {
+            let escaped = escape_sql_literal(comment);
+            let sql = format!("COMMENT ON VIEW {v_ident} IS '{escaped}'");
+            conn.execute_batch(&sql)
+                .map_err(|e| format!("COMMENT ON VIEW '{}' failed: {e}", rec.view_name))?;
+        }
+
+        for (col_name, comment) in &rec.column_comments {
+            let c_ident = quote_ident(col_name);
+            let escaped = escape_sql_literal(comment);
+            let sql = format!("COMMENT ON COLUMN {v_ident}.{c_ident} IS '{escaped}'");
+            conn.execute_batch(&sql).map_err(|e| {
+                format!(
+                    "COMMENT ON COLUMN '{}'.'{}' failed: {e}",
+                    rec.view_name, col_name
+                )
+            })?;
+        }
+        Ok(())
+    })();
+
+    match apply_res {
+        Ok(()) => {
+            if let Err(e) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(format!("COMMIT view apply for '{}' failed: {e}", rec.view_name));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
     }
-
-    for (col_name, comment) in &rec.column_comments {
-        let c_ident = quote_ident(col_name);
-        let escaped = escape_sql_literal(comment);
-        let sql = format!("COMMENT ON COLUMN {v_ident}.{c_ident} IS '{escaped}'");
-        conn.execute_batch(&sql).map_err(|e| {
-            format!(
-                "COMMENT ON COLUMN '{}'.'{}' failed: {e}",
-                rec.view_name, col_name
-            )
-        })?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -25,9 +25,9 @@ use futures::{stream, Stream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::engine::executor::Executor;
+use crate::engine::executor::{parse_grpc_timeout, Executor};
 use crate::flight::metadata::build_sql_info;
-use crate::flight::statement::PreparedStore;
+use crate::flight::statement::{PreparedStore, WriteExecRegistry};
 use crate::flight::ticket::TicketSigner;
 use crate::flight::transaction::TransactionManager;
 use crate::middleware::metrics::ServerMetrics;
@@ -38,6 +38,7 @@ pub struct DuckDBFlightSqlServer {
     executor: Arc<Executor>,
     txns: Arc<TransactionManager>,
     prepared: Arc<PreparedStore>,
+    write_execs: Arc<WriteExecRegistry>,
     signer: TicketSigner,
     sql_info: SqlInfoData,
 }
@@ -59,16 +60,22 @@ impl DuckDBFlightSqlServer {
             .unwrap_or(1800);
 
         let txns = Arc::new(TransactionManager::new(txn_ttl, metrics.clone()));
-        let prepared = Arc::new(PreparedStore::new(ps_ttl, metrics.clone()));
+        let prepared = Arc::new(PreparedStore::new(
+            ps_ttl,
+            executor.engine.memory_budget.clone(),
+            metrics.clone(),
+        ));
+        let write_execs = Arc::new(WriteExecRegistry::new());
         let sql_info = build_sql_info(
             executor.engine.config.readonly,
             executor.engine.config.run_mode,
         );
 
-        // Background TTL cleanup loop for idle transactions, prepared statements, and result spool
+        // Background TTL cleanup loop for idle transactions, prepared statements, write exec registry, and result spool
         {
             let txns_c = txns.clone();
             let ps_c = prepared.clone();
+            let we_c = write_execs.clone();
             let engine_c = executor.engine.clone();
             let metrics_c = metrics.clone();
             tokio::spawn(async move {
@@ -82,6 +89,7 @@ impl DuckDBFlightSqlServer {
                     if expired_ps > 0 {
                         tracing::info!(expired_ps, "TTL cleanup removed stale prepared statements");
                     }
+                    we_c.cleanup_expired();
                     engine_c.spool.evict_expired();
                     metrics_c
                         .spool_bytes
@@ -95,6 +103,7 @@ impl DuckDBFlightSqlServer {
             executor,
             txns,
             prepared,
+            write_execs,
             signer,
             sql_info,
         }
@@ -148,9 +157,10 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_get_catalogs(
         &self,
         _query: CommandGetCatalogs,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        metadata::do_get_catalogs(&self.executor).await
+        let client_timeout = parse_grpc_timeout(request.metadata());
+        metadata::do_get_catalogs(&self.executor, client_timeout).await
     }
 
     async fn get_flight_info_schemas(
@@ -164,9 +174,10 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_get_schemas(
         &self,
         query: CommandGetDbSchemas,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        metadata::do_get_schemas(&self.executor, query).await
+        let client_timeout = parse_grpc_timeout(request.metadata());
+        metadata::do_get_schemas(&self.executor, query, client_timeout).await
     }
 
     async fn get_flight_info_tables(
@@ -180,9 +191,10 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_get_tables(
         &self,
         query: CommandGetTables,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        metadata::do_get_tables(&self.executor, query).await
+        let client_timeout = parse_grpc_timeout(request.metadata());
+        metadata::do_get_tables(&self.executor, query, client_timeout).await
     }
 
     async fn get_flight_info_table_types(
@@ -196,9 +208,10 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_get_table_types(
         &self,
         _query: CommandGetTableTypes,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        metadata::do_get_table_types(&self.executor).await
+        let client_timeout = parse_grpc_timeout(request.metadata());
+        metadata::do_get_table_types(&self.executor, client_timeout).await
     }
 
     async fn get_flight_info_primary_keys(
@@ -212,9 +225,10 @@ impl FlightSqlService for DuckDBFlightSqlServer {
     async fn do_get_primary_keys(
         &self,
         query: CommandGetPrimaryKeys,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        metadata::do_get_primary_keys(&self.executor, query).await
+        let client_timeout = parse_grpc_timeout(request.metadata());
+        metadata::do_get_primary_keys(&self.executor, query, client_timeout).await
     }
 
     async fn get_flight_info_imported_keys(
@@ -272,8 +286,15 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        statement::get_flight_info_statement(&self.executor, &self.txns, &self.signer, query, request)
-            .await
+        statement::get_flight_info_statement(
+            &self.executor,
+            &self.txns,
+            &self.write_execs,
+            &self.signer,
+            query,
+            request,
+        )
+        .await
     }
 
     async fn do_get_statement(
@@ -281,7 +302,15 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         ticket: TicketStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        statement::do_get_statement(&self.executor, &self.txns, &self.signer, ticket, request).await
+        statement::do_get_statement(
+            &self.executor,
+            &self.txns,
+            &self.write_execs,
+            &self.signer,
+            ticket,
+            request,
+        )
+        .await
     }
 
     async fn do_put_statement_update(
@@ -334,6 +363,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
             &self.executor,
             &self.txns,
             &self.prepared,
+            &self.write_execs,
             &self.signer,
             query,
             request,
@@ -350,6 +380,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
             &self.executor,
             &self.txns,
             &self.prepared,
+            &self.write_execs,
             &self.signer,
             query,
             request,

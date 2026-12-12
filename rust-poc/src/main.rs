@@ -87,7 +87,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let user_init_sql = config::load_user_init_sql(&cfg)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     if !user_init_sql.is_empty() {
-        tracing::info!("Init SQL: {}", config::redact_sql(&user_init_sql));
+        // FA-P1-12: Never print raw INIT_SQL text in default startup info logs (may contain
+        // credentials, tokens, or signed URIs); log only statement count and classified kinds.
+        let init_cls = engine::classify::classify_sql(&user_init_sql);
+        tracing::info!(
+            statement_count = init_cls.statement_count,
+            kinds = ?init_cls.statements,
+            "Loaded user INIT_SQL (body omitted from startup logs)"
+        );
     }
 
     // Build DuckDB Engine
@@ -108,6 +115,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         pool_size: cfg.connection_pool_size as usize,
         query_timeout: cfg.query_timeout,
         copy_timeout: cfg.copy_timeout,
+        prepare_timeout_secs: cfg.prepare_timeout_secs,
+        metadata_timeout_secs: cfg.metadata_timeout_secs,
+        max_exec_memory_bytes: cfg.max_exec_memory_bytes,
         print_queries: cfg.print_queries,
         run_mode,
         has_admin_password: !cfg.admin_password.is_empty(),
@@ -166,12 +176,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             cat_state.clone(),
             instance_id,
         ));
-        let syncer = Arc::new(CatalogSyncer::new(
-            store,
-            engine.clone(),
-            cat_state,
-            metrics_state.metrics.clone(),
-        ));
+        let syncer = Arc::new(
+            CatalogSyncer::new(
+                store,
+                engine.clone(),
+                cat_state,
+                metrics_state.metrics.clone(),
+            )
+            .with_critical_views(cfg.critical_view_list()),
+        );
 
         // Blocking startup replay before opening traffic
         syncer
@@ -192,7 +205,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         (None, None)
     };
 
-    // Auth + TicketSigner
+    // Auth + TicketSigner (with bounded rotation expiry for previous secret, FA-P1-13)
     let auth_config = Arc::new(
         AuthConfig::new(
             cfg.username.clone(),
@@ -201,7 +214,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.jwt_ttl_secs,
         )
         .with_admin_password(&cfg.admin_password)
-        .with_previous_secret(&cfg.secret_key_previous),
+        .with_previous_secret(&cfg.secret_key_previous)
+        .with_previous_secret_expiry(cfg.secret_key_previous_expires_at),
     );
     let signer = TicketSigner::new(
         auth_config.keys.ticket_hmac_key.clone(),
@@ -209,7 +223,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             .keys_previous
             .as_ref()
             .map(|k| k.ticket_hmac_key.clone()),
-    );
+    )
+    .with_previous_expiry(cfg.secret_key_previous_expires_at);
 
     // Executor + Flight SQL Service
     let query_gate = Arc::new(QueryGate::new(

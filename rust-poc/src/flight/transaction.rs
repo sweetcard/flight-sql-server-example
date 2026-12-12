@@ -12,16 +12,68 @@ use crate::middleware::metrics::ServerMetrics;
 
 const MAX_OPEN_TRANSACTIONS: usize = 10_000;
 
+/// RAII reservation guard ensuring `reserved_txns` is strictly bounded BEFORE opening a dedicated
+/// DuckDB connection and automatically refunded on error or async cancellation (FA-P1-05).
+struct TxnSlotGuard {
+    reserved: Arc<AtomicUsize>,
+    armed: bool,
+}
+
+impl TxnSlotGuard {
+    fn try_acquire(reserved: Arc<AtomicUsize>, limit: usize) -> Result<Self, Status> {
+        let mut cur = reserved.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return Err(Status::from(FlightSqlError::ResourceExhausted(
+                    "Too many open transactions".to_string(),
+                )));
+            }
+            match reserved.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(Self {
+                        reserved,
+                        armed: true,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TxnSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.reserved.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Active lease on an explicit transaction.
 /// Keeps `in_flight > 0` while a query/update/stream is executing so TTL cleanup NEVER evicts
 /// an in-flight transaction, carries a `closed` flag checked AFTER acquiring the connection mutex
 /// (preventing a lease queued on QueryGate from executing after `EndTransaction`, P1-10),
-/// and refreshes `last_used` when execution finishes.
+/// supports immediate revocation (`invalidate()`) if underlying DuckDB transaction state diverges
+/// (FA-P1-01), and refreshes `last_used` when execution finishes.
 pub struct TxnLease {
     conn: Arc<tokio::sync::Mutex<TxnConn>>,
     in_flight: Arc<AtomicUsize>,
+    closing: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     last_used: Arc<Mutex<Instant>>,
+    txns_map: Arc<DashMap<Vec<u8>, TransactionEntry>>,
+    txn_id: Vec<u8>,
+    reserved_txns: Arc<AtomicUsize>,
+    metrics: ServerMetrics,
 }
 
 impl TxnLease {
@@ -32,6 +84,22 @@ impl TxnLease {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+
+    /// Immediately invalidate and remove this transaction ID from `TransactionManager`
+    /// (called if underlying DuckDB `txid_current()` ever changes, preventing autocommit leakage,
+    /// FA-P1-01).
+    pub fn invalidate(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::Release);
+        if self.txns_map.remove(&self.txn_id).is_some() {
+            self.reserved_txns.fetch_sub(1, Ordering::AcqRel);
+            self.metrics.transactions_active.dec();
+            tracing::warn!(
+                txn_id = %hex_encode(&self.txn_id),
+                "Invalidated Flight transaction after underlying DuckDB transaction state ended"
+            );
+        }
+    }
 }
 
 impl Clone for TxnLease {
@@ -40,8 +108,13 @@ impl Clone for TxnLease {
         Self {
             conn: self.conn.clone(),
             in_flight: self.in_flight.clone(),
+            closing: self.closing.clone(),
             closed: self.closed.clone(),
             last_used: self.last_used.clone(),
+            txns_map: self.txns_map.clone(),
+            txn_id: self.txn_id.clone(),
+            reserved_txns: self.reserved_txns.clone(),
+            metrics: self.metrics.clone(),
         }
     }
 }
@@ -66,21 +139,36 @@ struct TransactionEntry {
 }
 
 /// Manages explicit Flight SQL transactions with owner binding (P0-02),
+/// atomic concurrency cap reservation before connection creation (FA-P1-05),
+/// underlying `txid_current()` liveness validation (FA-P1-01),
 /// in-flight protection + terminal `closed` barrier + cancel-safe `end()` (P1-10),
 /// and non-blocking `BEGIN`/`COMMIT`/`ROLLBACK` via `spawn_blocking`.
 pub struct TransactionManager {
     transactions: Arc<DashMap<Vec<u8>, TransactionEntry>>,
+    reserved_txns: Arc<AtomicUsize>,
+    max_open: usize,
     ttl_secs: u64,
     metrics: ServerMetrics,
 }
 
 impl TransactionManager {
     pub fn new(ttl_secs: u64, metrics: ServerMetrics) -> Self {
+        Self::with_max_open(ttl_secs, MAX_OPEN_TRANSACTIONS, metrics)
+    }
+
+    pub fn with_max_open(ttl_secs: u64, max_open: usize, metrics: ServerMetrics) -> Self {
         Self {
             transactions: Arc::new(DashMap::new()),
+            reserved_txns: Arc::new(AtomicUsize::new(0)),
+            max_open: max_open.max(1),
             ttl_secs: ttl_secs.max(1),
             metrics,
         }
+    }
+
+    #[cfg(test)]
+    pub fn reserved_count(&self) -> usize {
+        self.reserved_txns.load(Ordering::Acquire)
     }
 
     pub async fn begin(
@@ -89,29 +177,34 @@ impl TransactionManager {
         owner_sub: &str,
         owner_role: &str,
     ) -> Result<Vec<u8>, Status> {
-        if self.transactions.len() >= MAX_OPEN_TRANSACTIONS {
-            return Err(Status::from(FlightSqlError::ResourceExhausted(
-                "Too many open transactions".to_string(),
-            )));
-        }
+        // FA-P1-05: Atomically reserve a slot BEFORE opening any dedicated DuckDB connection!
+        let mut slot_guard = TxnSlotGuard::try_acquire(self.reserved_txns.clone(), self.max_open)?;
 
         let txn_id = uuid::Uuid::new_v4().to_string().into_bytes();
         let readonly_txn = engine.config.readonly
             || (engine.config.has_admin_password && owner_role != "admin");
 
         let txn_conn = tokio::task::spawn_blocking(move || -> Result<TxnConn, String> {
+            let raw = engine.open_raw_connection()?;
             if readonly_txn {
                 // P0-01: Kernel-enforced READ ONLY transaction backed by RawConn for single-handle
                 // zero-TOCTOU prepare + verify + streaming execution!
-                let raw = engine.open_raw_connection()?;
                 raw.exec_ignore("BEGIN TRANSACTION READ ONLY")
                     .map_err(|e| format!("BEGIN TRANSACTION READ ONLY failed: {e}"))?;
-                Ok(TxnConn::new_readonly(raw))
+                let initial_txid = raw
+                    .query_scalar_string("SELECT CAST(txid_current() AS VARCHAR)")
+                    .map_err(|e| format!("Failed to capture transaction ID: {e}"))?;
+                Ok(TxnConn::new_readonly(raw, initial_txid))
             } else {
-                let conn = engine.open_dedicated_connection()?;
-                conn.execute_batch("BEGIN TRANSACTION")
+                // FA-P1-01 & FA-P1-03: Uniform RawConn backend for read-write transactions so
+                // native C API prepare runs directly on the exact transaction MVCC snapshot AND
+                // `txid_current()` can be verified against `initial_txid` on every operation!
+                raw.exec_ignore("BEGIN TRANSACTION")
                     .map_err(|e| format!("BEGIN TRANSACTION failed: {e}"))?;
-                Ok(TxnConn::new(conn))
+                let initial_txid = raw
+                    .query_scalar_string("SELECT CAST(txid_current() AS VARCHAR)")
+                    .map_err(|e| format!("Failed to capture transaction ID: {e}"))?;
+                Ok(TxnConn::new_readwrite(raw, initial_txid))
             }
         })
         .await
@@ -122,6 +215,7 @@ impl TransactionManager {
             txn_id = %hex_encode(&txn_id),
             sub = owner_sub,
             role = owner_role,
+            readonly = readonly_txn,
             "Transaction started"
         );
 
@@ -137,6 +231,8 @@ impl TransactionManager {
                 last_used: Arc::new(Mutex::new(Instant::now())),
             },
         );
+        // Transfer slot ownership to the active entry in `self.transactions`
+        slot_guard.disarm();
         self.metrics.transactions_active.inc();
         self.metrics.transactions_total.inc();
 
@@ -182,15 +278,21 @@ impl TransactionManager {
         Ok(TxnLease {
             conn: entry.connection.clone(),
             in_flight: entry.in_flight.clone(),
+            closing: entry.closing.clone(),
             closed: entry.closed.clone(),
             last_used: entry.last_used.clone(),
+            txns_map: self.transactions.clone(),
+            txn_id: txn_id.to_vec(),
+            reserved_txns: self.reserved_txns.clone(),
+            metrics: self.metrics.clone(),
         })
     }
 
     /// Cancel-safe transaction end (P1-10):
     /// Marks `closing = true`, spawns a detached completion task that acquires the connection lock,
     /// sets `closed = true` (preventing any already-queued lease from executing outside the txn!),
-    /// executes `COMMIT`/`ROLLBACK`, and removes the entry even if the caller's gRPC request cancels.
+    /// bumps execution epoch (FA-P2-03), executes `COMMIT`/`ROLLBACK`, and removes the entry even
+    /// if the caller's gRPC request cancels.
     pub async fn end(
         &self,
         txn_id: &[u8],
@@ -218,6 +320,7 @@ impl TransactionManager {
         };
 
         let txns_map = self.transactions.clone();
+        let reserved_txns = self.reserved_txns.clone();
         let metrics = self.metrics.clone();
         let tid_owned = txn_id.to_vec();
         let sql_owned = sql.to_string();
@@ -228,14 +331,21 @@ impl TransactionManager {
             // Mark terminal `closed = true` while holding the connection mutex so any lease
             // previously queued on QueryGate immediately sees `is_closed() == true` after acquiring lock.
             closed_flag.store(true, Ordering::Release);
+            // FA-P2-03: Bump execution epoch so any stale interrupt callback from an earlier query
+            // can NEVER interrupt COMMIT/ROLLBACK on this connection.
+            if let Ok(mut slot) = guard.exec_slot.lock() {
+                slot.epoch = slot.epoch.wrapping_add(1);
+                slot.in_duckdb = false;
+            }
             tracing::info!(txn_id = %hex_encode(&tid_owned), action = %sql_owned, "Ending transaction");
 
             let sql_exec = sql_owned.clone();
             let join_res =
                 tokio::task::spawn_blocking(move || guard.exec_control_sql(&sql_exec)).await;
 
-            // P1-10: ALWAYS reclaim map entry & active gauge even if blocking task join failed!
+            // P1-10 / FA-P1-05: ALWAYS reclaim map entry, slot reservation & active gauge!
             if txns_map.remove(&tid_owned).is_some() {
+                reserved_txns.fetch_sub(1, Ordering::AcqRel);
                 metrics.transactions_active.dec();
             }
 
@@ -301,6 +411,7 @@ impl TransactionManager {
             if should_remove {
                 if let Some((_, entry)) = self.transactions.remove(&tid) {
                     removed += 1;
+                    self.reserved_txns.fetch_sub(1, Ordering::AcqRel);
                     tracing::warn!(
                         txn_id = %hex_encode(&tid),
                         "TTL cleanup: rolling back abandoned idle transaction"

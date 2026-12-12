@@ -206,9 +206,13 @@ pub fn extract_view_dependencies(
     {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
             if val.get("error").and_then(|v| v.as_bool()) == Some(true) {
+                let err_clean = val
+                    .get("error_message")
+                    .and_then(|v| v.as_str())
+                    .map(crate::config::sanitize_error_message);
                 tracing::debug!(
                     view = %view_name,
-                    error = ?val.get("error_message"),
+                    error = ?err_clean,
                     "json_serialize_sql returned error for view query body; falling back"
                 );
             } else {

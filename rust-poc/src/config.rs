@@ -494,8 +494,13 @@ fn redact_uri_segment_in_place(segment: &str) -> String {
 
         let rest = &uri_body[rest_start..];
         if let Some(q_rel) = rest.find('?') {
+            // Once inside a URI query string (`?...`), redact EVERYTHING to the end of the literal
+            // segment and stop so nested URLs inside query parameters (e.g.
+            // `'https://a.invalid/p?next=https://b.invalid/q&custom=CANARY_N'`) NEVER split the
+            // query or leave trailing parameters unredacted!
             out.push_str(&rest[..=q_rel]);
             out.push_str("***REDACTED***");
+            break;
         } else {
             out.push_str(rest);
         }
@@ -555,18 +560,22 @@ fn redact_uris_in_sql_source(sql: &str) -> String {
     let mut i = 0usize;
 
     while i < len {
-        // 1. Line comment `-- ... \n`
+        // 1. Line comment `-- ... (\r | \n)` (matches DuckDB base_tokenizer.cpp:591-599)
         if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             if i > plain_start {
                 out.push_str(&redact_unquoted_uris(&sql[plain_start..i]));
             }
             let start = i;
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             if i < len {
-                i += 1;
+                if bytes[i] == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
             out.push_str(&redact_unquoted_uris(&sql[start..i]));
             plain_start = i;
@@ -630,32 +639,39 @@ fn redact_uris_in_sql_source(sql: &str) -> String {
             plain_start = i;
             continue;
         }
-        // 4. Dollar-quoted string `$$...$$` or `$tag$...$tag$`
+        // 4. Dollar-quoted string `$$...$$` or `$tag$...$tag$` (never mid-identifier `col$a$b`,
+        //    matching DuckDB base_tokenizer.cpp:545-555)
         if bytes[i] == b'$' {
-            if let Some(tag) = parse_dollar_quote_tag(sql, i) {
-                if i > plain_start {
-                    out.push_str(&redact_unquoted_uris(&sql[plain_start..i]));
-                }
-                let content_start = i + tag.len();
-                let (content, closed, next_i) =
-                    if let Some(close_rel) = sql[content_start..].find(tag) {
-                        let content_end = content_start + close_rel;
-                        (&sql[content_start..content_end], true, content_end + tag.len())
-                    } else {
-                        (&sql[content_start..], false, len)
-                    };
-                out.push_str(tag);
-                if content.contains("://") {
-                    out.push_str(&redact_uri_segment_in_place(content));
-                } else {
-                    out.push_str(content);
-                }
-                if closed {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] >= 0x80);
+            if !prev_is_ident {
+                if let Some(tag) = parse_dollar_quote_tag(sql, i) {
+                    if i > plain_start {
+                        out.push_str(&redact_unquoted_uris(&sql[plain_start..i]));
+                    }
+                    let content_start = i + tag.len();
+                    let (content, closed, next_i) =
+                        if let Some(close_rel) = sql[content_start..].find(tag) {
+                            let content_end = content_start + close_rel;
+                            (&sql[content_start..content_end], true, content_end + tag.len())
+                        } else {
+                            (&sql[content_start..], false, len)
+                        };
                     out.push_str(tag);
+                    if content.contains("://") {
+                        out.push_str(&redact_uri_segment_in_place(content));
+                    } else {
+                        out.push_str(content);
+                    }
+                    if closed {
+                        out.push_str(tag);
+                    }
+                    i = next_i;
+                    plain_start = i;
+                    continue;
                 }
-                i = next_i;
-                plain_start = i;
-                continue;
             }
         }
         // 5. Standard SQL single-quoted string `'...'` or escape string `E'...'` / `e'...'`
@@ -1040,20 +1056,21 @@ fn redact_kv_patterns(sql: &str) -> String {
                 let val_slice = &redacted[val_start..];
                 let val_end = find_sql_value_end(val_slice) + val_start;
                 if val_end > val_start {
-                    // FA-P1-12: Preserve quote style on quoted values so repeated calls to
-                    // `redact_sql` remain strictly idempotent (`SELECT password='x' AS ok FROM t`
-                    // -> `SELECT password='***REDACTED***' AS ok FROM t` on BOTH pass 1 and pass 2)!
-                    let replacement = if val_slice.starts_with('\'') {
+                    // FA-P1-12: Preserve quote style on quoted values (`'...'`, `"..."`, `E'...'`,
+                    // `e'...'`, `$$...$$`, `$tag$...$tag$`) so repeated calls to `redact_sql` remain
+                    // strictly idempotent and never leak `E'CANARY'` or swallow trailing SQL clauses!
+                    let repl_owned: String;
+                    let replacement: &str = if val_slice.starts_with("E'") {
+                        "E'***REDACTED***'"
+                    } else if val_slice.starts_with("e'") {
+                        "e'***REDACTED***'"
+                    } else if val_slice.starts_with('\'') {
                         "'***REDACTED***'"
                     } else if val_slice.starts_with('"') {
                         "\"***REDACTED***\""
                     } else if let Some(tag) = parse_dollar_quote_tag(val_slice, 0) {
-                        let repl = format!("{tag}***REDACTED***{tag}");
-                        if &redacted[val_start..val_end] != repl {
-                            redacted.replace_range(val_start..val_end, &repl);
-                        }
-                        search_from = val_start + repl.len();
-                        continue;
+                        repl_owned = format!("{tag}***REDACTED***{tag}");
+                        &repl_owned
                     } else {
                         "***REDACTED***"
                     };
@@ -1063,15 +1080,31 @@ fn redact_kv_patterns(sql: &str) -> String {
                     search_from = val_start + replacement.len();
                     continue;
                 }
-            } else if idx < bytes.len() && bytes[idx] == b'\'' {
+            } else if idx < bytes.len() {
                 let val_start = after_kw + idx;
-                let val_end = find_sql_value_end(&redacted[val_start..]) + val_start;
-                if val_end > val_start {
-                    if &redacted[val_start..val_end] != "'***REDACTED***'" {
-                        redacted.replace_range(val_start..val_end, "'***REDACTED***'");
+                let val_slice = &redacted[val_start..];
+                let repl_owned: String;
+                let quoted_repl: Option<&str> = if val_slice.starts_with("E'") {
+                    Some("E'***REDACTED***'")
+                } else if val_slice.starts_with("e'") {
+                    Some("e'***REDACTED***'")
+                } else if val_slice.starts_with('\'') {
+                    Some("'***REDACTED***'")
+                } else if let Some(tag) = parse_dollar_quote_tag(val_slice, 0) {
+                    repl_owned = format!("{tag}***REDACTED***{tag}");
+                    Some(&repl_owned)
+                } else {
+                    None
+                };
+                if let Some(replacement) = quoted_repl {
+                    let val_end = find_sql_value_end(val_slice) + val_start;
+                    if val_end > val_start {
+                        if &redacted[val_start..val_end] != replacement {
+                            redacted.replace_range(val_start..val_end, replacement);
+                        }
+                        search_from = val_start + replacement.len();
+                        continue;
                     }
-                    search_from = val_start + "'***REDACTED***'".len();
-                    continue;
                 }
             }
             search_from = after_kw;
@@ -1085,6 +1118,30 @@ fn find_sql_value_end(s: &str) -> usize {
     if bytes.is_empty() {
         return 0;
     }
+    // Extended escape string literal `E'...'` or `e'...'` (backslash + doubled-quote escapes)
+    if bytes.len() >= 2 && matches!(bytes[0], b'E' | b'e') && bytes[1] == b'\'' {
+        let mut i = 2;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 1;
+                if i < bytes.len() {
+                    let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                }
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
+        return bytes.len();
+    }
     if bytes[0] == b'\'' || bytes[0] == b'"' {
         let q = bytes[0];
         let mut i = 1;
@@ -1096,7 +1153,8 @@ fn find_sql_value_end(s: &str) -> usize {
                 }
                 return i + 1;
             }
-            i += 1;
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
         }
         return bytes.len();
     }
@@ -1843,6 +1901,46 @@ mod tests {
         let clean_ambig = sanitize_error_message(err_ambig);
         assert!(!clean_ambig.contains("CANARY_AMBIG"), "ambiguous quote tail leaked: {clean_ambig}");
         assert_eq!(clean_ambig, sanitize_error_message(&clean_ambig));
+
+        // FA-P1-12 R7/R8: Nested URL inside query parameter (`N`), KV escape string (`K`),
+        // single-CR line comment (`CR`), and identifier-embedded `$`!
+        let sql_nested_n = "SELECT CAST('https://a.invalid/p?next=https://b.invalid/q&custom=CANARY_N' AS INT);";
+        let r_n = redact_sql(sql_nested_n);
+        assert_eq!(r_n, "SELECT CAST('https://a.invalid/p?***REDACTED***' AS INT);");
+        assert_eq!(r_n, redact_sql(&r_n));
+        let eval_nested_n = "Conversion Error: Could not convert string 'https://a.invalid/p?next=https://b.invalid/q&custom=CANARY_N' to INT32";
+        let err_n = sanitize_error_message(eval_nested_n);
+        assert_eq!(
+            err_n,
+            "Conversion Error: Could not convert string 'https://a.invalid/p?***REDACTED***' to INT32"
+        );
+        assert_eq!(err_n, sanitize_error_message(&err_n));
+
+        let sql_kv_e = "SELECT (password=E'CANARY_K') AS ok FROM (SELECT 'x' AS password) t;";
+        let r_k = redact_sql(sql_kv_e);
+        assert_eq!(r_k, "SELECT (password=E'***REDACTED***') AS ok FROM (SELECT 'x' AS password) t;");
+        assert_eq!(r_k, redact_sql(&r_k));
+        let err_k = sanitize_error_message(sql_kv_e);
+        assert_eq!(err_k, "SELECT (password=E'***REDACTED***') AS ok FROM (SELECT 'x' AS password) t;");
+        assert_eq!(err_k, sanitize_error_message(&err_k));
+
+        let sql_kv_e_esc = r#"SELECT (password=e'O\'Brien\\CANARY_K2') AS ok, SECRET E'CANARY_K3' FROM t"#;
+        let r_k2 = redact_sql(sql_kv_e_esc);
+        assert!(!r_k2.contains("CANARY_K2") && !r_k2.contains("CANARY_K3"));
+        assert_eq!(r_k2, "SELECT (password=e'***REDACTED***') AS ok, SECRET E'***REDACTED***' FROM t");
+        assert_eq!(r_k2, redact_sql(&r_k2));
+
+        let sql_cr_cmt = "SELECT --c\r'https://h/p?q=x &custom=CANARY_CR' AS a";
+        let r_cr = redact_sql(sql_cr_cmt);
+        assert_eq!(r_cr, "SELECT --c\r'https://h/p?***REDACTED***' AS a");
+        assert!(!r_cr.contains("CANARY_CR"));
+        assert_eq!(r_cr, redact_sql(&r_cr));
+
+        let sql_ident_dollar = "SELECT col$a$b, 'https://h/p?k=CANARY_IDOL' AS u FROM t";
+        let r_idol = redact_sql(sql_ident_dollar);
+        assert_eq!(r_idol, "SELECT col$a$b, 'https://h/p?***REDACTED***' AS u FROM t");
+        assert!(!r_idol.contains("CANARY_IDOL"));
+        assert_eq!(r_idol, redact_sql(&r_idol));
 
         // S3_ENDPOINT with embedded userinfo rejected by validate() AND even scheme-less endpoint hidden in Debug!
         let mut cfg_s3 = default_config();

@@ -139,7 +139,7 @@ impl CatalogSyncer {
                             tracing::error!(
                                 schema = %schema_name,
                                 view = %vname,
-                                error = %e,
+                                error = %crate::config::sanitize_error_message(&e.to_string()),
                                 "Failed to drop non-main orphan view during initial_sync"
                             );
                         }

@@ -11,14 +11,22 @@ use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DV};
 /// guaranteeing `set_reserve_scratch(false)` and at most ONE `FlightData` frame queued at a time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpcSliceBudget {
-    /// Active hydrated Arrow buffer bytes for this slice (excluding unreferenced parent slices).
+    /// Active hydrated Arrow buffer bytes for this slice (unpadded logical buffers).
     pub hydrated_bytes: usize,
+    /// Exact 64-byte-aligned IPC body byte length written to `IpcBodySink::Write` (`Vec<u8>`).
+    pub ipc_body_bytes: usize,
+    /// Temporary buffers allocated inside `arrow-ipc/writer.rs` during encoding (non-zero offset
+    /// `reencode_offsets` tables and non-byte-aligned validity/boolean bitmaps) that coexist with
+    /// the input slice and the IPC body `Vec<u8>`.
+    pub ipc_encode_scratch_bytes: usize,
     /// Temporary scratch peak allocated during `arrow_cast` / `arrow_select::take` (e.g., nullable
-    /// `take_bytes` `source_ranges: Vec<(usize, usize)>`, `take_nulls` bitmaps, nested `take_list`
-    /// index buffers, and intermediate `cast_dict_values` for nested dictionaries).
+    /// `take_bytes` `source_ranges: Vec<(usize, usize)>`, `take_nulls` bitmaps, `take_list`
+    /// average-length pre-allocations, `take_fixed_size_list`, `take_run`, and intermediate
+    /// `cast_dict_values` for nested dictionaries).
     pub take_scratch_bytes: usize,
     /// Total additional peak memory (beyond the already-reserved input batch) required to hydrate
-    /// and IPC-encode this slice into a single `FlightData` frame.
+    /// and IPC-encode this slice into a single `FlightData` frame, including `Vec` capacity
+    /// doubling when multiple buffers or 64-byte alignment padding writes occur.
     pub ipc_peak_bytes: usize,
     /// Whether any column (or nested child) in this slice requires Dictionary hydration.
     pub has_dictionary: bool,
@@ -27,7 +35,11 @@ pub struct IpcSliceBudget {
 #[derive(Debug, Clone, Copy, Default)]
 struct ArraySliceBudget {
     hydrated_bytes: usize,
+    ipc_body_bytes: usize,
+    ipc_write_ops: usize,
+    ipc_encode_scratch_bytes: usize,
     take_scratch_bytes: usize,
+    ipc_meta_entries: usize,
     has_dictionary: bool,
 }
 
@@ -38,12 +50,77 @@ impl ArraySliceBudget {
                 .hydrated_bytes
                 .checked_add(other.hydrated_bytes)
                 .ok_or_else(|| format!("{ctx}: hydrated byte count overflow"))?,
+            ipc_body_bytes: self
+                .ipc_body_bytes
+                .checked_add(other.ipc_body_bytes)
+                .ok_or_else(|| format!("{ctx}: IPC body byte count overflow"))?,
+            ipc_write_ops: self
+                .ipc_write_ops
+                .checked_add(other.ipc_write_ops)
+                .ok_or_else(|| format!("{ctx}: IPC write op count overflow"))?,
+            ipc_encode_scratch_bytes: self
+                .ipc_encode_scratch_bytes
+                .checked_add(other.ipc_encode_scratch_bytes)
+                .ok_or_else(|| format!("{ctx}: IPC encode scratch byte count overflow"))?,
             take_scratch_bytes: self
                 .take_scratch_bytes
                 .checked_add(other.take_scratch_bytes)
                 .ok_or_else(|| format!("{ctx}: take scratch byte count overflow"))?,
+            ipc_meta_entries: self
+                .ipc_meta_entries
+                .checked_add(other.ipc_meta_entries)
+                .ok_or_else(|| format!("{ctx}: IPC metadata entry count overflow"))?,
             has_dictionary: self.has_dictionary || other.has_dictionary,
         })
+    }
+}
+
+/// Record one Arrow IPC buffer written via `encode_sink_buffer` (`arrow-ipc/src/writer.rs:2729`),
+/// accumulating its 64-byte-aligned body length, `IpcBodySink::Write` `extend_from_slice` call
+/// count (data + optional padding), and Flatbuffer metadata entry count.
+#[inline]
+fn record_ipc_buffer(
+    ipc_body_bytes: &mut usize,
+    ipc_write_ops: &mut usize,
+    ipc_meta_entries: &mut usize,
+    raw_len: usize,
+) -> Result<(), String> {
+    *ipc_meta_entries = ipc_meta_entries
+        .checked_add(1)
+        .ok_or_else(|| "IPC metadata entry count overflow".to_string())?;
+    if raw_len == 0 {
+        return Ok(());
+    }
+    let rem = raw_len % 64;
+    let pad = if rem == 0 { 0 } else { 64 - rem };
+    let aligned = raw_len
+        .checked_add(pad)
+        .ok_or_else(|| "IPC aligned buffer byte count overflow".to_string())?;
+    *ipc_body_bytes = ipc_body_bytes
+        .checked_add(aligned)
+        .ok_or_else(|| "IPC body byte count overflow".to_string())?;
+    let ops = if pad > 0 { 2 } else { 1 };
+    *ipc_write_ops = ipc_write_ops
+        .checked_add(ops)
+        .ok_or_else(|| "IPC write op count overflow".to_string())?;
+    Ok(())
+}
+
+/// Exact validity bitmap byte length written by `arrow-ipc/writer.rs:2433-2437` (`null_count > 0`)
+/// and optional bit-shift scratch when `nulls.inner().offset() % 8 != 0`.
+#[inline]
+fn validity_bitmap_ipc_bytes(col: &dyn Array) -> Result<(usize, usize), String> {
+    match col.nulls() {
+        Some(n) if n.null_count() > 0 => {
+            let bmp = col
+                .len()
+                .checked_add(7)
+                .map(|v| v / 8)
+                .ok_or_else(|| "Arrow validity bitmap byte count overflow".to_string())?;
+            let reencode_scratch = if n.inner().offset() % 8 != 0 { bmp } else { 0 };
+            Ok((bmp, reencode_scratch))
+        }
+        _ => Ok((0, 0)),
     }
 }
 
@@ -57,6 +134,15 @@ fn checked_bitmap_bytes(has_nulls: bool, len: usize) -> Result<usize, String> {
         .map(|v| v / 8)
         .and_then(|v| v.checked_add(64))
         .ok_or_else(|| "Arrow validity bitmap byte count overflow".to_string())
+}
+
+/// Unwrap outermost `DataType::Dictionary(_, v)` layers to obtain the hydrated value type seen
+/// by `arrow_cast::cast::dictionary::unpack_dictionary`'s outer `take(...)` call.
+fn unwrap_dictionary_value_type(mut dt: &DataType) -> &DataType {
+    while let DataType::Dictionary(_, v) = dt {
+        dt = v.as_ref();
+    }
+    dt
 }
 
 /// Returns `true` if `dt` is or recursively contains any `DataType::Dictionary`.
@@ -78,45 +164,63 @@ fn data_type_has_dictionary(dt: &DataType) -> bool {
     }
 }
 
-/// Conservative zero-allocation estimate of peak additional memory (beyond the already-reserved
-/// input `RecordBatch`) required when `FlightDataEncoder` hydrates and IPC-encodes a single
-/// pre-sliced `RecordBatch` (`max_flight_data_size = usize::MAX` -> 1 frame, `set_reserve_scratch(false)`).
+/// Conservative estimate of peak additional memory (beyond the already-reserved input `RecordBatch`)
+/// required when `FlightDataEncoder` hydrates and IPC-encodes a single pre-sliced `RecordBatch`
+/// (`max_flight_data_size = usize::MAX` -> 1 frame, `set_reserve_scratch(false)`).
 ///
 /// Accounts for:
 /// 1. Exact active slice hydrated bytes across all 8 Dictionary key types, nested containers,
-///    and sliced views (without allocating an unbudgeted per-dictionary cache Vec);
+///    and sliced views (without allocating an unbudgeted per-dictionary `Vec<Option<usize>>` cache);
 /// 2. `arrow_select::take` temporary allocations including nullable `take_bytes` `source_ranges`
-///    (`non_null_count * 2 * size_of::<usize>()`), `take_nulls` bitmaps, nested `take_list`/`take_run`
-///    scratch, and intermediate `cast_dict_values` for nested dictionaries;
-/// 3. IPC Flatbuffer header & 64-byte buffer alignment padding.
+///    (`non_null_count * 2 * size_of::<usize>()`), `take_nulls` bitmaps, `take_list` average-length
+///    pre-allocations (`(visible_child_len / values.len()) * keys.len()`), `take_fixed_size_list`,
+///    `take_run`, and intermediate `cast_dict_values` for nested dictionaries;
+/// 3. `arrow-ipc/writer.rs` non-zero-offset `reencode_offsets` temporary offset tables, unaligned
+///    bitmap re-encoding, all attached `Utf8View`/`BinaryView` data buffers, per-node 64-byte
+///    alignment padding, Flatbuffer metadata, and `IpcBodySink::Write` `Vec<u8>` capacity doubling
+///    when multiple buffers or padding writes occur.
 pub fn estimate_ipc_slice_budget(batch: &RecordBatch) -> Result<IpcSliceBudget, String> {
     let mut acc = ArraySliceBudget::default();
     for col in batch.columns() {
         let col_budget = estimate_array_slice_budget(col.as_ref(), 0)?;
         acc = acc.checked_add(col_budget, "Arrow batch IPC slice budget")?;
     }
-    let ipc_overhead = batch
-        .num_columns()
-        .checked_mul(64)
+    let ipc_header_bytes = acc
+        .ipc_meta_entries
+        .checked_mul(24)
         .and_then(|v| v.checked_add(128))
-        .ok_or_else(|| "Arrow batch IPC header overhead overflow".to_string())?;
-    let ipc_output_bytes = acc
-        .hydrated_bytes
-        .checked_add(ipc_overhead)
-        .ok_or_else(|| "Arrow batch IPC output size overflow".to_string())?;
+        .ok_or_else(|| "Arrow batch IPC header metadata overflow".to_string())?;
+    // Under Rust's `Vec` amortized doubling (`IpcBodySink::Write`, writer.rs:108-115), a single
+    // 64-byte-aligned buffer write allocates exact `ipc_body_bytes`, whereas 2+ writes (multiple
+    // buffers or trailing alignment padding) can grow `Vec::capacity()` up to `2 * ipc_body_bytes`.
+    let ipc_vec_cap_upper = if acc.ipc_write_ops >= 2 {
+        acc.ipc_body_bytes
+            .checked_mul(2)
+            .ok_or_else(|| "Arrow batch IPC Vec capacity overflow".to_string())?
+    } else {
+        acc.ipc_body_bytes
+    };
+    let ipc_encode_peak = ipc_vec_cap_upper
+        .checked_add(acc.ipc_encode_scratch_bytes)
+        .and_then(|v| v.checked_add(ipc_header_bytes))
+        .ok_or_else(|| "Arrow batch IPC encode peak overflow".to_string())?;
+
     let ipc_peak_bytes = if acc.has_dictionary {
         // Phase 1 (hydration): hydrated output + take scratch coexist;
-        // Phase 2 (IPC encode of 1 frame): hydrated output + IPC buffer coexist.
-        let phase_extra = acc.take_scratch_bytes.max(ipc_output_bytes);
+        // Phase 2 (IPC encode of 1 frame): hydrated output + IPC Vec capacity + reencode scratch coexist.
+        let phase_extra = acc.take_scratch_bytes.max(ipc_encode_peak);
         acc.hydrated_bytes
             .checked_add(phase_extra)
             .ok_or_else(|| "Arrow batch IPC hydration peak overflow".to_string())?
     } else {
-        // Non-dictionary batch: hydrate_dictionaries is zero-copy Arc::clone, only 1 IPC frame is allocated.
-        ipc_output_bytes
+        // Non-dictionary batch: hydrate_dictionaries is zero-copy Arc::clone; IPC encode allocates
+        // `ipc_vec_cap_upper` + any non-zero-offset / unaligned-bitmap temporary scratch + header.
+        ipc_encode_peak
     };
     Ok(IpcSliceBudget {
         hydrated_bytes: acc.hydrated_bytes,
+        ipc_body_bytes: acc.ipc_body_bytes,
+        ipc_encode_scratch_bytes: acc.ipc_encode_scratch_bytes,
         take_scratch_bytes: acc.take_scratch_bytes,
         ipc_peak_bytes: ipc_peak_bytes.max(64),
         has_dictionary: acc.has_dictionary,
@@ -668,12 +772,104 @@ fn estimate_single_value_budget(
                 .ok_or_else(|| "MapArray dictionary value overflow".to_string())?;
             Ok((sz, child_len))
         }
+        DataType::FixedSizeList(_, size) => {
+            let a = values
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| "Expected FixedSizeListArray dictionary values".to_string())?;
+            let vlen = (*size).max(0) as usize;
+            if vlen == 0 {
+                return Ok((1, 0));
+            }
+            let start = idx
+                .checked_mul(vlen)
+                .ok_or_else(|| "FixedSizeList dictionary offset overflow".to_string())?;
+            let sub = a.values().slice(start, vlen);
+            let b = estimate_array_slice_budget(sub.as_ref(), depth + 1)?;
+            Ok((b.hydrated_bytes, vlen))
+        }
         _ => {
             let single = values.slice(idx, 1);
             let b = estimate_array_slice_budget(single.as_ref(), depth + 1)?;
             Ok((b.hydrated_bytes, 1))
         }
     }
+}
+
+/// Compute `arrow_select::take::take_list`'s average-length pre-allocation (`take.rs:1015-1038`)
+/// for a `List`/`LargeList`/`Map` dictionary value column: even when all selected keys point to
+/// empty lists, `take_list` pre-allocates `(visible_child_len / values.len()) * keys_len * elem_w`!
+fn estimate_take_list_avg_prealloc(
+    values: &dyn Array,
+    keys_len: usize,
+    depth: usize,
+) -> Result<usize, String> {
+    let val_len = values.len();
+    if val_len == 0 || keys_len == 0 {
+        return Ok(0);
+    }
+    let (visible_child_len, child_arr): (usize, ArrayRef) = match values.data_type() {
+        DataType::List(_) => {
+            let a = values
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| "Expected ListArray".to_string())?;
+            let offs = a.value_offsets();
+            let first = offs[0].as_usize();
+            let last = offs[val_len].as_usize();
+            let vis = last
+                .checked_sub(first)
+                .ok_or_else(|| "Invalid ListArray offsets".to_string())?;
+            (vis, a.values().slice(first, vis))
+        }
+        DataType::LargeList(_) => {
+            let a = values
+                .as_any()
+                .downcast_ref::<LargeListArray>()
+                .ok_or_else(|| "Expected LargeListArray".to_string())?;
+            let offs = a.value_offsets();
+            let first = offs[0].as_usize();
+            let last = offs[val_len].as_usize();
+            let vis = last
+                .checked_sub(first)
+                .ok_or_else(|| "Invalid LargeListArray offsets".to_string())?;
+            (vis, a.values().slice(first, vis))
+        }
+        DataType::Map(_, _) => {
+            let a = values
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .ok_or_else(|| "Expected MapArray".to_string())?;
+            let offs = a.value_offsets();
+            let first = offs[0].as_usize();
+            let last = offs[val_len].as_usize();
+            let vis = last
+                .checked_sub(first)
+                .ok_or_else(|| "Invalid MapArray offsets".to_string())?;
+            (vis, std::sync::Arc::new(a.entries().slice(first, vis)) as ArrayRef)
+        }
+        _ => return Ok(0),
+    };
+    if visible_child_len == 0 {
+        return Ok(0);
+    }
+    let est_child_len = (visible_child_len / val_len)
+        .checked_mul(keys_len)
+        .ok_or_else(|| "take_list estimated child length overflow".to_string())?;
+    let eff_child_dt = unwrap_dictionary_value_type(child_arr.data_type());
+    let child_unit_bytes = if let Some(w) = fixed_element_byte_width(eff_child_dt) {
+        w.max(1)
+    } else {
+        let cb = estimate_array_slice_budget(child_arr.as_ref(), depth + 1)?;
+        (cb.hydrated_bytes / visible_child_len).max(std::mem::size_of::<usize>())
+    };
+    let data_prealloc = est_child_len
+        .checked_mul(child_unit_bytes)
+        .ok_or_else(|| "take_list prealloc byte count overflow".to_string())?;
+    let idx_prealloc = est_child_len
+        .checked_mul(std::mem::size_of::<usize>())
+        .ok_or_else(|| "take_list child index prealloc overflow".to_string())?;
+    Ok(data_prealloc.max(idx_prealloc))
 }
 
 fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>(
@@ -687,11 +883,19 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
     let keys = dict.keys();
     let values = dict.values();
     let len = keys.len();
+    let eff_val_dt = unwrap_dictionary_value_type(values.data_type());
 
     let has_any_nulls = keys.null_count() > 0 || values.null_count() > 0;
+    let validity_bytes = if has_any_nulls {
+        len.checked_add(7)
+            .map(|v| v / 8)
+            .ok_or_else(|| "Dictionary validity bitmap overflow".to_string())?
+    } else {
+        0
+    };
     let mut hydrated_bytes = checked_bitmap_bytes(has_any_nulls, len)?;
     // Trailing offset sentinel (`len + 1` offsets in `take_bytes` / `take_list`)
-    let extra_offset_slot = match values.data_type() {
+    let extra_offset_slot = match eff_val_dt {
         DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => 8usize,
         DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => 4usize,
         _ => 0usize,
@@ -711,10 +915,11 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
             .ok_or_else(|| "Nested dictionary values hydration scratch overflow".to_string())?;
     }
 
-    let null_elem_size = null_slot_width(values.data_type());
+    let null_elem_size = null_slot_width(eff_val_dt);
     let mut valid_output_count = 0usize;
     let mut has_output_null = keys.null_count() > 0;
     let mut expanded_child_slots = 0usize;
+    let mut payload_only_bytes = 0usize;
 
     for i in 0..len {
         if keys.is_null(i) {
@@ -741,6 +946,9 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
                 hydrated_bytes = hydrated_bytes
                     .checked_add(elem_bytes)
                     .ok_or_else(|| "Dictionary IPC hydration byte count overflow".to_string())?;
+                payload_only_bytes = payload_only_bytes
+                    .checked_add(elem_bytes)
+                    .ok_or_else(|| "Dictionary payload byte count overflow".to_string())?;
                 expanded_child_slots = expanded_child_slots
                     .checked_add(child_slots)
                     .ok_or_else(|| "Dictionary nested child slot count overflow".to_string())?;
@@ -768,9 +976,10 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
             .checked_add(ranges_bytes)
             .ok_or_else(|| "Dictionary nullable take scratch overflow".to_string())?;
     }
-    // 3. `take_list` / `take_map` / `take_fixed_size_list` index buffers
+    // 3. `take_list` / `take_map` / `take_fixed_size_list` index buffers AND `take_list`'s
+    //    average-length pre-allocation (`arrow-select/take.rs:1015-1038`)!
     if matches!(
-        values.data_type(),
+        eff_val_dt,
         DataType::List(_)
             | DataType::LargeList(_)
             | DataType::ListView(_)
@@ -778,30 +987,78 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
             | DataType::FixedSizeList(_, _)
             | DataType::Map(_, _)
     ) {
+        let avg_prealloc = estimate_take_list_avg_prealloc(values.as_ref(), len, depth + 1)?;
+        let fsl_extra = if let DataType::FixedSizeList(_, size) = eff_val_dt {
+            let vlen = (*size).max(0) as usize;
+            len.checked_mul(vlen)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<usize>()))
+                .ok_or_else(|| "Dictionary take_fixed_size_list scratch overflow".to_string())?
+        } else {
+            0
+        };
         let list_scratch = expanded_child_slots
             .checked_mul(std::mem::size_of::<usize>())
             .and_then(|v| {
                 len.checked_mul(2 * std::mem::size_of::<usize>())
                     .and_then(|l| v.checked_add(l))
             })
+            .and_then(|v| v.checked_add(avg_prealloc))
+            .and_then(|v| v.checked_add(fsl_extra))
             .ok_or_else(|| "Dictionary take_list scratch overflow".to_string())?;
         take_scratch_bytes = take_scratch_bytes
             .checked_add(list_scratch)
             .ok_or_else(|| "Dictionary take_list total scratch overflow".to_string())?;
     }
-    // 4. `take_run` (`physical_indices` + `new_run_ends` + `take_value_indices`)
-    if matches!(values.data_type(), DataType::RunEndEncoded(_, _)) {
+    // 4. `take_run` (`physical_indices` + `new_run_ends` + `take_value_indices` + recursive take)
+    if matches!(eff_val_dt, DataType::RunEndEncoded(_, _)) {
         let run_scratch = len
-            .checked_mul(4 * std::mem::size_of::<usize>())
+            .checked_mul(6 * std::mem::size_of::<usize>())
+            .and_then(|v| v.checked_add(hydrated_bytes))
             .ok_or_else(|| "Dictionary take_run scratch overflow".to_string())?;
         take_scratch_bytes = take_scratch_bytes
             .checked_add(run_scratch)
             .ok_or_else(|| "Dictionary take_run total scratch overflow".to_string())?;
     }
 
+    // Account for 64-byte-aligned IPC body + write ops of the hydrated output buffers
+    let mut ipc_body_bytes = 0usize;
+    let mut ipc_write_ops = 0usize;
+    let mut ipc_meta_entries = 1usize; // FieldNode
+    record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, validity_bytes)?;
+    match eff_val_dt {
+        DataType::Utf8 | DataType::Binary => {
+            let off_len = len
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "Dictionary hydrated offsets overflow".to_string())?;
+            let val_len = payload_only_bytes.saturating_sub(valid_output_count.saturating_mul(4));
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, off_len)?;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, val_len)?;
+        }
+        DataType::LargeUtf8 | DataType::LargeBinary => {
+            let off_len = len
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(8))
+                .ok_or_else(|| "Dictionary hydrated large offsets overflow".to_string())?;
+            let val_len = payload_only_bytes.saturating_sub(valid_output_count.saturating_mul(8));
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, off_len)?;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, val_len)?;
+        }
+        _ => {
+            // Conservatively record 2 IPC write ops (body + potential nested offsets/padding)
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, hydrated_bytes)?;
+            ipc_write_ops = ipc_write_ops.max(2);
+            ipc_meta_entries = ipc_meta_entries.saturating_add(2);
+        }
+    }
+
     Ok(ArraySliceBudget {
         hydrated_bytes,
+        ipc_body_bytes,
+        ipc_write_ops,
+        ipc_encode_scratch_bytes: 0,
         take_scratch_bytes,
+        ipc_meta_entries,
         has_dictionary: true,
     })
 }
@@ -831,7 +1088,7 @@ fn estimate_ree_slice_budget<R: arrow::datatypes::RunEndIndexType>(
         if end_u <= prev_end {
             return Err("Non-strictly-increasing RunEndEncoded run_ends".to_string());
         }
-        if end_u > slice_start && prev_end < slice_end {
+        if ree.len() > 0 && end_u > slice_start && prev_end < slice_end {
             if first_active_run.is_none() {
                 first_active_run = Some(run_idx);
             }
@@ -842,23 +1099,38 @@ fn estimate_ree_slice_budget<R: arrow::datatypes::RunEndIndexType>(
 
     let Some(start_run) = first_active_run else {
         return Ok(ArraySliceBudget {
-            hydrated_bytes: 64,
+            hydrated_bytes: 0,
+            ipc_body_bytes: 0,
+            ipc_write_ops: 0,
+            ipc_encode_scratch_bytes: 0,
             take_scratch_bytes: 0,
+            ipc_meta_entries: 2,
             has_dictionary: data_type_has_dictionary(values.data_type()),
         });
     };
     let active_runs = last_active_run - start_run;
     let run_ends_bytes = active_runs
         .checked_mul(std::mem::size_of::<R::Native>())
-        .and_then(|v| v.checked_add(64))
         .ok_or_else(|| "RunEndEncoded run_ends byte count overflow".to_string())?;
     let active_vals = values.slice(start_run, active_runs);
     let val_budget = estimate_array_slice_budget(active_vals.as_ref(), depth + 1)?;
+    let mut ipc_body_bytes = val_budget.ipc_body_bytes;
+    let mut ipc_write_ops = val_budget.ipc_write_ops;
+    let mut ipc_meta_entries = val_budget.ipc_meta_entries.saturating_add(2);
+    record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, run_ends_bytes)?;
+    let reencode_runs = if slice_start > 0 { run_ends_bytes } else { 0 };
     Ok(ArraySliceBudget {
         hydrated_bytes: run_ends_bytes
             .checked_add(val_budget.hydrated_bytes)
             .ok_or_else(|| "RunEndEncoded hydrated byte count overflow".to_string())?,
+        ipc_body_bytes,
+        ipc_write_ops,
+        ipc_encode_scratch_bytes: val_budget
+            .ipc_encode_scratch_bytes
+            .checked_add(reencode_runs)
+            .ok_or_else(|| "RunEndEncoded IPC scratch overflow".to_string())?,
         take_scratch_bytes: val_budget.take_scratch_bytes,
+        ipc_meta_entries,
         has_dictionary: val_budget.has_dictionary,
     })
 }
@@ -871,163 +1143,220 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
     }
     let len = col.len();
     if let Some(w) = fixed_element_byte_width(col.data_type()) {
-        let data_bytes = if matches!(col.data_type(), DataType::Boolean) {
-            len.checked_add(7)
+        let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+        let (data_bytes, bool_scratch) = if matches!(col.data_type(), DataType::Boolean) {
+            let b = len
+                .checked_add(7)
                 .map(|v| v / 8)
-                .ok_or_else(|| "Boolean array size overflow".to_string())?
+                .ok_or_else(|| "Boolean array size overflow".to_string())?;
+            let bs = if col
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .map_or(false, |a| a.values().offset() % 8 != 0)
+            {
+                b
+            } else {
+                0
+            };
+            (b, bs)
         } else {
-            len.checked_mul(w)
-                .ok_or_else(|| "Fixed-width array size overflow".to_string())?
+            let d = len
+                .checked_mul(w)
+                .ok_or_else(|| "Fixed-width array size overflow".to_string())?;
+            (d, 0)
         };
+        let mut ipc_body_bytes = 0usize;
+        let mut ipc_write_ops = 0usize;
+        let mut ipc_meta_entries = 1usize; // FieldNode
+        if !matches!(col.data_type(), DataType::Null) {
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, bmp_bytes)?;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, data_bytes)?;
+        }
         let total = data_bytes
-            .checked_add(checked_bitmap_bytes(col.nulls().is_some(), len)?)
+            .checked_add(bmp_bytes)
             .ok_or_else(|| "Fixed-width array total size overflow".to_string())?;
         return Ok(ArraySliceBudget {
             hydrated_bytes: total,
+            ipc_body_bytes,
+            ipc_write_ops,
+            ipc_encode_scratch_bytes: bmp_scratch
+                .checked_add(bool_scratch)
+                .ok_or_else(|| "Fixed-width IPC scratch overflow".to_string())?,
             take_scratch_bytes: 0,
+            ipc_meta_entries,
             has_dictionary: false,
         });
     }
     match col.data_type() {
-        DataType::Utf8 => {
-            let a = col
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| "Expected StringArray".to_string())?;
-            let offsets = a.value_offsets();
-            let data = offsets[len]
-                .as_usize()
-                .checked_sub(offsets[0].as_usize())
-                .ok_or_else(|| "Invalid StringArray offsets".to_string())?;
-            let off_bytes = len
-                .checked_add(1)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or_else(|| "StringArray offsets byte count overflow".to_string())?;
+        DataType::Utf8 | DataType::Binary => {
+            let (first, data, off_bytes) = if matches!(col.data_type(), DataType::Utf8) {
+                let a = col
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| "Expected StringArray".to_string())?;
+                let offsets = a.value_offsets();
+                let first = offsets[0].as_usize();
+                let data = offsets[len]
+                    .as_usize()
+                    .checked_sub(first)
+                    .ok_or_else(|| "Invalid StringArray offsets".to_string())?;
+                let off_bytes = len
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "StringArray offsets byte count overflow".to_string())?;
+                (first, data, off_bytes)
+            } else {
+                let a = col
+                    .as_any()
+                    .downcast_ref::<BinaryArray>()
+                    .ok_or_else(|| "Expected BinaryArray".to_string())?;
+                let offsets = a.value_offsets();
+                let first = offsets[0].as_usize();
+                let data = offsets[len]
+                    .as_usize()
+                    .checked_sub(first)
+                    .ok_or_else(|| "Invalid BinaryArray offsets".to_string())?;
+                let off_bytes = len
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "BinaryArray offsets byte count overflow".to_string())?;
+                (first, data, off_bytes)
+            };
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+            // `arrow-ipc/writer.rs:2293-2314`: non-zero starting offset allocates a fresh re-based
+            // offset table of `(len + 1) * 4` bytes simultaneously with IPC body and input!
+            let reencode_scratch = if first != 0 || len == 0 { off_bytes } else { 0 };
+            let mut ipc_body_bytes = 0usize;
+            let mut ipc_write_ops = 0usize;
+            let mut ipc_meta_entries = 1usize;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, bmp_bytes)?;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, off_bytes)?;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, data)?;
             let total = data
                 .checked_add(off_bytes)
-                .and_then(|v| v.checked_add(checked_bitmap_bytes(col.nulls().is_some(), len).ok()?))
-                .ok_or_else(|| "StringArray total byte count overflow".to_string())?;
+                .and_then(|v| v.checked_add(bmp_bytes))
+                .ok_or_else(|| "ByteArray total byte count overflow".to_string())?;
             Ok(ArraySliceBudget {
                 hydrated_bytes: total,
+                ipc_body_bytes,
+                ipc_write_ops,
+                ipc_encode_scratch_bytes: bmp_scratch
+                    .checked_add(reencode_scratch)
+                    .ok_or_else(|| "ByteArray IPC scratch overflow".to_string())?,
                 take_scratch_bytes: 0,
+                ipc_meta_entries,
                 has_dictionary: false,
             })
         }
-        DataType::LargeUtf8 => {
-            let a = col
-                .as_any()
-                .downcast_ref::<LargeStringArray>()
-                .ok_or_else(|| "Expected LargeStringArray".to_string())?;
-            let offsets = a.value_offsets();
-            let data = offsets[len]
-                .as_usize()
-                .checked_sub(offsets[0].as_usize())
-                .ok_or_else(|| "Invalid LargeStringArray offsets".to_string())?;
-            let off_bytes = len
-                .checked_add(1)
-                .and_then(|n| n.checked_mul(8))
-                .ok_or_else(|| "LargeStringArray offsets byte count overflow".to_string())?;
+        DataType::LargeUtf8 | DataType::LargeBinary => {
+            let (first, data, off_bytes) = if matches!(col.data_type(), DataType::LargeUtf8) {
+                let a = col
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .ok_or_else(|| "Expected LargeStringArray".to_string())?;
+                let offsets = a.value_offsets();
+                let first = offsets[0].as_usize();
+                let data = offsets[len]
+                    .as_usize()
+                    .checked_sub(first)
+                    .ok_or_else(|| "Invalid LargeStringArray offsets".to_string())?;
+                let off_bytes = len
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| "LargeStringArray offsets byte count overflow".to_string())?;
+                (first, data, off_bytes)
+            } else {
+                let a = col
+                    .as_any()
+                    .downcast_ref::<LargeBinaryArray>()
+                    .ok_or_else(|| "Expected LargeBinaryArray".to_string())?;
+                let offsets = a.value_offsets();
+                let first = offsets[0].as_usize();
+                let data = offsets[len]
+                    .as_usize()
+                    .checked_sub(first)
+                    .ok_or_else(|| "Invalid LargeBinaryArray offsets".to_string())?;
+                let off_bytes = len
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(8))
+                    .ok_or_else(|| "LargeBinaryArray offsets byte count overflow".to_string())?;
+                (first, data, off_bytes)
+            };
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+            let reencode_scratch = if first != 0 || len == 0 { off_bytes } else { 0 };
+            let mut ipc_body_bytes = 0usize;
+            let mut ipc_write_ops = 0usize;
+            let mut ipc_meta_entries = 1usize;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, bmp_bytes)?;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, off_bytes)?;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, data)?;
             let total = data
                 .checked_add(off_bytes)
-                .and_then(|v| v.checked_add(checked_bitmap_bytes(col.nulls().is_some(), len).ok()?))
-                .ok_or_else(|| "LargeStringArray total byte count overflow".to_string())?;
+                .and_then(|v| v.checked_add(bmp_bytes))
+                .ok_or_else(|| "LargeByteArray total byte count overflow".to_string())?;
             Ok(ArraySliceBudget {
                 hydrated_bytes: total,
+                ipc_body_bytes,
+                ipc_write_ops,
+                ipc_encode_scratch_bytes: bmp_scratch
+                    .checked_add(reencode_scratch)
+                    .ok_or_else(|| "LargeByteArray IPC scratch overflow".to_string())?,
                 take_scratch_bytes: 0,
+                ipc_meta_entries,
                 has_dictionary: false,
             })
         }
-        DataType::Binary => {
-            let a = col
-                .as_any()
-                .downcast_ref::<BinaryArray>()
-                .ok_or_else(|| "Expected BinaryArray".to_string())?;
-            let offsets = a.value_offsets();
-            let data = offsets[len]
-                .as_usize()
-                .checked_sub(offsets[0].as_usize())
-                .ok_or_else(|| "Invalid BinaryArray offsets".to_string())?;
-            let off_bytes = len
-                .checked_add(1)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or_else(|| "BinaryArray offsets byte count overflow".to_string())?;
-            let total = data
-                .checked_add(off_bytes)
-                .and_then(|v| v.checked_add(checked_bitmap_bytes(col.nulls().is_some(), len).ok()?))
-                .ok_or_else(|| "BinaryArray total byte count overflow".to_string())?;
-            Ok(ArraySliceBudget {
-                hydrated_bytes: total,
-                take_scratch_bytes: 0,
-                has_dictionary: false,
-            })
-        }
-        DataType::LargeBinary => {
-            let a = col
-                .as_any()
-                .downcast_ref::<LargeBinaryArray>()
-                .ok_or_else(|| "Expected LargeBinaryArray".to_string())?;
-            let offsets = a.value_offsets();
-            let data = offsets[len]
-                .as_usize()
-                .checked_sub(offsets[0].as_usize())
-                .ok_or_else(|| "Invalid LargeBinaryArray offsets".to_string())?;
-            let off_bytes = len
-                .checked_add(1)
-                .and_then(|n| n.checked_mul(8))
-                .ok_or_else(|| "LargeBinaryArray offsets byte count overflow".to_string())?;
-            let total = data
-                .checked_add(off_bytes)
-                .and_then(|v| v.checked_add(checked_bitmap_bytes(col.nulls().is_some(), len).ok()?))
-                .ok_or_else(|| "LargeBinaryArray total byte count overflow".to_string())?;
-            Ok(ArraySliceBudget {
-                hydrated_bytes: total,
-                take_scratch_bytes: 0,
-                has_dictionary: false,
-            })
-        }
-        DataType::Utf8View => {
-            let a = col
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .ok_or_else(|| "Expected StringViewArray".to_string())?;
-            let mut total = len
-                .checked_mul(16)
-                .and_then(|v| v.checked_add(checked_bitmap_bytes(col.nulls().is_some(), len).ok()?))
-                .ok_or_else(|| "StringViewArray header size overflow".to_string())?;
-            for &v in a.views() {
-                let blen = (v as u32) as usize;
-                if blen > 12 {
-                    total = total
-                        .checked_add(blen)
-                        .ok_or_else(|| "StringViewArray data size overflow".to_string())?;
-                }
+        DataType::Utf8View | DataType::BinaryView => {
+            // `arrow-ipc/writer.rs:2462-2490` serializes ALL attached data buffers verbatim!
+            let (views_len_bytes, data_bufs): (usize, &[arrow::buffer::Buffer]) =
+                if matches!(col.data_type(), DataType::Utf8View) {
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<StringViewArray>()
+                        .ok_or_else(|| "Expected StringViewArray".to_string())?;
+                    (
+                        len.checked_mul(16)
+                            .ok_or_else(|| "StringViewArray views size overflow".to_string())?,
+                        a.data_buffers(),
+                    )
+                } else {
+                    let a = col
+                        .as_any()
+                        .downcast_ref::<BinaryViewArray>()
+                        .ok_or_else(|| "Expected BinaryViewArray".to_string())?;
+                    (
+                        len.checked_mul(16)
+                            .ok_or_else(|| "BinaryViewArray views size overflow".to_string())?,
+                        a.data_buffers(),
+                    )
+                };
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+            let mut ipc_body_bytes = 0usize;
+            let mut ipc_write_ops = 0usize;
+            let mut ipc_meta_entries = 1usize;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, bmp_bytes)?;
+            record_ipc_buffer(
+                &mut ipc_body_bytes,
+                &mut ipc_write_ops,
+                &mut ipc_meta_entries,
+                views_len_bytes,
+            )?;
+            let mut total = views_len_bytes
+                .checked_add(bmp_bytes)
+                .ok_or_else(|| "ByteViewArray header size overflow".to_string())?;
+            for db in data_bufs {
+                record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, db.len())?;
+                total = total
+                    .checked_add(db.len())
+                    .ok_or_else(|| "ByteViewArray data buffer size overflow".to_string())?;
             }
             Ok(ArraySliceBudget {
                 hydrated_bytes: total,
+                ipc_body_bytes,
+                ipc_write_ops,
+                ipc_encode_scratch_bytes: bmp_scratch,
                 take_scratch_bytes: 0,
-                has_dictionary: false,
-            })
-        }
-        DataType::BinaryView => {
-            let a = col
-                .as_any()
-                .downcast_ref::<BinaryViewArray>()
-                .ok_or_else(|| "Expected BinaryViewArray".to_string())?;
-            let mut total = len
-                .checked_mul(16)
-                .and_then(|v| v.checked_add(checked_bitmap_bytes(col.nulls().is_some(), len).ok()?))
-                .ok_or_else(|| "BinaryViewArray header size overflow".to_string())?;
-            for &v in a.views() {
-                let blen = (v as u32) as usize;
-                if blen > 12 {
-                    total = total
-                        .checked_add(blen)
-                        .ok_or_else(|| "BinaryViewArray data size overflow".to_string())?;
-                }
-            }
-            Ok(ArraySliceBudget {
-                hydrated_bytes: total,
-                take_scratch_bytes: 0,
+                ipc_meta_entries,
                 has_dictionary: false,
             })
         }
@@ -1065,23 +1394,24 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
                 .checked_add(1)
                 .and_then(|n| n.checked_mul(4))
                 .ok_or_else(|| "ListArray offsets byte count overflow".to_string())?;
-            let own = off_bytes
-                .checked_add(checked_bitmap_bytes(col.nulls().is_some(), len)?)
-                .ok_or_else(|| "ListArray metadata size overflow".to_string())?;
-            Ok(ArraySliceBudget {
-                hydrated_bytes: own
-                    .checked_add(child.hydrated_bytes)
-                    .ok_or_else(|| "ListArray IPC hydration size overflow".to_string())?,
-                take_scratch_bytes: if child.has_dictionary {
-                    child
-                        .take_scratch_bytes
-                        .checked_add(off_bytes)
-                        .ok_or_else(|| "ListArray cast_list_values scratch overflow".to_string())?
-                } else {
-                    child.take_scratch_bytes
-                },
-                has_dictionary: child.has_dictionary,
-            })
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+            let reencode_scratch = if first != 0 || len == 0 { off_bytes } else { 0 };
+            let mut own = ArraySliceBudget {
+                hydrated_bytes: off_bytes
+                    .checked_add(bmp_bytes)
+                    .ok_or_else(|| "ListArray metadata size overflow".to_string())?,
+                ipc_body_bytes: 0,
+                ipc_write_ops: 0,
+                ipc_encode_scratch_bytes: bmp_scratch
+                    .checked_add(reencode_scratch)
+                    .ok_or_else(|| "ListArray IPC scratch overflow".to_string())?,
+                take_scratch_bytes: if child.has_dictionary { off_bytes } else { 0 },
+                ipc_meta_entries: 1,
+                has_dictionary: false,
+            };
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, bmp_bytes)?;
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, off_bytes)?;
+            own.checked_add(child, "ListArray IPC hydration")
         }
         DataType::LargeList(_) => {
             let a = col
@@ -1100,25 +1430,24 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
                 .checked_add(1)
                 .and_then(|n| n.checked_mul(8))
                 .ok_or_else(|| "LargeListArray offsets byte count overflow".to_string())?;
-            let own = off_bytes
-                .checked_add(checked_bitmap_bytes(col.nulls().is_some(), len)?)
-                .ok_or_else(|| "LargeListArray metadata size overflow".to_string())?;
-            Ok(ArraySliceBudget {
-                hydrated_bytes: own
-                    .checked_add(child.hydrated_bytes)
-                    .ok_or_else(|| "LargeListArray IPC hydration size overflow".to_string())?,
-                take_scratch_bytes: if child.has_dictionary {
-                    child
-                        .take_scratch_bytes
-                        .checked_add(off_bytes)
-                        .ok_or_else(|| {
-                            "LargeListArray cast_list_values scratch overflow".to_string()
-                        })?
-                } else {
-                    child.take_scratch_bytes
-                },
-                has_dictionary: child.has_dictionary,
-            })
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+            let reencode_scratch = if first != 0 || len == 0 { off_bytes } else { 0 };
+            let mut own = ArraySliceBudget {
+                hydrated_bytes: off_bytes
+                    .checked_add(bmp_bytes)
+                    .ok_or_else(|| "LargeListArray metadata size overflow".to_string())?,
+                ipc_body_bytes: 0,
+                ipc_write_ops: 0,
+                ipc_encode_scratch_bytes: bmp_scratch
+                    .checked_add(reencode_scratch)
+                    .ok_or_else(|| "LargeListArray IPC scratch overflow".to_string())?,
+                take_scratch_bytes: if child.has_dictionary { off_bytes } else { 0 },
+                ipc_meta_entries: 1,
+                has_dictionary: false,
+            };
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, bmp_bytes)?;
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, off_bytes)?;
+            own.checked_add(child, "LargeListArray IPC hydration")
         }
         DataType::ListView(_) => {
             let a = col
@@ -1126,17 +1455,26 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
                 .downcast_ref::<ListViewArray>()
                 .ok_or_else(|| "Expected ListViewArray".to_string())?;
             let child = estimate_array_slice_budget(a.values().as_ref(), depth + 1)?;
-            let own = len
-                .checked_mul(8)
-                .and_then(|v| v.checked_add(checked_bitmap_bytes(col.nulls().is_some(), len).ok()?))
-                .ok_or_else(|| "ListViewArray metadata size overflow".to_string())?;
-            Ok(ArraySliceBudget {
-                hydrated_bytes: own
-                    .checked_add(child.hydrated_bytes)
-                    .ok_or_else(|| "ListViewArray IPC hydration size overflow".to_string())?,
-                take_scratch_bytes: child.take_scratch_bytes,
-                has_dictionary: child.has_dictionary,
-            })
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+            let off_or_sz = len
+                .checked_mul(4)
+                .ok_or_else(|| "ListViewArray offsets overflow".to_string())?;
+            let mut own = ArraySliceBudget {
+                hydrated_bytes: off_or_sz
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_add(bmp_bytes))
+                    .ok_or_else(|| "ListViewArray metadata size overflow".to_string())?,
+                ipc_body_bytes: 0,
+                ipc_write_ops: 0,
+                ipc_encode_scratch_bytes: bmp_scratch,
+                take_scratch_bytes: 0,
+                ipc_meta_entries: 1,
+                has_dictionary: false,
+            };
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, bmp_bytes)?;
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, off_or_sz)?;
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, off_or_sz)?;
+            own.checked_add(child, "ListViewArray IPC hydration")
         }
         DataType::LargeListView(_) => {
             let a = col
@@ -1144,17 +1482,26 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
                 .downcast_ref::<LargeListViewArray>()
                 .ok_or_else(|| "Expected LargeListViewArray".to_string())?;
             let child = estimate_array_slice_budget(a.values().as_ref(), depth + 1)?;
-            let own = len
-                .checked_mul(16)
-                .and_then(|v| v.checked_add(checked_bitmap_bytes(col.nulls().is_some(), len).ok()?))
-                .ok_or_else(|| "LargeListViewArray metadata size overflow".to_string())?;
-            Ok(ArraySliceBudget {
-                hydrated_bytes: own
-                    .checked_add(child.hydrated_bytes)
-                    .ok_or_else(|| "LargeListViewArray IPC hydration size overflow".to_string())?,
-                take_scratch_bytes: child.take_scratch_bytes,
-                has_dictionary: child.has_dictionary,
-            })
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+            let off_or_sz = len
+                .checked_mul(8)
+                .ok_or_else(|| "LargeListViewArray offsets overflow".to_string())?;
+            let mut own = ArraySliceBudget {
+                hydrated_bytes: off_or_sz
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_add(bmp_bytes))
+                    .ok_or_else(|| "LargeListViewArray metadata size overflow".to_string())?,
+                ipc_body_bytes: 0,
+                ipc_write_ops: 0,
+                ipc_encode_scratch_bytes: bmp_scratch,
+                take_scratch_bytes: 0,
+                ipc_meta_entries: 1,
+                has_dictionary: false,
+            };
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, bmp_bytes)?;
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, off_or_sz)?;
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, off_or_sz)?;
+            own.checked_add(child, "LargeListViewArray IPC hydration")
         }
         DataType::FixedSizeList(_, _) => {
             let a = col
@@ -1162,14 +1509,18 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
                 .downcast_ref::<FixedSizeListArray>()
                 .ok_or_else(|| "Expected FixedSizeListArray".to_string())?;
             let child = estimate_array_slice_budget(a.values().as_ref(), depth + 1)?;
-            let own = checked_bitmap_bytes(col.nulls().is_some(), len)?;
-            Ok(ArraySliceBudget {
-                hydrated_bytes: own
-                    .checked_add(child.hydrated_bytes)
-                    .ok_or_else(|| "FixedSizeListArray IPC hydration size overflow".to_string())?,
-                take_scratch_bytes: child.take_scratch_bytes,
-                has_dictionary: child.has_dictionary,
-            })
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+            let mut own = ArraySliceBudget {
+                hydrated_bytes: bmp_bytes,
+                ipc_body_bytes: 0,
+                ipc_write_ops: 0,
+                ipc_encode_scratch_bytes: bmp_scratch,
+                take_scratch_bytes: 0,
+                ipc_meta_entries: 1,
+                has_dictionary: false,
+            };
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, bmp_bytes)?;
+            own.checked_add(child, "FixedSizeListArray IPC hydration")
         }
         DataType::Map(_, _) => {
             let a = col
@@ -1188,64 +1539,95 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
                 .checked_add(1)
                 .and_then(|n| n.checked_mul(4))
                 .ok_or_else(|| "MapArray offsets byte count overflow".to_string())?;
-            let own = off_bytes
-                .checked_add(checked_bitmap_bytes(col.nulls().is_some(), len)?)
-                .ok_or_else(|| "MapArray metadata size overflow".to_string())?;
-            Ok(ArraySliceBudget {
-                hydrated_bytes: own
-                    .checked_add(child.hydrated_bytes)
-                    .ok_or_else(|| "MapArray IPC hydration size overflow".to_string())?,
-                take_scratch_bytes: if child.has_dictionary {
-                    child
-                        .take_scratch_bytes
-                        .checked_add(off_bytes)
-                        .ok_or_else(|| "MapArray scratch overflow".to_string())?
-                } else {
-                    child.take_scratch_bytes
-                },
-                has_dictionary: child.has_dictionary,
-            })
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
+            let reencode_scratch = if first != 0 || len == 0 { off_bytes } else { 0 };
+            let mut own = ArraySliceBudget {
+                hydrated_bytes: off_bytes
+                    .checked_add(bmp_bytes)
+                    .ok_or_else(|| "MapArray metadata size overflow".to_string())?,
+                ipc_body_bytes: 0,
+                ipc_write_ops: 0,
+                ipc_encode_scratch_bytes: bmp_scratch
+                    .checked_add(reencode_scratch)
+                    .ok_or_else(|| "MapArray IPC scratch overflow".to_string())?,
+                take_scratch_bytes: if child.has_dictionary { off_bytes } else { 0 },
+                ipc_meta_entries: 1,
+                has_dictionary: false,
+            };
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, bmp_bytes)?;
+            record_ipc_buffer(&mut own.ipc_body_bytes, &mut own.ipc_write_ops, &mut own.ipc_meta_entries, off_bytes)?;
+            own.checked_add(child, "MapArray IPC hydration")
         }
         DataType::Struct(_) => {
             let a = col
                 .as_any()
                 .downcast_ref::<StructArray>()
                 .ok_or_else(|| "Expected StructArray".to_string())?;
+            let (bmp_bytes, bmp_scratch) = validity_bitmap_ipc_bytes(col)?;
             let mut acc = ArraySliceBudget {
-                hydrated_bytes: checked_bitmap_bytes(col.nulls().is_some(), len)?,
+                hydrated_bytes: bmp_bytes,
+                ipc_body_bytes: 0,
+                ipc_write_ops: 0,
+                ipc_encode_scratch_bytes: bmp_scratch,
                 take_scratch_bytes: 0,
+                ipc_meta_entries: 1,
                 has_dictionary: false,
             };
+            record_ipc_buffer(&mut acc.ipc_body_bytes, &mut acc.ipc_write_ops, &mut acc.ipc_meta_entries, bmp_bytes)?;
             for child in a.columns() {
                 let cb = estimate_array_slice_budget(child.as_ref(), depth + 1)?;
                 acc = acc.checked_add(cb, "StructArray IPC hydration")?;
             }
             Ok(acc)
         }
-        DataType::Union(fields, _) => {
+        DataType::Union(fields, mode) => {
             let a = col
                 .as_any()
                 .downcast_ref::<UnionArray>()
                 .ok_or_else(|| "Expected UnionArray".to_string())?;
+            let dense_offs = if matches!(mode, arrow_schema::UnionMode::Dense) {
+                len.checked_mul(4)
+                    .ok_or_else(|| "Dense UnionArray offsets overflow".to_string())?
+            } else {
+                0
+            };
             let mut acc = ArraySliceBudget {
                 hydrated_bytes: len
-                    .checked_mul(8)
-                    .and_then(|v| v.checked_add(64))
+                    .checked_add(dense_offs)
                     .ok_or_else(|| "UnionArray header size overflow".to_string())?,
+                ipc_body_bytes: 0,
+                ipc_write_ops: 0,
+                ipc_encode_scratch_bytes: 0,
                 take_scratch_bytes: 0,
+                ipc_meta_entries: 1,
                 has_dictionary: false,
             };
+            record_ipc_buffer(&mut acc.ipc_body_bytes, &mut acc.ipc_write_ops, &mut acc.ipc_meta_entries, len)?;
+            if dense_offs > 0 {
+                record_ipc_buffer(&mut acc.ipc_body_bytes, &mut acc.ipc_write_ops, &mut acc.ipc_meta_entries, dense_offs)?;
+            }
             for (type_id, _) in fields.iter() {
                 let cb = estimate_array_slice_budget(a.child(type_id).as_ref(), depth + 1)?;
                 acc = acc.checked_add(cb, "UnionArray IPC hydration")?;
             }
             Ok(acc)
         }
-        _ => Ok(ArraySliceBudget {
-            hydrated_bytes: col.get_array_memory_size().max(64),
-            take_scratch_bytes: 0,
-            has_dictionary: false,
-        }),
+        _ => {
+            let sz = col.get_array_memory_size().max(64);
+            let mut ipc_body_bytes = 0usize;
+            let mut ipc_write_ops = 0usize;
+            let mut ipc_meta_entries = 2usize;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, sz)?;
+            Ok(ArraySliceBudget {
+                hydrated_bytes: sz,
+                ipc_body_bytes,
+                ipc_write_ops: ipc_write_ops.max(2),
+                ipc_encode_scratch_bytes: 0,
+                take_scratch_bytes: 0,
+                ipc_meta_entries,
+                has_dictionary: false,
+            })
+        }
     }
 }
 

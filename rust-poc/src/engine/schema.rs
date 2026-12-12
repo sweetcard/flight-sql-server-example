@@ -4,7 +4,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use arrow::ffi::FFI_ArrowSchema;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
 
 use crate::engine::classify::{
     c_stmt_type_is_query, c_stmt_type_is_strictly_readonly, SqlClassification, StatementKind,
@@ -362,6 +362,95 @@ fn export_logical_types_to_arrow_schema(
     let schema = Schema::try_from(&ffi_schema)
         .map_err(|e| format!("Failed to import DuckDB Arrow schema: {e}"))?;
     Ok(Arc::new(schema))
+}
+
+/// Normalize an Arrow `Schema` to the exact wire schema emitted by `arrow_flight::encode::FlightDataEncoder`
+/// under its default `DictionaryHandling::Hydrate` mode (recursively stripping `DataType::Dictionary`
+/// wrappers to their value types across `List`, `LargeList`, `ListView`, `LargeListView`,
+/// `FixedSizeList`, `Struct`, `Union`, `Map`, and `RunEndEncoded`).
+///
+/// Advertised schemas (`GetFlightInfo`, `CreatePreparedStatement`, `GetTables(include_schema=true)`)
+/// MUST match the hydrated DoGet IPC Schema frame byte-for-byte so strict Flight SQL clients
+/// (ADBC 1.8, JDBC 16, PyArrow) never reject DuckDB `ENUM` columns with "inconsistent schema".
+pub fn hydrate_schema_for_flight(schema: &Schema) -> Schema {
+    let fields: Fields = schema
+        .fields()
+        .iter()
+        .map(hydrate_field_for_flight)
+        .collect();
+    Schema::new(fields).with_metadata(schema.metadata().clone())
+}
+
+fn hydrate_field_for_flight(field: &FieldRef) -> Field {
+    match field.data_type() {
+        DataType::List(inner) => Field::new_list(
+            field.name(),
+            hydrate_field_for_flight(inner),
+            field.is_nullable(),
+        )
+        .with_metadata(field.metadata().clone()),
+        DataType::LargeList(inner) => Field::new_large_list(
+            field.name(),
+            hydrate_field_for_flight(inner),
+            field.is_nullable(),
+        )
+        .with_metadata(field.metadata().clone()),
+        DataType::ListView(inner) => Field::new(
+            field.name(),
+            DataType::ListView(Arc::new(hydrate_field_for_flight(inner))),
+            field.is_nullable(),
+        )
+        .with_metadata(field.metadata().clone()),
+        DataType::LargeListView(inner) => Field::new(
+            field.name(),
+            DataType::LargeListView(Arc::new(hydrate_field_for_flight(inner))),
+            field.is_nullable(),
+        )
+        .with_metadata(field.metadata().clone()),
+        DataType::FixedSizeList(inner, size) => Field::new(
+            field.name(),
+            DataType::FixedSizeList(Arc::new(hydrate_field_for_flight(inner)), *size),
+            field.is_nullable(),
+        )
+        .with_metadata(field.metadata().clone()),
+        DataType::Struct(fields) => {
+            let new_fields: Vec<Field> = fields.iter().map(hydrate_field_for_flight).collect();
+            Field::new_struct(field.name(), new_fields, field.is_nullable())
+                .with_metadata(field.metadata().clone())
+        }
+        DataType::Union(fields, mode) => {
+            let (type_ids, new_fields): (Vec<i8>, Vec<Field>) = fields
+                .iter()
+                .map(|(type_id, f)| (type_id, hydrate_field_for_flight(f)))
+                .unzip();
+            Field::new_union(field.name(), type_ids, new_fields, *mode)
+        }
+        DataType::Dictionary(_, value_type) => {
+            let value_field = Field::new(
+                field.name(),
+                value_type.as_ref().clone(),
+                field.is_nullable(),
+            );
+            hydrate_field_for_flight(&Arc::new(value_field))
+                .with_metadata(field.metadata().clone())
+        }
+        DataType::RunEndEncoded(run_ends, values) => Field::new(
+            field.name(),
+            DataType::RunEndEncoded(
+                run_ends.clone(),
+                Arc::new(hydrate_field_for_flight(values)),
+            ),
+            field.is_nullable(),
+        )
+        .with_metadata(field.metadata().clone()),
+        DataType::Map(inner, sorted) => Field::new(
+            field.name(),
+            DataType::Map(Arc::new(hydrate_field_for_flight(inner)), *sorted),
+            field.is_nullable(),
+        )
+        .with_metadata(field.metadata().clone()),
+        _ => field.as_ref().clone(),
+    }
 }
 
 /// Introspect a table/view's Arrow schema for `CommandGetTables(include_schema=true)`.

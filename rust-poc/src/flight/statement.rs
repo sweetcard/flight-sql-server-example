@@ -32,6 +32,7 @@ use crate::engine::params::{
     estimate_expanded_param_bytes, estimate_ipc_encoded_batch_bytes,
     validate_schema_nesting_and_bytes,
 };
+use crate::engine::schema::hydrate_schema_for_flight;
 use crate::engine::spool::{MemoryBudget, MemoryReservation, ReservedBatches};
 use crate::error::FlightSqlError;
 use crate::flight::metadata::DoGetStream;
@@ -1367,8 +1368,9 @@ pub async fn get_flight_info_statement(
     any.encode(&mut buf)
         .map_err(|e| Status::internal(e.to_string()))?;
 
+    let wire_schema = hydrate_schema_for_flight(&prep.dataset_schema);
     let flight_info = FlightInfo::new()
-        .try_with_schema(&prep.dataset_schema)
+        .try_with_schema(&wire_schema)
         .map_err(|e| Status::internal(e.to_string()))?
         .with_descriptor(request.into_inner())
         .with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(buf)));
@@ -1552,7 +1554,8 @@ pub async fn do_action_create_prepared_statement(
         )
         .map_err(Status::from)?;
 
-    let dataset_schema_bytes = schema_to_ipc_bytes(&prep.dataset_schema)?;
+    let wire_dataset_schema = hydrate_schema_for_flight(&prep.dataset_schema);
+    let dataset_schema_bytes = schema_to_ipc_bytes(&wire_dataset_schema)?;
     let parameter_schema_bytes = schema_to_ipc_bytes(&prep.parameter_schema)?;
 
     prepared_store.insert_reserved(
@@ -1902,8 +1905,9 @@ pub async fn get_flight_info_prepared_statement(
     any.encode(&mut buf)
         .map_err(|e| Status::internal(e.to_string()))?;
 
+    let wire_schema = hydrate_schema_for_flight(&schema);
     let flight_info = FlightInfo::new()
-        .try_with_schema(&schema)
+        .try_with_schema(&wire_schema)
         .map_err(|e| Status::internal(e.to_string()))?
         .with_descriptor(request.into_inner())
         .with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(buf)));
@@ -4025,7 +4029,14 @@ mod tests {
         assert_eq!(tiny_schema_budget.used_bytes(), 0);
 
         // 3. Generous 32 MiB budget MUST stream & decode ALL 2048 rows of 4096-byte strings
-        //    cleanly on BOTH streaming & vec paths and refund budget to 0!
+        //    cleanly on BOTH streaming & vec paths, emit a wire Schema identical to
+        //    `hydrate_schema_for_flight(&dict_schema)` (matching GetFlightInfo!), and refund budget to 0!
+        let advertised_wire_schema = hydrate_schema_for_flight(&dict_schema);
+        assert_eq!(
+            advertised_wire_schema.field(0).data_type(),
+            &DataType::Utf8,
+            "Advertised FlightInfo schema must hydrate Dictionary to Utf8 matching DoGet"
+        );
         let big_32m = Arc::new(MemoryBudget::new(32 * 1024 * 1024));
         for mode in ["stream", "vec"] {
             let ms = MetricsState::new();
@@ -4053,6 +4064,11 @@ mod tests {
             let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
             assert_eq!(total_rows, 2048, "{mode}: expected 2048 hydrated rows");
             for b in &batches {
+                assert_eq!(
+                    b.schema().as_ref(),
+                    &advertised_wire_schema,
+                    "{mode}: DoGet batch schema must match GetFlightInfo advertised wire schema"
+                );
                 let col = b
                     .column(0)
                     .as_any()
@@ -4065,5 +4081,66 @@ mod tests {
             assert_eq!(big_32m.used_bytes(), 0, "{mode}: budget must refund to 0 after completion");
             assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
         }
+
+        // 4. Nested Dictionary fields (List, Struct, Map) in `hydrate_schema_for_flight` must
+        //    match FlightDataEncoder's emitted IPC Schema frame identically!
+        let nested_raw = Arc::new(Schema::new(vec![
+            Field::new(
+                "d_list",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Utf8)),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new(
+                "d_struct",
+                DataType::Struct(
+                    vec![Field::new(
+                        "e",
+                        DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8)),
+                        true,
+                    )]
+                    .into(),
+                ),
+                true,
+            ),
+            Field::new(
+                "d_map",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Field::new("keys", DataType::Utf8, false),
+                                Field::new(
+                                    "values",
+                                    DataType::Dictionary(
+                                        Box::new(DataType::UInt8),
+                                        Box::new(DataType::Utf8),
+                                    ),
+                                    true,
+                                ),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            ),
+        ]));
+        let nested_hydrated = hydrate_schema_for_flight(&nested_raw);
+        let mut enc_nested = FlightDataEncoderBuilder::new()
+            .with_schema(nested_raw.clone())
+            .build(stream::empty::<Result<RecordBatch, FlightError>>());
+        let first_fd = enc_nested.next().await.unwrap().unwrap();
+        let wire_nested = Schema::try_from(&first_fd).unwrap();
+        assert_eq!(
+            nested_hydrated, wire_nested,
+            "hydrate_schema_for_flight must match FlightDataEncoder wire schema for nested Dictionaries"
+        );
     }
 }

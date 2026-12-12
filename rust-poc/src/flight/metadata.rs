@@ -23,7 +23,7 @@ use crate::engine::params::validate_schema_nesting_and_bytes;
 use crate::engine::readonly_exec::{
     RawPreparedStmt, ReadOnlySnapshotCache, ReadOnlyTxnRollbackGuard,
 };
-use crate::engine::schema::introspect_table_schema_cached;
+use crate::engine::schema::{hydrate_schema_for_flight, introspect_table_schema_cached};
 use crate::engine::spool::MemoryReservation;
 use crate::flight::statement::encode_vec_batches_reserved;
 use crate::run_mode::RunMode;
@@ -475,7 +475,7 @@ pub async fn do_get_tables(
                                 if sch.is_empty() { None } else { Some(sch.as_str()) },
                                 &tbl,
                             ) {
-                                Ok(s) => s,
+                                Ok(s) => Arc::new(hydrate_schema_for_flight(s.as_ref())),
                                 Err(e) => {
                                     if e.contains("RESOURCE_EXHAUSTED") {
                                         return Err(Status::resource_exhausted(e));

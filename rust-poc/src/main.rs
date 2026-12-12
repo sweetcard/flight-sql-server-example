@@ -196,7 +196,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             .initial_sync()
             .await
             .map_err(|e| -> Box<dyn std::error::Error> {
-                format!("Initial catalog sync failed: {e}").into()
+                format!(
+                    "Initial catalog sync failed: {}",
+                    config::sanitize_error_message(&e.to_string())
+                )
+                .into()
             })?;
 
         let poll_ms = cfg.effective_catalog_sync_interval_ms();

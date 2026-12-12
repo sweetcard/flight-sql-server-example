@@ -365,7 +365,7 @@ async fn sync_once_detached_locked(
                 .set(state.sync_lag_secs() as i64);
             tracing::warn!(
                 consecutive_errors = errs,
-                error = %e,
+                error = %crate::config::sanitize_error_message(&e.to_string()),
                 "Catalog incremental sync failed (serving from last known snapshot)"
             );
             return Err(e);

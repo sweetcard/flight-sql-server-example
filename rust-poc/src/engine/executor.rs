@@ -557,6 +557,74 @@ impl Executor {
         &self.audit
     }
 
+    /// Acquire a bounded `raw_conn_sem` permit and open a fresh `RawConn` inside `spawn_blocking`,
+    /// moving BOTH the permit and `PoolActiveGuard` INTO the blocking task so an async timeout or
+    /// caller cancellation NEVER releases the concurrency slot or drops active connection tracking
+    /// while `open_raw_connection()` is still running (closes R5 4.2 / R6 4.1!).
+    /// Consistently increments `pool_borrow_errors_total` across ALL failure paths (semaphore wait
+    /// timeout/close, open timeout, join error, and open error).
+    async fn acquire_pooled_raw_connection(
+        &self,
+        deadline: Option<Instant>,
+        wait_timeout_msg: &'static str,
+        open_timeout_msg: &'static str,
+    ) -> Result<(RawConn, tokio::sync::OwnedSemaphorePermit, PoolActiveGuard), Status> {
+        self.metrics.pool_borrows_total.inc();
+        let raw_permit = match await_with_deadline(
+            deadline,
+            self.engine.raw_conn_sem.clone().acquire_owned(),
+            wait_timeout_msg,
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => {
+                self.metrics.pool_borrow_errors_total.inc();
+                return Err(Status::unavailable("Raw connection semaphore closed"));
+            }
+            Err(st) => {
+                self.metrics.pool_borrow_errors_total.inc();
+                return Err(st);
+            }
+        };
+        let engine = self.engine.clone();
+        let metrics = self.metrics.clone();
+        match await_with_deadline(
+            deadline,
+            tokio::task::spawn_blocking(
+                move || -> Result<(RawConn, tokio::sync::OwnedSemaphorePermit, PoolActiveGuard), String> {
+                    // Keep BOTH permit and active gauge alive for the entire blocking open call so
+                    // timeout/cancel never returns the slot early while `raw_connect()` is live.
+                    let permit_guard = raw_permit;
+                    let active_guard = PoolActiveGuard::new(metrics);
+                    let raw = engine.open_raw_connection()?;
+                    #[cfg(test)]
+                    if let Some(hook) = engine.raw_open_hook.lock().ok().and_then(|g| g.clone()) {
+                        hook();
+                    }
+                    Ok((raw, permit_guard, active_guard))
+                },
+            ),
+            open_timeout_msg,
+        )
+        .await
+        {
+            Ok(Ok(Ok(triple))) => Ok(triple),
+            Ok(Ok(Err(e))) => {
+                self.metrics.pool_borrow_errors_total.inc();
+                Err(Status::internal(e))
+            }
+            Ok(Err(e)) => {
+                self.metrics.pool_borrow_errors_total.inc();
+                Err(Status::internal(format!("Raw connection join error: {e}")))
+            }
+            Err(st) => {
+                self.metrics.pool_borrow_errors_total.inc();
+                Err(st)
+            }
+        }
+    }
+
     /// Compute effective execution timeout honoring tiered server defaults and client `grpc-timeout`.
     pub fn effective_timeout(
         &self,
@@ -1596,30 +1664,13 @@ impl Executor {
                 (RoLease::Txn(guard, tl), slot, ih)
             }
             None => {
-                self.metrics.pool_borrows_total.inc();
-                let raw_permit = await_with_deadline(
-                    deadline,
-                    self.engine.raw_conn_sem.clone().acquire_owned(),
-                    "Query timed out waiting for connection pool limit",
-                )
-                .await?
-                .map_err(|_| Status::unavailable("Raw connection semaphore closed"))?;
-                let engine = self.engine.clone();
-                let raw = await_with_deadline(
-                    deadline,
-                    tokio::task::spawn_blocking(move || engine.open_raw_connection()),
-                    "Query timed out opening read-only execution connection",
-                )
-                .await?
-                .map_err(|e| {
-                    self.metrics.pool_borrow_errors_total.inc();
-                    Status::internal(format!("Raw connection join error: {e}"))
-                })?
-                .map_err(|e| {
-                    self.metrics.pool_borrow_errors_total.inc();
-                    Status::internal(e)
-                })?;
-                let active_guard = PoolActiveGuard::new(self.metrics.clone());
+                let (raw, raw_permit, active_guard) = self
+                    .acquire_pooled_raw_connection(
+                        deadline,
+                        "Query timed out waiting for connection pool limit",
+                        "Query timed out opening read-only execution connection",
+                    )
+                    .await?;
                 let slot = Arc::new(Mutex::new(ExecSlot::default()));
                 let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
                 (RoLease::PooledRaw(raw, raw_permit, active_guard), slot, ih)
@@ -2017,30 +2068,13 @@ impl Executor {
                 (Lease::Txn(guard, tl), slot, ih)
             }
             None if use_raw_pooled => {
-                self.metrics.pool_borrows_total.inc();
-                let raw_permit = await_with_deadline(
-                    deadline,
-                    self.engine.raw_conn_sem.clone().acquire_owned(),
-                    "Query timed out waiting for connection pool limit",
-                )
-                .await?
-                .map_err(|_| Status::unavailable("Raw connection semaphore closed"))?;
-                let engine = self.engine.clone();
-                let raw = await_with_deadline(
-                    deadline,
-                    tokio::task::spawn_blocking(move || engine.open_raw_connection()),
-                    "Query timed out opening execution connection",
-                )
-                .await?
-                .map_err(|e| {
-                    self.metrics.pool_borrow_errors_total.inc();
-                    Status::internal(format!("Raw connection join error: {e}"))
-                })?
-                .map_err(|e| {
-                    self.metrics.pool_borrow_errors_total.inc();
-                    Status::internal(e)
-                })?;
-                let active_guard = PoolActiveGuard::new(self.metrics.clone());
+                let (raw, raw_permit, active_guard) = self
+                    .acquire_pooled_raw_connection(
+                        deadline,
+                        "Query timed out waiting for connection pool limit",
+                        "Query timed out opening execution connection",
+                    )
+                    .await?;
                 let slot = Arc::new(Mutex::new(ExecSlot::default()));
                 let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
                 (Lease::PooledRaw(raw, raw_permit, active_guard), slot, ih)
@@ -2990,33 +3024,16 @@ impl Executor {
                 (Lease::Txn(guard, tl), slot, ih)
             }
             ConnTarget::Pooled if total_param_rows_pre > 0 => {
-                // FA-P1-07 & R5 4.2: Parameterized pooled updates use bounded `raw_conn_sem` +
-                // `PoolActiveGuard` + native `RawConn` so concurrency respects `pool_size` even
-                // when QueryGate is unlimited, and cancel/deadline is verified strictly post-bind!
-                self.metrics.pool_borrows_total.inc();
-                let raw_permit = await_with_deadline(
-                    deadline,
-                    self.engine.raw_conn_sem.clone().acquire_owned(),
-                    "Update timed out waiting for connection pool limit",
-                )
-                .await?
-                .map_err(|_| Status::unavailable("Raw connection semaphore closed"))?;
-                let engine = self.engine.clone();
-                let raw = await_with_deadline(
-                    deadline,
-                    tokio::task::spawn_blocking(move || engine.open_raw_connection()),
-                    "Update timed out opening execution connection",
-                )
-                .await?
-                .map_err(|e| {
-                    self.metrics.pool_borrow_errors_total.inc();
-                    Status::internal(format!("Raw connection join error: {e}"))
-                })?
-                .map_err(|e| {
-                    self.metrics.pool_borrow_errors_total.inc();
-                    Status::internal(e)
-                })?;
-                let active_guard = PoolActiveGuard::new(self.metrics.clone());
+                // FA-P1-07 & R5 4.2 / R6 4.1: Parameterized pooled updates use bounded
+                // `raw_conn_sem` + `PoolActiveGuard` moved inside `spawn_blocking` so concurrency
+                // respects `pool_size` even during open timeout/cancel when QueryGate is unlimited!
+                let (raw, raw_permit, active_guard) = self
+                    .acquire_pooled_raw_connection(
+                        deadline,
+                        "Update timed out waiting for connection pool limit",
+                        "Update timed out opening execution connection",
+                    )
+                    .await?;
                 let slot = Arc::new(Mutex::new(ExecSlot::default()));
                 let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
                 (Lease::PooledRaw(raw, raw_permit, active_guard), slot, ih)
@@ -4498,7 +4515,13 @@ mod tests {
         }
         let cap1_metrics = MetricsState::new().metrics;
         let cap1_gate = Arc::new(QueryGate::new(0, tokio_util::sync::CancellationToken::new()));
-        let cap1_exec = Executor::new(cap1_engine.clone(), cap1_gate, cap1_metrics.clone(), None, None);
+        let cap1_exec = Arc::new(Executor::new(
+            cap1_engine.clone(),
+            cap1_gate,
+            cap1_metrics.clone(),
+            None,
+            None,
+        ));
         let p_schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int32, false)]));
         let p_batch = RecordBatch::try_new(p_schema, vec![Arc::new(Int32Array::from(vec![7]))]).unwrap();
         // Hold the sole `raw_conn_sem` permit -> PooledRaw parameterized update MUST time out!
@@ -4530,6 +4553,141 @@ mod tests {
         assert_eq!(affected, 1);
         assert!(cap1_metrics.pool_borrows_total.get() > borrows_before);
         assert_eq!(cap1_metrics.pool_active_connections.get(), 0);
+
+        // 3d. R6 4.1: Timeout AND caller cancellation DURING `open_raw_connection()` MUST keep
+        // `raw_permit` AND `pool_active_connections` held until the blocking open finishes, so a
+        // 2nd request CANNOT slip in concurrently and `pool_borrow_errors_total` increments!
+        struct HookCleanup {
+            engine: Arc<Engine>,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl Drop for HookCleanup {
+            fn drop(&mut self) {
+                if let Ok(mut h) = self.engine.raw_open_hook.lock() {
+                    *h = None;
+                }
+                let (lock, cvar) = &*self.gate;
+                if let Ok(mut released) = lock.lock() {
+                    *released = true;
+                    cvar.notify_all();
+                }
+            }
+        }
+        for cancel_mode in ["timeout", "drop_cancel"] {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let release_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let _cleanup = HookCleanup {
+                engine: cap1_engine.clone(),
+                gate: release_gate.clone(),
+            };
+            let gate_for_hook = release_gate.clone();
+            let entered_tx_m = Mutex::new(Some(entered_tx));
+            *cap1_engine.raw_open_hook.lock().unwrap() = Some(Arc::new(move || {
+                if let Some(tx) = entered_tx_m.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cvar) = &*gate_for_hook;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+            }));
+
+            let err_before = cap1_metrics.pool_borrow_errors_total.get();
+            if cancel_mode == "timeout" {
+                let err_open_to = cap1_exec
+                    .execute_update(
+                        "INSERT INTO r6_cap1_tbl VALUES (?)",
+                        ConnTarget::Pooled,
+                        std::slice::from_ref(&p_batch),
+                        "admin",
+                        Some(Duration::from_millis(80)),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(err_open_to.code(), tonic::Code::DeadlineExceeded);
+                assert_eq!(
+                    cap1_metrics.pool_borrow_errors_total.get(),
+                    err_before + 1,
+                    "timeout during open must increment pool_borrow_errors_total"
+                );
+                tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            } else {
+                let exec_c = cap1_exec.clone();
+                let batch_c = p_batch.clone();
+                let task = tokio::spawn(async move {
+                    let _ = exec_c
+                        .execute_update(
+                            "INSERT INTO r6_cap1_tbl VALUES (?)",
+                            ConnTarget::Pooled,
+                            std::slice::from_ref(&batch_c),
+                            "admin",
+                            Some(Duration::from_secs(5)),
+                        )
+                        .await;
+                });
+                tokio::time::timeout(Duration::from_secs(2), entered_rx)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                task.abort();
+                let _ = task.await;
+            }
+
+            // While request 1's open task is paused, slot MUST remain occupied (available=0, active=1)!
+            assert_eq!(
+                cap1_engine.raw_conn_sem.available_permits(),
+                0,
+                "{cancel_mode}: permit must NOT be released early while open_raw_connection is still live"
+            );
+            assert_eq!(
+                cap1_metrics.pool_active_connections.get(),
+                1,
+                "{cancel_mode}: active_connections must stay 1 while paused open holds connection"
+            );
+            let err2_before = cap1_metrics.pool_borrow_errors_total.get();
+            let err_second = cap1_exec
+                .execute_update(
+                    "INSERT INTO r6_cap1_tbl VALUES (?)",
+                    ConnTarget::Pooled,
+                    std::slice::from_ref(&p_batch),
+                    "admin",
+                    Some(Duration::from_millis(40)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err_second.code(), tonic::Code::DeadlineExceeded);
+            assert_eq!(cap1_metrics.pool_borrow_errors_total.get(), err2_before + 1);
+
+            // Clear hook & unblock request 1's open task -> permit & active_connections MUST recover to 0!
+            drop(_cleanup);
+            for _ in 0..100 {
+                if cap1_engine.raw_conn_sem.available_permits() == 1
+                    && cap1_metrics.pool_active_connections.get() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(cap1_engine.raw_conn_sem.available_permits(), 1);
+            assert_eq!(cap1_metrics.pool_active_connections.get(), 0);
+
+            let ok3 = cap1_exec
+                .execute_update(
+                    "INSERT INTO r6_cap1_tbl VALUES (?)",
+                    ConnTarget::Pooled,
+                    std::slice::from_ref(&p_batch),
+                    "admin",
+                    Some(Duration::from_secs(5)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok3, 1);
+            assert_eq!(cap1_metrics.pool_active_connections.get(), 0);
+        }
 
         // 4. R2-P2-01 + R3-P2-02: Genuine `StatementKind::Other` prepares cleanly ONCE (no double-move!)
         let other_sql = "VACUUM";

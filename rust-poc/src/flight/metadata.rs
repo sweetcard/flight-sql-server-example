@@ -478,7 +478,9 @@ pub async fn do_get_tables(
                                 Ok(s) => Arc::new(hydrate_schema_for_flight(s.as_ref())),
                                 Err(e) => {
                                     if e.contains("RESOURCE_EXHAUSTED") {
-                                        return Err(Status::resource_exhausted(e));
+                                        return Err(Status::resource_exhausted(
+                                            sanitize_error_message(&e),
+                                        ));
                                     }
                                     if e.contains("INTERRUPT") || e.contains("Interrupted") {
                                         if cancel_ctx

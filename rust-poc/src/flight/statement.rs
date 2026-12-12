@@ -29,7 +29,7 @@ use tonic::{Request, Response, Status};
 use crate::engine::classify::{classify_sql, StatementKind};
 use crate::engine::executor::{parse_grpc_timeout, ConnTarget, Executor};
 use crate::engine::params::{
-    estimate_expanded_param_bytes, estimate_ipc_encoded_batch_bytes,
+    estimate_expanded_param_bytes, estimate_ipc_slice_budget, next_ipc_slice_row_len,
     validate_schema_nesting_and_bytes,
 };
 use crate::engine::schema::hydrate_schema_for_flight;
@@ -690,12 +690,29 @@ fn single_error_doget_stream(status: Status, metrics: ServerMetrics) -> DoGetStr
     ))
 }
 
+/// Maximum target hydrated byte size per pre-sliced `FlightData` frame (1 MiB).
+/// Pre-slicing BEFORE `FlightDataEncoder` (combined with `.with_max_flight_data_size(usize::MAX)`)
+/// guarantees:
+/// 1. Skewed batches (e.g., 128 x 64 KiB rows + 1920 x 1 B rows) are split by hydrated byte
+///    footprint rather than equal row count;
+/// 2. `FlightDataEncoder` emits AT MOST ONE `FlightData` frame per yielded slice with
+///    `set_reserve_scratch(false)`, eliminating multi-frame scratch capacity amplification;
+/// 3. Irreducible oversized single rows (e.g., 1-row nullable 80k-element ENUM List) fail closed
+///    with `RESOURCE_EXHAUSTED` BEFORE hydration runs (closes FA-P1-04!).
+const MAX_IPC_SLICE_TARGET_BYTES: usize = 1024 * 1024;
+
+#[inline]
+fn ipc_slice_target_bytes(memory_budget: &MemoryBudget) -> usize {
+    (memory_budget.max_bytes() / 4).clamp(16 * 1024, MAX_IPC_SLICE_TARGET_BYTES)
+}
+
 /// Encode streaming `(RecordBatch, MemoryReservation)` pairs while keeping:
 /// 1. The initial IPC `Schema` frame reserved BEFORE `FlightDataEncoderBuilder::build(...)`;
-/// 2. Each batch's input `MemoryReservation` AND hydrated IPC encoding output reservation
-///    (accounting for `Dictionary`/`RunEndEncoded` hydration expansion!) alive ONLY for the
-///    active batch — releasing the previous batch BEFORE pulling/reserving the next (closes
-///    FA-P1-04, R4-P2-01, and FA-P2-06!).
+/// 2. Each batch pre-sliced by hydrated byte budget (`next_ipc_slice_row_len`) and encoded one
+///    single-frame slice at a time (`with_max_flight_data_size(usize::MAX)`), reserving exact
+///    hydrated + nullable `take` scratch + IPC buffer peak (`estimate_ipc_slice_budget`) BEFORE
+///    hydration and releasing each slice's reservation before encoding the next (closes FA-P1-04,
+///    R4-P2-01, and FA-P2-06!).
 fn encode_reserved_result_stream(
     schema: Arc<Schema>,
     batch_stream: std::pin::Pin<
@@ -719,58 +736,112 @@ fn encode_reserved_result_stream(
         }
     };
 
+    let target_slice_bytes = ipc_slice_target_bytes(&memory_budget);
     let active_res: Arc<Mutex<Option<MemoryReservation>>> = Arc::new(Mutex::new(None));
     let holder_for_feed = active_res.clone();
 
-    let flight_stream = stream::unfold(batch_stream, move |mut s| {
-        let holder = holder_for_feed.clone();
-        let budget = memory_budget.clone();
-        async move {
-            // R4-P2-01: FlightDataEncoder only polls the next batch AFTER flushing every encoded
-            // frame of the previous batch — release the previous batch's input+output reservation
-            // FIRST so adjacent batches never overlap in MemoryBudget!
-            if let Ok(mut g) = holder.lock() {
-                *g = None;
-            }
-            match s.next().await {
-                Some(Ok((batch, mut res))) => {
-                    // FA-P1-04: Account for ACTUAL Dictionary/RunEndEncoded hydration + IPC buffer
-                    // peak BEFORE feeding `batch` into FlightDataEncoder's Hydrate path!
-                    let enc_overhead = match estimate_ipc_encoded_batch_bytes(&batch) {
+    type StreamUnfoldState = (
+        std::pin::Pin<
+            Box<
+                dyn futures::Stream<Item = Result<(RecordBatch, MemoryReservation), Status>> + Send,
+            >,
+        >,
+        Option<(RecordBatch, MemoryReservation, usize)>,
+    );
+
+    let flight_stream = stream::unfold(
+        (batch_stream, None) as StreamUnfoldState,
+        move |(mut s, mut current)| {
+            let holder = holder_for_feed.clone();
+            let budget = memory_budget.clone();
+            async move {
+                // R4-P2-01 + FA-P1-04: FlightDataEncoder only polls the next slice AFTER draining
+                // the single FlightData frame of the previous slice — release the prior slice's
+                // reservation FIRST so adjacent slices never overlap in MemoryBudget!
+                if let Ok(mut g) = holder.lock() {
+                    *g = None;
+                }
+                loop {
+                    if current.is_none() {
+                        match s.next().await {
+                            Some(Ok((batch, res))) => {
+                                if batch.num_rows() == 0 {
+                                    drop(res);
+                                    continue;
+                                }
+                                current = Some((batch, res, 0));
+                            }
+                            Some(Err(st)) => {
+                                return Some((Err(FlightError::Tonic(Box::new(st))), (s, None)));
+                            }
+                            None => return None,
+                        }
+                    }
+
+                    let (batch, mut batch_res, row_offset) = current.take().unwrap();
+                    let slice_len =
+                        match next_ipc_slice_row_len(&batch, row_offset, target_slice_bytes) {
+                            Ok(n) if n > 0 => n,
+                            Ok(_) => {
+                                drop(batch_res);
+                                continue;
+                            }
+                            Err(msg) => {
+                                drop(batch_res);
+                                return Some((
+                                    Err(FlightError::Tonic(Box::new(Status::resource_exhausted(
+                                        msg,
+                                    )))),
+                                    (s, None),
+                                ));
+                            }
+                        };
+                    let slice = batch.slice(row_offset, slice_len);
+                    let next_offset = row_offset + slice_len;
+                    let is_last_slice = next_offset >= batch.num_rows();
+
+                    let slice_budget = match estimate_ipc_slice_budget(&slice) {
                         Ok(b) => b,
                         Err(msg) => {
-                            drop(res);
+                            drop(batch_res);
                             return Some((
                                 Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
-                                s,
+                                (s, None),
                             ));
                         }
                     };
-                    match budget.try_reserve(enc_overhead) {
+                    match budget.try_reserve(slice_budget.ipc_peak_bytes) {
                         Ok(enc_res) => {
-                            res.absorb(enc_res);
-                            if let Ok(mut g) = holder.lock() {
-                                *g = Some(res);
-                            }
-                            Some((Ok(batch), s))
+                            let next_current = if is_last_slice {
+                                batch_res.absorb(enc_res);
+                                if let Ok(mut g) = holder.lock() {
+                                    *g = Some(batch_res);
+                                }
+                                None
+                            } else {
+                                if let Ok(mut g) = holder.lock() {
+                                    *g = Some(enc_res);
+                                }
+                                Some((batch, batch_res, next_offset))
+                            };
+                            return Some((Ok(slice), (s, next_current)));
                         }
                         Err(msg) => {
-                            drop(res);
-                            Some((
+                            drop(batch_res);
+                            return Some((
                                 Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
-                                s,
-                            ))
+                                (s, None),
+                            ));
                         }
                     }
                 }
-                Some(Err(st)) => Some((Err(FlightError::Tonic(Box::new(st))), s)),
-                None => None,
             }
-        }
-    });
+        },
+    );
 
     let encoder = FlightDataEncoderBuilder::new()
         .with_schema(schema)
+        .with_max_flight_data_size(usize::MAX)
         .build(flight_stream)
         .map_err(Status::from);
 
@@ -785,10 +856,11 @@ fn encode_reserved_result_stream(
 
 /// Encode pre-collected spooled / metadata batches while reserving:
 /// 1. The initial IPC `Schema` frame BEFORE `FlightDataEncoderBuilder::build(...)`;
-/// 2. BOTH the input `MemoryReservation` AND per-batch hydrated IPC output reservation
-///    (accounting for `Dictionary`/`RunEndEncoded` hydration expansion!), dropping each previous
-///    batch's output reservation before pulling the next and recording final stream status once
-///    via `GuardedDoGetStream` (closes FA-P1-04, R4-P2-01, and FA-P2-06!).
+/// 2. BOTH the input `MemoryReservation` AND per-slice hydrated + nullable `take` scratch + IPC
+///    output reservation (`estimate_ipc_slice_budget`), pre-sliced by hydrated byte budget and
+///    encoded one single-frame slice at a time (`with_max_flight_data_size(usize::MAX)`), dropping
+///    each previous slice's reservation before encoding the next and recording final stream status
+///    once via `GuardedDoGetStream` (closes FA-P1-04, R4-P2-01, and FA-P2-06!).
 pub(crate) fn encode_vec_batches_reserved(
     schema: Arc<Schema>,
     batches: Vec<RecordBatch>,
@@ -811,24 +883,68 @@ pub(crate) fn encode_vec_batches_reserved(
         }
     };
 
+    let target_slice_bytes = ipc_slice_target_bytes(&memory_budget);
     let active_enc_res: Arc<Mutex<Option<MemoryReservation>>> = Arc::new(Mutex::new(None));
     let input_res_holder: Arc<Mutex<Option<MemoryReservation>>> =
         Arc::new(Mutex::new(Some(reservation)));
     let holder_for_feed = active_enc_res.clone();
     let input_for_feed = input_res_holder.clone();
 
-    let s = stream::unfold(batches.into_iter(), move |mut iter| {
-        let holder = holder_for_feed.clone();
-        let input_holder = input_for_feed.clone();
-        let budget = memory_budget.clone();
-        async move {
-            // Release prior batch's IPC output buffer reservation before encoding next batch
-            if let Ok(mut g) = holder.lock() {
-                *g = None;
-            }
-            match iter.next() {
-                Some(batch) => {
-                    let enc_overhead = match estimate_ipc_encoded_batch_bytes(&batch) {
+    let s = stream::unfold(
+        (batches.into_iter(), None::<(RecordBatch, usize)>),
+        move |(mut iter, mut current)| {
+            let holder = holder_for_feed.clone();
+            let input_holder = input_for_feed.clone();
+            let budget = memory_budget.clone();
+            async move {
+                // Release prior slice's IPC output buffer reservation before encoding next slice
+                if let Ok(mut g) = holder.lock() {
+                    *g = None;
+                }
+                loop {
+                    if current.is_none() {
+                        match iter.next() {
+                            Some(batch) => {
+                                if batch.num_rows() == 0 {
+                                    continue;
+                                }
+                                current = Some((batch, 0));
+                            }
+                            None => {
+                                if let Ok(mut g) = input_holder.lock() {
+                                    *g = None;
+                                }
+                                return None;
+                            }
+                        }
+                    }
+
+                    let (batch, row_offset) = current.take().unwrap();
+                    let slice_len =
+                        match next_ipc_slice_row_len(&batch, row_offset, target_slice_bytes) {
+                            Ok(n) if n > 0 => n,
+                            Ok(_) => continue,
+                            Err(msg) => {
+                                if let Ok(mut g) = input_holder.lock() {
+                                    *g = None;
+                                }
+                                return Some((
+                                    Err(FlightError::Tonic(Box::new(Status::resource_exhausted(
+                                        msg,
+                                    )))),
+                                    (iter, None),
+                                ));
+                            }
+                        };
+                    let slice = batch.slice(row_offset, slice_len);
+                    let next_offset = row_offset + slice_len;
+                    let next_current = if next_offset >= batch.num_rows() {
+                        None
+                    } else {
+                        Some((batch, next_offset))
+                    };
+
+                    let slice_budget = match estimate_ipc_slice_budget(&slice) {
                         Ok(b) => b,
                         Err(msg) => {
                             if let Ok(mut g) = input_holder.lock() {
@@ -836,39 +952,34 @@ pub(crate) fn encode_vec_batches_reserved(
                             }
                             return Some((
                                 Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
-                                iter,
+                                (iter, None),
                             ));
                         }
                     };
-                    match budget.try_reserve(enc_overhead) {
+                    match budget.try_reserve(slice_budget.ipc_peak_bytes) {
                         Ok(enc_res) => {
                             if let Ok(mut g) = holder.lock() {
                                 *g = Some(enc_res);
                             }
-                            Some((Ok(batch), iter))
+                            return Some((Ok(slice), (iter, next_current)));
                         }
                         Err(msg) => {
                             if let Ok(mut g) = input_holder.lock() {
                                 *g = None;
                             }
-                            Some((
+                            return Some((
                                 Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
-                                iter,
-                            ))
+                                (iter, None),
+                            ));
                         }
                     }
                 }
-                None => {
-                    if let Ok(mut g) = input_holder.lock() {
-                        *g = None;
-                    }
-                    None
-                }
             }
-        }
-    });
+        },
+    );
     let encoder = FlightDataEncoderBuilder::new()
         .with_schema(schema)
+        .with_max_flight_data_size(usize::MAX)
         .build(s)
         .map_err(Status::from);
     Box::pin(GuardedDoGetStream::new(
@@ -1110,8 +1221,15 @@ where
         FlightError::DecodeError(msg) | FlightError::ProtocolError(msg) => {
             Status::invalid_argument(format!("Invalid Flight parameter stream: {msg}"))
         }
-        FlightError::Arrow(arrow::error::ArrowError::InvalidArgumentError(msg)) => {
-            Status::invalid_argument(format!("Invalid Arrow parameter batch: {msg}"))
+        FlightError::Arrow(
+            arrow::error::ArrowError::InvalidArgumentError(msg)
+            | arrow::error::ArrowError::IpcError(msg)
+            | arrow::error::ArrowError::SchemaError(msg)
+            | arrow::error::ArrowError::CastError(msg)
+            | arrow::error::ArrowError::ParseError(msg),
+        ) => Status::invalid_argument(format!("Invalid Arrow parameter batch: {msg}")),
+        FlightError::Arrow(arrow::error::ArrowError::MemoryError(msg)) => {
+            Status::resource_exhausted(format!("Parameter batch memory limit exceeded: {msg}"))
         }
         other => Status::internal(format!("Decode parameter batch: {other}")),
     })? {
@@ -3924,128 +4042,398 @@ mod tests {
             "R5 4.3: in-flight wide Schema stall must charge parsed schema bytes ({in_flight_used} <= {raw_hdr_len})"
         );
         assert_eq!(wide_budget.used_bytes(), 0);
+
+        // 5d. R6 4.2: Valid Schema followed by a structurally valid Flatbuffer RecordBatch frame
+        //     missing its optional `nodes` or `buffers` vector MUST map to INVALID_ARGUMENT (Code 3)
+        //     (NOT INTERNAL) and refund MemoryBudget to 0!
+        let valid_rb_batch = RecordBatch::try_new(
+            Arc::new(valid_schema.clone()),
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let valid_frames: Vec<FlightData> = FlightDataEncoderBuilder::new()
+            .with_schema(Arc::new(valid_schema.clone()))
+            .build(stream::iter(vec![Ok(valid_rb_batch)]))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(valid_frames.len(), 2);
+        let schema_fd = valid_frames[0].clone();
+        let base_rb_hdr = valid_frames[1].data_header.to_vec();
+
+        // Helper to zero an optional Flatbuffer vtable slot on the inner RecordBatch table
+        let strip_rb_vtable_slot = |raw: &[u8], slot_offset: usize| -> Vec<u8> {
+            let mut buf = raw.to_vec();
+            let msg_pos = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+            let msg_vtable_rel = i32::from_le_bytes(buf[msg_pos..msg_pos + 4].try_into().unwrap());
+            let msg_vtable = (msg_pos as isize - msg_vtable_rel as isize) as usize;
+            let hdr_field_off = u16::from_le_bytes(
+                buf[msg_vtable + arrow_ipc::Message::VT_HEADER as usize
+                    ..msg_vtable + arrow_ipc::Message::VT_HEADER as usize + 2]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let hdr_ref_pos = msg_pos + hdr_field_off;
+            let rb_pos = hdr_ref_pos
+                + u32::from_le_bytes(buf[hdr_ref_pos..hdr_ref_pos + 4].try_into().unwrap()) as usize;
+            let rb_vtable_rel = i32::from_le_bytes(buf[rb_pos..rb_pos + 4].try_into().unwrap());
+            let rb_vtable = (rb_pos as isize - rb_vtable_rel as isize) as usize;
+            buf[rb_vtable + slot_offset] = 0;
+            buf[rb_vtable + slot_offset + 1] = 0;
+            buf
+        };
+
+        for (label, slot_off) in [
+            ("missing_nodes", arrow_ipc::RecordBatch::VT_NODES as usize),
+            ("missing_buffers", arrow_ipc::RecordBatch::VT_BUFFERS as usize),
+        ] {
+            let mutated_hdr = strip_rb_vtable_slot(&base_rb_hdr, slot_off);
+            let verified_msg = arrow_ipc::root_as_message(&mutated_hdr)
+                .expect("mutated header must remain a structurally valid Flatbuffer Message");
+            let verified_rb = verified_msg
+                .header_as_record_batch()
+                .expect("mutated header must still decode as RecordBatch");
+            if label == "missing_nodes" {
+                assert!(verified_rb.nodes().is_none());
+            } else {
+                assert!(verified_rb.buffers().is_none());
+            }
+            let bad_rb_fd = FlightData {
+                data_header: mutated_hdr.into(),
+                ..Default::default()
+            };
+            let err_missing = collect_flight_data_batches_from_stream(
+                stream::iter(vec![Ok(schema_fd.clone()), Ok(bad_rb_fd)]),
+                Arc::new(Semaphore::new(4)),
+                Arc::new(AtomicUsize::new(0)),
+                4,
+                wire_budget.clone(),
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(2),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected decode error"));
+            assert_eq!(
+                err_missing.code(),
+                tonic::Code::InvalidArgument,
+                "R6 4.2 VIOLATED ({label}): expected INVALID_ARGUMENT (Code 3), got {err_missing}"
+            );
+            assert_eq!(
+                wire_budget.used_bytes(),
+                0,
+                "R6 4.2 ({label}): MemoryBudget must refund to 0"
+            );
+        }
     }
 
     #[tokio::test]
     async fn test_r6_fa_p1_04_dictionary_hydration_output_budget_and_schema_frame() {
-        use arrow::array::{Array, DictionaryArray, StringArray, UInt8Array};
+        use arrow::array::{Array, DictionaryArray, ListArray, StringArray, UInt8Array};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
         use arrow::datatypes::UInt8Type;
         use arrow_schema::{DataType, Field};
+        use crate::engine::params::{estimate_ipc_encoded_batch_bytes, estimate_ipc_slice_budget};
         use crate::middleware::metrics::MetricsState;
 
-        // Build Codex R5 exact counterexample: 2048 rows, all key = 0, single 4096-byte Utf8
-        // dictionary entry (~6 KiB raw Arrow memory, ~8 MiB hydrated Utf8 expansion!).
-        let big_str = "A".repeat(4096);
-        let dict_vals = Arc::new(StringArray::from(vec![big_str.as_str()]));
-        let keys = UInt8Array::from(vec![0u8; 2048]);
-        let dict_arr = DictionaryArray::<UInt8Type>::try_new(keys, dict_vals).unwrap();
-        let dict_schema = Arc::new(Schema::new(vec![Field::new(
-            "e",
+        // 1. Codex R6 Counterexample 1: 1-row `List<Dictionary(UInt8, Utf8)>` with 80,000 elements
+        //    (1 NULL at index 0 + 79,999 `'x'`). Compact raw bytes ~90 KB, hydrated ~410 KB, BUT
+        //    `arrow-select` nullable `take_bytes` allocates `source_ranges: Vec<(usize, usize)>`
+        //    = 79,999 * 16 = 1,279,984 B on 64-bit, pushing true peak well past 1 MiB!
+        let short_vals = Arc::new(StringArray::from(vec!["x"]));
+        let mut null_keys = Vec::with_capacity(80_000);
+        null_keys.push(None);
+        null_keys.extend(std::iter::repeat_n(Some(0u8), 79_999));
+        let keys_80k = UInt8Array::from(null_keys);
+        let dict_80k = DictionaryArray::<UInt8Type>::try_new(keys_80k, short_vals).unwrap();
+        let list_item_field = Arc::new(Field::new(
+            "item",
             DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8)),
-            false,
+            true,
+        ));
+        let list_80k = ListArray::try_new(
+            list_item_field.clone(),
+            OffsetBuffer::new(vec![0i32, 80_000i32].into()),
+            Arc::new(dict_80k),
+            None::<NullBuffer>,
+        )
+        .unwrap();
+        let list_80k_schema = Arc::new(Schema::new(vec![Field::new(
+            "a",
+            DataType::List(list_item_field.clone()),
+            true,
         )]));
-        let dict_batch =
-            RecordBatch::try_new(dict_schema.clone(), vec![Arc::new(dict_arr)]).unwrap();
-        let raw_bytes = dict_batch.get_array_memory_size();
-        assert!(raw_bytes < 16 * 1024, "Expected tiny compressed dict batch, got {raw_bytes}");
-        let est_enc = estimate_ipc_encoded_batch_bytes(&dict_batch).unwrap();
+        let list_80k_batch =
+            RecordBatch::try_new(list_80k_schema.clone(), vec![Arc::new(list_80k)]).unwrap();
+        let raw_80k = list_80k_batch.get_array_memory_size();
+        assert!(raw_80k < 200 * 1024, "Expected compact 80k List raw bytes, got {raw_80k}");
+        let est_80k = estimate_ipc_slice_budget(&list_80k_batch).unwrap();
         assert!(
-            est_enc >= 8 * 1024 * 1024,
-            "FA-P1-04 VIOLATED: hydrated Dictionary estimate ({est_enc}) underestimated 8 MiB expansion!"
+            est_80k.take_scratch_bytes >= 79_999 * 2 * std::mem::size_of::<usize>(),
+            "FA-P1-04 VIOLATED: nullable take_bytes source_ranges scratch missing ({est_80k:?})"
+        );
+        assert!(
+            est_80k.ipc_peak_bytes + raw_80k > 1024 * 1024,
+            "FA-P1-04 VIOLATED: 80k nullable List peak ({est_80k:?}) must exceed 1 MiB"
         );
 
-        // 1. Tight 1 MiB budget MUST reject BOTH streaming & vec encoders BEFORE hydrating,
-        //    recording RESOURCE_EXHAUSTED ONCE (zero OK), and refunding budget to 0!
+        // 1a. Under 1 MiB budget, BOTH stream & vec MUST reject BEFORE hydration (Code 8, 0 data frames,
+        //     RESOURCE_EXHAUSTED=1, 0 OK, refund=0)!
         let tight_1m = Arc::new(MemoryBudget::new(1024 * 1024));
         for mode in ["stream", "vec"] {
             let ms = MetricsState::new();
-            let in_res = tight_1m.try_reserve(raw_bytes.max(64)).unwrap();
+            let in_res = tight_1m.try_reserve(raw_80k.max(64)).unwrap();
             let mut out = if mode == "stream" {
                 encode_reserved_result_stream(
-                    dict_schema.clone(),
-                    Box::pin(stream::iter(vec![Ok((dict_batch.clone(), in_res))])),
+                    list_80k_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((list_80k_batch.clone(), in_res))])),
                     tight_1m.clone(),
                     ms.metrics.clone(),
                 )
             } else {
                 encode_vec_batches_reserved(
-                    dict_schema.clone(),
-                    vec![dict_batch.clone()],
+                    list_80k_schema.clone(),
+                    vec![list_80k_batch.clone()],
                     in_res,
                     tight_1m.clone(),
                     ms.metrics.clone(),
                 )
             };
-            let mut saw_res_exhausted = false;
+            let mut saw_re = false;
             let mut data_frames = 0usize;
-            let mut total_frames = 0usize;
             while let Some(item) = out.next().await {
                 match item {
                     Ok(fd) => {
-                        total_frames += 1;
                         if !fd.data_body.is_empty() {
                             data_frames += 1;
                         }
                     }
                     Err(st) => {
                         assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{mode}: {st}");
-                        saw_res_exhausted = true;
+                        saw_re = true;
                     }
                 }
             }
             drop(out);
-            assert!(saw_res_exhausted, "{mode}: must reject 8 MiB dict hydration under 1 MiB cap");
-            assert_eq!(data_frames, 0, "{mode}: must yield 0 hydrated data frames before rejection");
-            assert!(total_frames <= 1, "{mode}: at most initial schema frame allowed");
+            assert!(saw_re, "{mode}: 80k nullable List must be rejected under 1 MiB budget");
+            assert_eq!(data_frames, 0, "{mode}: must emit 0 hydrated data frames");
             assert_eq!(tight_1m.used_bytes(), 0, "{mode}: budget must refund to 0");
-            let rendered = ms.encode();
-            assert!(
-                rendered.contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"),
-                "{mode}: expected RESOURCE_EXHAUSTED=1:\n{rendered}"
-            );
-            assert!(
-                !rendered.contains("method=\"DoGet\",status=\"OK\""),
-                "{mode}: rejected stream must not record OK:\n{rendered}"
-            );
+            assert!(ms.encode().contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"));
+            assert!(!ms.encode().contains("method=\"DoGet\",status=\"OK\""));
         }
 
-        // 2. Budget with only 32 bytes remaining MUST reject initial Schema frame BEFORE
-        //    FlightDataEncoder::build on BOTH stream and vec paths!
-        let tiny_schema_budget = Arc::new(MemoryBudget::new(1024));
-        let _fill = tiny_schema_budget.try_reserve(1024 - 32).unwrap();
-        let ms_sch = MetricsState::new();
-        let mut out_sch = encode_reserved_result_stream(
-            dict_schema.clone(),
-            Box::pin(stream::empty()),
-            tiny_schema_budget.clone(),
-            ms_sch.metrics.clone(),
-        );
-        let first_err = out_sch.next().await.unwrap().unwrap_err();
-        assert_eq!(first_err.code(), tonic::Code::ResourceExhausted);
-        drop(out_sch);
-        assert!(ms_sch.encode().contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"));
-        assert!(!ms_sch.encode().contains("method=\"DoGet\",status=\"OK\""));
-        drop(_fill);
-        assert_eq!(tiny_schema_budget.used_bytes(), 0);
-
-        // 3. Generous 32 MiB budget MUST stream & decode ALL 2048 rows of 4096-byte strings
-        //    cleanly on BOTH streaming & vec paths, emit a wire Schema identical to
-        //    `hydrate_schema_for_flight(&dict_schema)` (matching GetFlightInfo!), and refund budget to 0!
-        let advertised_wire_schema = hydrate_schema_for_flight(&dict_schema);
-        assert_eq!(
-            advertised_wire_schema.field(0).data_type(),
-            &DataType::Utf8,
-            "Advertised FlightInfo schema must hydrate Dictionary to Utf8 matching DoGet"
-        );
-        let big_32m = Arc::new(MemoryBudget::new(32 * 1024 * 1024));
+        // 1b. Under generous 8 MiB budget, BOTH stream & vec MUST stream & decode exact 80,000 items!
+        let ok_8m = Arc::new(MemoryBudget::new(8 * 1024 * 1024));
         for mode in ["stream", "vec"] {
             let ms = MetricsState::new();
-            let in_res = big_32m.try_reserve(raw_bytes.max(64)).unwrap();
+            let in_res = ok_8m.try_reserve(raw_80k.max(64)).unwrap();
+            let out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    list_80k_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((list_80k_batch.clone(), in_res))])),
+                    ok_8m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    list_80k_schema.clone(),
+                    vec![list_80k_batch.clone()],
+                    in_res,
+                    ok_8m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                out.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap();
+            assert_eq!(batches.len(), 1);
+            let out_list = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap();
+            assert_eq!(out_list.len(), 1);
+            let vals = out_list.value(0);
+            let str_vals = vals.as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(str_vals.len(), 80_000);
+            assert!(str_vals.is_null(0));
+            for i in 1..80_000 {
+                assert_eq!(str_vals.value(i), "x");
+            }
+            assert_eq!(ok_8m.used_bytes(), 0, "{mode}: 80k List budget must refund to 0");
+            assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
+        }
+
+        // 2. Irreducible 1-row `List<Dictionary(UInt8, Utf8)>` of 256 x 4096 B (~1 MiB hydrated ->
+        //    ~2 MiB peak) MUST be rejected under 1 MiB budget on BOTH stream & vec!
+        let big_str = "A".repeat(4096);
+        let dict_vals_4k = Arc::new(StringArray::from(vec![big_str.as_str()]));
+        let list_256_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0u8; 256]),
+            dict_vals_4k.clone(),
+        )
+        .unwrap();
+        let list_256 = ListArray::try_new(
+            list_item_field.clone(),
+            OffsetBuffer::new(vec![0i32, 256i32].into()),
+            Arc::new(list_256_dict),
+            None::<NullBuffer>,
+        )
+        .unwrap();
+        let list_256_batch =
+            RecordBatch::try_new(list_80k_schema.clone(), vec![Arc::new(list_256)]).unwrap();
+        let raw_256 = list_256_batch.get_array_memory_size();
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = tight_1m.try_reserve(raw_256.max(64)).unwrap();
+            let mut out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    list_80k_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((list_256_batch.clone(), in_res))])),
+                    tight_1m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    list_80k_schema.clone(),
+                    vec![list_256_batch.clone()],
+                    in_res,
+                    tight_1m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let mut saw_re = false;
+            let mut data_frames = 0usize;
+            while let Some(item) = out.next().await {
+                match item {
+                    Ok(fd) if !fd.data_body.is_empty() => data_frames += 1,
+                    Ok(_) => {}
+                    Err(st) => {
+                        assert_eq!(st.code(), tonic::Code::ResourceExhausted);
+                        saw_re = true;
+                    }
+                }
+            }
+            drop(out);
+            assert!(saw_re && data_frames == 0);
+            assert_eq!(tight_1m.used_bytes(), 0);
+            assert!(ms.encode().contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"));
+            assert!(!ms.encode().contains("method=\"DoGet\",status=\"OK\""));
+        }
+
+        // 3. Codex R6 Counterexample 2 (Skewed batch: 128 x 65,536 B + 1920 x 1 B = ~8 MiB total):
+        //    Byte-aware pre-slicing + single-frame encoding (`with_max_flight_data_size(usize::MAX)`)
+        //    MUST stream ALL 2048 exact rows cleanly under a tight 6 MiB budget (tighter than 18 MiB!),
+        //    splitting into >= 8 bounded data frames with ZERO 48 MiB scratch queue amplification!
+        let huge_64k = "B".repeat(65_536);
+        let skewed_vals = Arc::new(StringArray::from(vec![huge_64k.as_str(), "x"]));
+        let mut skewed_keys = Vec::with_capacity(2048);
+        skewed_keys.extend(std::iter::repeat_n(0u8, 128));
+        skewed_keys.extend(std::iter::repeat_n(1u8, 1920));
+        let skewed_dict =
+            DictionaryArray::<UInt8Type>::try_new(UInt8Array::from(skewed_keys), skewed_vals)
+                .unwrap();
+        let dict_schema = Arc::new(Schema::new(vec![Field::new(
+            "e",
+            DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let skewed_batch =
+            RecordBatch::try_new(dict_schema.clone(), vec![Arc::new(skewed_dict)]).unwrap();
+        let raw_skewed = skewed_batch.get_array_memory_size();
+        let tight_6m = Arc::new(MemoryBudget::new(6 * 1024 * 1024));
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = tight_6m.try_reserve(raw_skewed.max(64)).unwrap();
+            let mut out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    dict_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((skewed_batch.clone(), in_res))])),
+                    tight_6m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    dict_schema.clone(),
+                    vec![skewed_batch.clone()],
+                    in_res,
+                    tight_6m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let mut frames: Vec<FlightData> = Vec::new();
+            let mut max_frame_body = 0usize;
+            let mut max_budget_used = 0usize;
+            let mut data_frame_count = 0usize;
+            while let Some(item) = out.next().await {
+                let fd = item.unwrap();
+                max_budget_used = max_budget_used.max(tight_6m.used_bytes());
+                if !fd.data_body.is_empty() {
+                    data_frame_count += 1;
+                    max_frame_body = max_frame_body.max(fd.data_body.len());
+                }
+                frames.push(fd);
+            }
+            drop(out);
+            assert!(
+                data_frame_count >= 8,
+                "{mode}: skewed 8 MiB batch must pre-slice into >= 8 bounded frames, got {data_frame_count}"
+            );
+            assert!(
+                max_frame_body <= 2 * 1024 * 1024,
+                "{mode}: individual FlightData body exceeded 2 MiB ({max_frame_body})"
+            );
+            assert!(
+                max_budget_used <= 6 * 1024 * 1024,
+                "{mode}: observed peak budget exceeded 6 MiB ({max_budget_used})"
+            );
+            assert_eq!(tight_6m.used_bytes(), 0, "{mode}: skewed batch budget must refund to 0");
+            let decoded: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                stream::iter(frames.into_iter().map(Ok)),
+            )
+            .try_collect()
+            .await
+            .unwrap();
+            let mut all_vals: Vec<String> = Vec::with_capacity(2048);
+            for b in &decoded {
+                let col = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                for i in 0..col.len() {
+                    all_vals.push(col.value(i).to_string());
+                }
+            }
+            assert_eq!(all_vals.len(), 2048, "{mode}: expected 2048 skewed rows");
+            for (i, v) in all_vals.iter().enumerate() {
+                if i < 128 {
+                    assert_eq!(v.as_str(), huge_64k.as_str(), "{mode}: mismatch at row {i}");
+                } else {
+                    assert_eq!(v.as_str(), "x", "{mode}: mismatch at row {i}");
+                }
+            }
+            assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
+        }
+
+        // 4. Multi-row 2048 x 4096 B flat Dictionary batch under tight 1 MiB budget: pre-slices into
+        //    bounded 256 KiB slices and streams ALL 2048 exact rows cleanly within 1 MiB peak,
+        //    emitting wire Schema identical to `hydrate_schema_for_flight(&dict_schema)`!
+        let keys_2048 = UInt8Array::from(vec![0u8; 2048]);
+        let dict_2048 = DictionaryArray::<UInt8Type>::try_new(keys_2048, dict_vals_4k).unwrap();
+        let dict_batch =
+            RecordBatch::try_new(dict_schema.clone(), vec![Arc::new(dict_2048)]).unwrap();
+        let raw_bytes = dict_batch.get_array_memory_size();
+        assert!(estimate_ipc_encoded_batch_bytes(&dict_batch).unwrap() >= 8 * 1024 * 1024);
+        let advertised_wire_schema = hydrate_schema_for_flight(&dict_schema);
+        assert_eq!(advertised_wire_schema.field(0).data_type(), &DataType::Utf8);
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = tight_1m.try_reserve(raw_bytes.max(64)).unwrap();
             let out = if mode == "stream" {
                 encode_reserved_result_stream(
                     dict_schema.clone(),
                     Box::pin(stream::iter(vec![Ok((dict_batch.clone(), in_res))])),
-                    big_32m.clone(),
+                    tight_1m.clone(),
                     ms.metrics.clone(),
                 )
             } else {
@@ -4053,36 +4441,86 @@ mod tests {
                     dict_schema.clone(),
                     vec![dict_batch.clone()],
                     in_res,
-                    big_32m.clone(),
+                    tight_1m.clone(),
                     ms.metrics.clone(),
                 )
             };
-            let decoded_stream = FlightRecordBatchStream::new_from_flight_data(
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
                 out.map_err(|st| FlightError::Tonic(Box::new(st))),
-            );
-            let batches: Vec<RecordBatch> = decoded_stream.try_collect().await.unwrap();
+            )
+            .try_collect()
+            .await
+            .unwrap();
             let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-            assert_eq!(total_rows, 2048, "{mode}: expected 2048 hydrated rows");
+            assert_eq!(total_rows, 2048, "{mode}: expected 2048 hydrated rows under 1 MiB cap");
             for b in &batches {
-                assert_eq!(
-                    b.schema().as_ref(),
-                    &advertised_wire_schema,
-                    "{mode}: DoGet batch schema must match GetFlightInfo advertised wire schema"
-                );
-                let col = b
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("Hydrated output must be Utf8 StringArray");
+                assert_eq!(b.schema().as_ref(), &advertised_wire_schema);
+                let col = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
                 for row_i in 0..col.len() {
                     assert_eq!(col.value(row_i), big_str.as_str());
                 }
             }
-            assert_eq!(big_32m.used_bytes(), 0, "{mode}: budget must refund to 0 after completion");
+            assert_eq!(tight_1m.used_bytes(), 0, "{mode}: budget must refund to 0");
             assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
         }
 
-        // 4. Nested Dictionary fields (List, Struct, Map) in `hydrate_schema_for_flight` must
+        // 5. Budget with only 32 bytes remaining MUST reject initial Schema frame BEFORE
+        //    FlightDataEncoder::build on BOTH stream and vec paths, AND dropping unpolled streams
+        //    before first frame MUST immediately refund schema_res + input_res to 0!
+        let tiny_schema_budget = Arc::new(MemoryBudget::new(1024));
+        for mode in ["stream", "vec"] {
+            let fill = tiny_schema_budget.try_reserve(1024 - 32).unwrap();
+            let ms_sch = MetricsState::new();
+            let mut out_sch = if mode == "stream" {
+                encode_reserved_result_stream(
+                    dict_schema.clone(),
+                    Box::pin(stream::empty()),
+                    tiny_schema_budget.clone(),
+                    ms_sch.metrics.clone(),
+                )
+            } else {
+                let empty_res = MemoryReservation::empty(tiny_schema_budget.clone());
+                encode_vec_batches_reserved(
+                    dict_schema.clone(),
+                    Vec::new(),
+                    empty_res,
+                    tiny_schema_budget.clone(),
+                    ms_sch.metrics.clone(),
+                )
+            };
+            let first_err = out_sch.next().await.unwrap().unwrap_err();
+            assert_eq!(first_err.code(), tonic::Code::ResourceExhausted, "{mode}");
+            drop(out_sch);
+            assert!(ms_sch.encode().contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"), "{mode}");
+            assert!(!ms_sch.encode().contains("method=\"DoGet\",status=\"OK\""), "{mode}");
+            drop(fill);
+            assert_eq!(tiny_schema_budget.used_bytes(), 0, "{mode}");
+
+            // Drop-before-first-frame refund check
+            let in_res = tight_1m.try_reserve(raw_bytes.max(64)).unwrap();
+            let ms_drop = MetricsState::new();
+            let out_unpolled = if mode == "stream" {
+                encode_reserved_result_stream(
+                    dict_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((dict_batch.clone(), in_res))])),
+                    tight_1m.clone(),
+                    ms_drop.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    dict_schema.clone(),
+                    vec![dict_batch.clone()],
+                    in_res,
+                    tight_1m.clone(),
+                    ms_drop.metrics.clone(),
+                )
+            };
+            assert!(tight_1m.used_bytes() > 0, "{mode}: schema_res + input_res should be held before drop");
+            drop(out_unpolled);
+            assert_eq!(tight_1m.used_bytes(), 0, "{mode}: dropping before first frame must refund to 0");
+        }
+
+        // 6. Nested Dictionary fields (List, Struct, Map) in `hydrate_schema_for_flight` must
         //    match FlightDataEncoder's emitted IPC Schema frame identically!
         let nested_raw = Arc::new(Schema::new(vec![
             Field::new(

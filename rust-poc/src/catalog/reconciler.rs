@@ -508,7 +508,7 @@ pub fn reconcile_records(
                 tracing::error!(
                     view = %rec.view_name,
                     revision = rec.revision,
-                    error = %e,
+                    error = %crate::config::sanitize_error_message(&e.to_string()),
                     "Failed to drop deleted view during reconcile (left unconfirmed for retry)"
                 );
             }

@@ -280,6 +280,8 @@ pub struct Engine {
     pub pool: DuckDbPool,
     /// Shared concurrency cap matching `pool_size` for `PooledRaw` C API connections (closes R5 4.2).
     pub raw_conn_sem: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    pub(crate) raw_open_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub memory_budget: Arc<MemoryBudget>,
     pub spool: Arc<ResultSpool>,
     pub config: EngineConfig,
@@ -460,6 +462,8 @@ impl Engine {
             shared_db,
             pool,
             raw_conn_sem: Arc::new(tokio::sync::Semaphore::new(raw_conn_cap)),
+            #[cfg(test)]
+            raw_open_hook: std::sync::Mutex::new(None),
             memory_budget,
             spool,
             config,

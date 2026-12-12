@@ -408,7 +408,7 @@ pub fn reconcile_records(
         // P2-07 + FA-P1-10: Never regress a view if this replica already applied an equal or newer
         // revision (MUST use canonical ASCII key so mixed-case view_name like `FaLiveCase` matches
         // `applied_view_revs["falivecase"]`!).
-        let cur_applied = state.confirmed_revision(&rec.view_name);
+        let cur_applied = state.get_applied_rev(&rec.view_name).unwrap_or(0);
         if rec.revision <= cur_applied {
             continue;
         }

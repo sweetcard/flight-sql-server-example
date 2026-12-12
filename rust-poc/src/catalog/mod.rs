@@ -311,7 +311,6 @@ impl CatalogState {
         self.broken_views.contains_key(&canonical_view_key(view_name))
     }
 
-    #[allow(dead_code)]
     pub fn get_applied_rev(&self, view_name: &str) -> Option<i64> {
         self.applied_view_revs
             .get(&canonical_view_key(view_name))

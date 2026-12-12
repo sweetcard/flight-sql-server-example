@@ -29,7 +29,8 @@ use tonic::{Request, Response, Status};
 use crate::engine::classify::{classify_sql, StatementKind};
 use crate::engine::executor::{parse_grpc_timeout, ConnTarget, Executor};
 use crate::engine::params::{
-    estimate_expanded_param_bytes, validate_schema_nesting_and_bytes,
+    estimate_expanded_param_bytes, estimate_ipc_encoded_batch_bytes,
+    validate_schema_nesting_and_bytes,
 };
 use crate::engine::spool::{MemoryBudget, MemoryReservation, ReservedBatches};
 use crate::error::FlightSqlError;
@@ -580,6 +581,10 @@ struct GuardedDoGetStream<S> {
     inner: std::pin::Pin<Box<S>>,
     active_res: Arc<Mutex<Option<MemoryReservation>>>,
     extra_res: Option<Arc<Mutex<Option<MemoryReservation>>>>,
+    /// Reservation for the initial IPC Schema `FlightData` frame enqueued inside
+    /// `FlightDataEncoderBuilder::build(...)`; dropped as soon as that first frame is yielded
+    /// (or immediately on error/EOF/early drop — closes FA-P1-04 schema frame admission!).
+    schema_res: Option<MemoryReservation>,
     metrics: ServerMetrics,
     start: Instant,
     recorded_terminal: bool,
@@ -590,19 +595,22 @@ impl<S> GuardedDoGetStream<S> {
         inner: S,
         active_res: Arc<Mutex<Option<MemoryReservation>>>,
         extra_res: Option<Arc<Mutex<Option<MemoryReservation>>>>,
+        schema_res: Option<MemoryReservation>,
         metrics: ServerMetrics,
     ) -> Self {
         Self {
             inner: Box::pin(inner),
             active_res,
             extra_res,
+            schema_res,
             metrics,
             start: Instant::now(),
             recorded_terminal: false,
         }
     }
 
-    fn release_all_reservations(&self) {
+    fn release_all_reservations(&mut self) {
+        self.schema_res = None;
         if let Ok(mut g) = self.active_res.lock() {
             *g = None;
         }
@@ -638,7 +646,14 @@ where
     ) -> std::task::Poll<Option<Self::Item>> {
         use std::task::Poll;
         match self.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(fd))) => Poll::Ready(Some(Ok(fd))),
+            Poll::Ready(Some(Ok(fd))) => {
+                // First yielded frame is the enqueued IPC Schema message; release its reservation
+                // immediately upon delivery so it does not overlap subsequent batch reservations!
+                if self.schema_res.is_some() {
+                    self.schema_res = None;
+                }
+                Poll::Ready(Some(Ok(fd)))
+            }
             Poll::Ready(Some(Err(st))) => {
                 let code_name = tonic_code_name(st.code());
                 self.record_terminal_once(code_name, st.code() != tonic::Code::Ok);
@@ -663,10 +678,23 @@ impl<S> Drop for GuardedDoGetStream<S> {
     }
 }
 
-/// Encode streaming `(RecordBatch, MemoryReservation)` pairs while keeping EACH batch's
-/// `MemoryReservation` AND conservative IPC encoding output buffer reservation alive ONLY for the
-/// active batch (releases the previous batch's reservation BEFORE pulling/reserving the next batch,
-/// closing R4-P2-01, FA-P1-04, and FA-P2-06!).
+fn single_error_doget_stream(status: Status, metrics: ServerMetrics) -> DoGetStream {
+    let empty_holder = Arc::new(Mutex::new(None));
+    Box::pin(GuardedDoGetStream::new(
+        stream::once(async move { Err(status) }),
+        empty_holder,
+        None,
+        None,
+        metrics,
+    ))
+}
+
+/// Encode streaming `(RecordBatch, MemoryReservation)` pairs while keeping:
+/// 1. The initial IPC `Schema` frame reserved BEFORE `FlightDataEncoderBuilder::build(...)`;
+/// 2. Each batch's input `MemoryReservation` AND hydrated IPC encoding output reservation
+///    (accounting for `Dictionary`/`RunEndEncoded` hydration expansion!) alive ONLY for the
+///    active batch — releasing the previous batch BEFORE pulling/reserving the next (closes
+///    FA-P1-04, R4-P2-01, and FA-P2-06!).
 fn encode_reserved_result_stream(
     schema: Arc<Schema>,
     batch_stream: std::pin::Pin<
@@ -675,6 +703,21 @@ fn encode_reserved_result_stream(
     memory_budget: Arc<MemoryBudget>,
     metrics: ServerMetrics,
 ) -> DoGetStream {
+    let schema_bytes = match validate_schema_nesting_and_bytes(schema.as_ref()) {
+        Ok(b) => b.max(64),
+        Err(msg) => {
+            drop(batch_stream);
+            return single_error_doget_stream(Status::invalid_argument(msg), metrics);
+        }
+    };
+    let schema_res = match memory_budget.try_reserve(schema_bytes) {
+        Ok(r) => r,
+        Err(msg) => {
+            drop(batch_stream);
+            return single_error_doget_stream(Status::resource_exhausted(msg), metrics);
+        }
+    };
+
     let active_res: Arc<Mutex<Option<MemoryReservation>>> = Arc::new(Mutex::new(None));
     let holder_for_feed = active_res.clone();
 
@@ -690,8 +733,18 @@ fn encode_reserved_result_stream(
             }
             match s.next().await {
                 Some(Ok((batch, mut res))) => {
-                    // Reserve IPC serialization output buffer overhead before feeding FlightDataEncoder
-                    let enc_overhead = batch.get_array_memory_size().max(64);
+                    // FA-P1-04: Account for ACTUAL Dictionary/RunEndEncoded hydration + IPC buffer
+                    // peak BEFORE feeding `batch` into FlightDataEncoder's Hydrate path!
+                    let enc_overhead = match estimate_ipc_encoded_batch_bytes(&batch) {
+                        Ok(b) => b,
+                        Err(msg) => {
+                            drop(res);
+                            return Some((
+                                Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
+                                s,
+                            ));
+                        }
+                    };
                     match budget.try_reserve(enc_overhead) {
                         Ok(enc_res) => {
                             res.absorb(enc_res);
@@ -720,13 +773,21 @@ fn encode_reserved_result_stream(
         .build(flight_stream)
         .map_err(Status::from);
 
-    Box::pin(GuardedDoGetStream::new(encoder, active_res, None, metrics))
+    Box::pin(GuardedDoGetStream::new(
+        encoder,
+        active_res,
+        None,
+        Some(schema_res),
+        metrics,
+    ))
 }
 
-/// Encode pre-collected spooled / metadata batches while keeping BOTH their input `MemoryReservation`
-/// AND per-batch IPC encoding output reservation accounted against `MemoryBudget` (dropping each
-/// previous batch's output reservation before pulling the next, and recording final stream status
-/// once via `GuardedDoGetStream` — closes FA-P1-04, R4-P2-01, and FA-P2-06!).
+/// Encode pre-collected spooled / metadata batches while reserving:
+/// 1. The initial IPC `Schema` frame BEFORE `FlightDataEncoderBuilder::build(...)`;
+/// 2. BOTH the input `MemoryReservation` AND per-batch hydrated IPC output reservation
+///    (accounting for `Dictionary`/`RunEndEncoded` hydration expansion!), dropping each previous
+///    batch's output reservation before pulling the next and recording final stream status once
+///    via `GuardedDoGetStream` (closes FA-P1-04, R4-P2-01, and FA-P2-06!).
 pub(crate) fn encode_vec_batches_reserved(
     schema: Arc<Schema>,
     batches: Vec<RecordBatch>,
@@ -734,6 +795,21 @@ pub(crate) fn encode_vec_batches_reserved(
     memory_budget: Arc<MemoryBudget>,
     metrics: ServerMetrics,
 ) -> DoGetStream {
+    let schema_bytes = match validate_schema_nesting_and_bytes(schema.as_ref()) {
+        Ok(b) => b.max(64),
+        Err(msg) => {
+            drop(reservation);
+            return single_error_doget_stream(Status::invalid_argument(msg), metrics);
+        }
+    };
+    let schema_res = match memory_budget.try_reserve(schema_bytes) {
+        Ok(r) => r,
+        Err(msg) => {
+            drop(reservation);
+            return single_error_doget_stream(Status::resource_exhausted(msg), metrics);
+        }
+    };
+
     let active_enc_res: Arc<Mutex<Option<MemoryReservation>>> = Arc::new(Mutex::new(None));
     let input_res_holder: Arc<Mutex<Option<MemoryReservation>>> =
         Arc::new(Mutex::new(Some(reservation)));
@@ -751,7 +827,18 @@ pub(crate) fn encode_vec_batches_reserved(
             }
             match iter.next() {
                 Some(batch) => {
-                    let enc_overhead = batch.get_array_memory_size().max(64);
+                    let enc_overhead = match estimate_ipc_encoded_batch_bytes(&batch) {
+                        Ok(b) => b,
+                        Err(msg) => {
+                            if let Ok(mut g) = input_holder.lock() {
+                                *g = None;
+                            }
+                            return Some((
+                                Err(FlightError::Tonic(Box::new(Status::resource_exhausted(msg)))),
+                                iter,
+                            ));
+                        }
+                    };
                     match budget.try_reserve(enc_overhead) {
                         Ok(enc_res) => {
                             if let Ok(mut g) = holder.lock() {
@@ -787,6 +874,7 @@ pub(crate) fn encode_vec_batches_reserved(
         encoder,
         active_enc_res,
         Some(input_res_holder),
+        Some(schema_res),
         metrics,
     ))
 }
@@ -942,19 +1030,13 @@ where
                             ));
                         }
                     }
-                    // FA-P1-04: Validate Arrow IPC Schema nesting depth (including Dictionary &
-                    // RunEndEncoded) ON THE WIRE SCHEMA FRAME BEFORE FlightRecordBatchStream
-                    // decodes or allocates a single RecordBatch! Fails closed with InvalidArgument
-                    // if the flatbuffer header itself exceeds verifier depth or is malformed.
+                    // FA-P1-04 & R5 4.3: Validate exact Flight `data_header` bytes (matching
+                    // `arrow-flight/src/decode.rs` root_as_message with zero slice divergence!)
+                    // BEFORE `FlightRecordBatchStream` decodes any batch, AND immediately charge
+                    // the parsed `Schema` structure's bytes into `wire_res` so wide Schema frames
+                    // held by the decoder remain budgeted even while the upload stalls!
                     if !fd.data_header.is_empty() {
-                        let header_bytes: &[u8] = if fd.data_header.len() >= 8
-                            && fd.data_header[..4] == [0xFF, 0xFF, 0xFF, 0xFF]
-                        {
-                            &fd.data_header[8..]
-                        } else {
-                            &fd.data_header
-                        };
-                        match arrow_ipc::root_as_message(header_bytes) {
+                        match arrow_ipc::root_as_message(&fd.data_header) {
                             Ok(ipc_msg) => {
                                 if ipc_msg.header_type() == arrow_ipc::MessageHeader::Schema {
                                     if let Some(fb_schema) = ipc_msg.header_as_schema() {
@@ -972,15 +1054,27 @@ where
                                                     ));
                                                 }
                                             };
-                                        if let Err(msg) =
-                                            validate_schema_nesting_and_bytes(&wire_schema)
-                                        {
-                                            return Some((
-                                                Err(FlightError::Tonic(Box::new(
-                                                    Status::invalid_argument(msg),
-                                                ))),
-                                                s,
-                                            ));
+                                        let schema_mem_bytes =
+                                            match validate_schema_nesting_and_bytes(&wire_schema) {
+                                                Ok(b) => b,
+                                                Err(msg) => {
+                                                    return Some((
+                                                        Err(FlightError::Tonic(Box::new(
+                                                            Status::invalid_argument(msg),
+                                                        ))),
+                                                        s,
+                                                    ));
+                                                }
+                                            };
+                                        if let Ok(mut g) = wire_res_s.lock() {
+                                            if let Err(msg) = g.reserve_more(schema_mem_bytes) {
+                                                return Some((
+                                                    Err(FlightError::Tonic(Box::new(
+                                                        Status::resource_exhausted(msg),
+                                                    ))),
+                                                    s,
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -989,7 +1083,7 @@ where
                                 return Some((
                                     Err(FlightError::Tonic(Box::new(Status::invalid_argument(
                                         format!(
-                                            "Invalid or excessively nested Arrow IPC message header: {e}"
+                                            "Invalid or non-Flight Arrow IPC message header: {e}"
                                         ),
                                     )))),
                                     s,
@@ -1012,6 +1106,12 @@ where
 
     while let Some(batch) = decoder.try_next().await.map_err(|e| match e {
         FlightError::Tonic(st) => *st,
+        FlightError::DecodeError(msg) | FlightError::ProtocolError(msg) => {
+            Status::invalid_argument(format!("Invalid Flight parameter stream: {msg}"))
+        }
+        FlightError::Arrow(arrow::error::ArrowError::InvalidArgumentError(msg)) => {
+            Status::invalid_argument(format!("Invalid Arrow parameter batch: {msg}"))
+        }
         other => Status::internal(format!("Decode parameter batch: {other}")),
     })? {
         if batches.len() >= MAX_PARAM_BATCHES {
@@ -3758,5 +3858,212 @@ mod tests {
             0,
             "MemoryBudget must refund charged wire bytes to 0 after stalled disconnect!"
         );
+
+        // 5c. R5 4.3: IPC stream continuation-marker prefixed header MUST be rejected immediately
+        //     with InvalidArgument (consistent with FlightRecordBatchStream decoder!), AND a wide
+        //     Schema frame held during stall charges `MemoryBudget` > raw wire len while in flight!
+        let mut bad_marker_hdr = vec![0xFFu8, 0xFF, 0xFF, 0xFF, 0x10, 0x00, 0x00, 0x00];
+        bad_marker_hdr.extend_from_slice(&FlightData::from(SchemaAsIpc::new(
+            &valid_schema,
+            &IpcWriteOptions::default(),
+        )).data_header);
+        let err_marker = collect_flight_data_batches_from_stream(
+            stream::iter(vec![Ok(FlightData {
+                data_header: bad_marker_hdr.into(),
+                ..Default::default()
+            })]),
+            Arc::new(Semaphore::new(4)),
+            Arc::new(AtomicUsize::new(0)),
+            4,
+            wire_budget.clone(),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .expect("Continuation-prefixed non-Flight header must fail with InvalidArgument");
+        assert_eq!(err_marker.code(), tonic::Code::InvalidArgument);
+        assert_eq!(wire_budget.used_bytes(), 0);
+
+        // Wide schema frame: observe non-zero in-flight schema+wire budget while stalled, then 0 after!
+        let wide_fields: Vec<Field> = (0..64)
+            .map(|i| Field::new(format!("wide_col_{i:03}"), DataType::Utf8, true))
+            .collect();
+        let wide_schema = Schema::new(wide_fields);
+        let wide_frame = FlightData::from(SchemaAsIpc::new(
+            &wide_schema,
+            &IpcWriteOptions::default(),
+        ));
+        let raw_hdr_len = wide_frame.data_header.len();
+        let wide_budget = Arc::new(MemoryBudget::new(1024 * 1024));
+        let wide_budget_obs = wide_budget.clone();
+        let obs_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            wide_budget_obs.used_bytes()
+        });
+        let err_wide_stall = collect_flight_data_batches_from_stream(
+            stream::iter(vec![Ok(wide_frame)]).chain(stream::pending()),
+            Arc::new(Semaphore::new(4)),
+            Arc::new(AtomicUsize::new(0)),
+            4,
+            wide_budget.clone(),
+            Instant::now() + Duration::from_millis(120),
+            Duration::from_millis(80),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err_wide_stall.code(), tonic::Code::DeadlineExceeded);
+        let in_flight_used = obs_task.await.unwrap();
+        assert!(
+            in_flight_used > raw_hdr_len,
+            "R5 4.3: in-flight wide Schema stall must charge parsed schema bytes ({in_flight_used} <= {raw_hdr_len})"
+        );
+        assert_eq!(wide_budget.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_r6_fa_p1_04_dictionary_hydration_output_budget_and_schema_frame() {
+        use arrow::array::{Array, DictionaryArray, StringArray, UInt8Array};
+        use arrow::datatypes::UInt8Type;
+        use arrow_schema::{DataType, Field};
+        use crate::middleware::metrics::MetricsState;
+
+        // Build Codex R5 exact counterexample: 2048 rows, all key = 0, single 4096-byte Utf8
+        // dictionary entry (~6 KiB raw Arrow memory, ~8 MiB hydrated Utf8 expansion!).
+        let big_str = "A".repeat(4096);
+        let dict_vals = Arc::new(StringArray::from(vec![big_str.as_str()]));
+        let keys = UInt8Array::from(vec![0u8; 2048]);
+        let dict_arr = DictionaryArray::<UInt8Type>::try_new(keys, dict_vals).unwrap();
+        let dict_schema = Arc::new(Schema::new(vec![Field::new(
+            "e",
+            DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        let dict_batch =
+            RecordBatch::try_new(dict_schema.clone(), vec![Arc::new(dict_arr)]).unwrap();
+        let raw_bytes = dict_batch.get_array_memory_size();
+        assert!(raw_bytes < 16 * 1024, "Expected tiny compressed dict batch, got {raw_bytes}");
+        let est_enc = estimate_ipc_encoded_batch_bytes(&dict_batch).unwrap();
+        assert!(
+            est_enc >= 8 * 1024 * 1024,
+            "FA-P1-04 VIOLATED: hydrated Dictionary estimate ({est_enc}) underestimated 8 MiB expansion!"
+        );
+
+        // 1. Tight 1 MiB budget MUST reject BOTH streaming & vec encoders BEFORE hydrating,
+        //    recording RESOURCE_EXHAUSTED ONCE (zero OK), and refunding budget to 0!
+        let tight_1m = Arc::new(MemoryBudget::new(1024 * 1024));
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = tight_1m.try_reserve(raw_bytes.max(64)).unwrap();
+            let mut out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    dict_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((dict_batch.clone(), in_res))])),
+                    tight_1m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    dict_schema.clone(),
+                    vec![dict_batch.clone()],
+                    in_res,
+                    tight_1m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let mut saw_res_exhausted = false;
+            let mut data_frames = 0usize;
+            let mut total_frames = 0usize;
+            while let Some(item) = out.next().await {
+                match item {
+                    Ok(fd) => {
+                        total_frames += 1;
+                        if !fd.data_body.is_empty() {
+                            data_frames += 1;
+                        }
+                    }
+                    Err(st) => {
+                        assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{mode}: {st}");
+                        saw_res_exhausted = true;
+                    }
+                }
+            }
+            drop(out);
+            assert!(saw_res_exhausted, "{mode}: must reject 8 MiB dict hydration under 1 MiB cap");
+            assert_eq!(data_frames, 0, "{mode}: must yield 0 hydrated data frames before rejection");
+            assert!(total_frames <= 1, "{mode}: at most initial schema frame allowed");
+            assert_eq!(tight_1m.used_bytes(), 0, "{mode}: budget must refund to 0");
+            let rendered = ms.encode();
+            assert!(
+                rendered.contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"),
+                "{mode}: expected RESOURCE_EXHAUSTED=1:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("method=\"DoGet\",status=\"OK\""),
+                "{mode}: rejected stream must not record OK:\n{rendered}"
+            );
+        }
+
+        // 2. Budget with only 32 bytes remaining MUST reject initial Schema frame BEFORE
+        //    FlightDataEncoder::build on BOTH stream and vec paths!
+        let tiny_schema_budget = Arc::new(MemoryBudget::new(1024));
+        let _fill = tiny_schema_budget.try_reserve(1024 - 32).unwrap();
+        let ms_sch = MetricsState::new();
+        let mut out_sch = encode_reserved_result_stream(
+            dict_schema.clone(),
+            Box::pin(stream::empty()),
+            tiny_schema_budget.clone(),
+            ms_sch.metrics.clone(),
+        );
+        let first_err = out_sch.next().await.unwrap().unwrap_err();
+        assert_eq!(first_err.code(), tonic::Code::ResourceExhausted);
+        drop(out_sch);
+        assert!(ms_sch.encode().contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"));
+        assert!(!ms_sch.encode().contains("method=\"DoGet\",status=\"OK\""));
+        drop(_fill);
+        assert_eq!(tiny_schema_budget.used_bytes(), 0);
+
+        // 3. Generous 32 MiB budget MUST stream & decode ALL 2048 rows of 4096-byte strings
+        //    cleanly on BOTH streaming & vec paths and refund budget to 0!
+        let big_32m = Arc::new(MemoryBudget::new(32 * 1024 * 1024));
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = big_32m.try_reserve(raw_bytes.max(64)).unwrap();
+            let out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    dict_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((dict_batch.clone(), in_res))])),
+                    big_32m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    dict_schema.clone(),
+                    vec![dict_batch.clone()],
+                    in_res,
+                    big_32m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let decoded_stream = FlightRecordBatchStream::new_from_flight_data(
+                out.map_err(|st| FlightError::Tonic(Box::new(st))),
+            );
+            let batches: Vec<RecordBatch> = decoded_stream.try_collect().await.unwrap();
+            let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(total_rows, 2048, "{mode}: expected 2048 hydrated rows");
+            for b in &batches {
+                let col = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("Hydrated output must be Utf8 StringArray");
+                for row_i in 0..col.len() {
+                    assert_eq!(col.value(row_i), big_str.as_str());
+                }
+            }
+            assert_eq!(big_32m.used_bytes(), 0, "{mode}: budget must refund to 0 after completion");
+            assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
+        }
     }
 }

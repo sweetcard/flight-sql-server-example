@@ -1,6 +1,367 @@
 use arrow::array::*;
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow::datatypes::{
+    ArrowNativeType, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type,
+    UInt64Type, UInt8Type,
+};
+use arrow_schema::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DV};
+
+/// Conservative estimate of additional peak memory (beyond the batch's own in-memory Arrow buffers)
+/// required when `FlightDataEncoder` encodes `batch` with default `DictionaryHandling::Hydrate`
+/// (closes FA-P1-04 Dictionary/REE hydration expansion gap!).
+/// - For flat batches (no Dictionary/RunEndEncoded expansion): returns `raw_bytes` (so input `B` +
+///   IPC output `B` = `2B`).
+/// - For batches containing `Dictionary` or `RunEndEncoded` columns (including nested inside
+///   `List`/`Struct`/`Map`/`Union`): walks actual key indices / run lengths and dictionary value
+///   lengths with checked arithmetic to compute exact `hydrated_bytes`, then returns
+///   `(hydrated_bytes - raw_bytes) + hydrated_bytes` so total reserved memory covers BOTH the full
+///   hydrated `RecordBatch` AND its queued IPC `FlightData` buffers BEFORE hydration runs!
+pub fn estimate_ipc_encoded_batch_bytes(batch: &RecordBatch) -> Result<usize, String> {
+    let raw_bytes = batch.get_array_memory_size().max(64);
+    let mut hydrated_bytes = 0usize;
+    for col in batch.columns() {
+        let col_bytes = estimate_array_hydrated_bytes(col.as_ref(), 0)?;
+        hydrated_bytes = hydrated_bytes
+            .checked_add(col_bytes)
+            .ok_or_else(|| "Arrow batch IPC hydration size overflow".to_string())?;
+    }
+    let hydrated_bytes = hydrated_bytes.max(raw_bytes);
+    let extra_hydration = hydrated_bytes.saturating_sub(raw_bytes);
+    if extra_hydration == 0 {
+        Ok(raw_bytes)
+    } else {
+        hydrated_bytes
+            .checked_add(extra_hydration)
+            .ok_or_else(|| "Arrow batch IPC encoding buffer size overflow".to_string())
+    }
+}
+
+fn fixed_element_byte_width(dt: &DataType) -> Option<usize> {
+    match dt {
+        DataType::Null => Some(0),
+        DataType::Boolean | DataType::Int8 | DataType::UInt8 => Some(1),
+        DataType::Int16 | DataType::UInt16 | DataType::Float16 => Some(2),
+        DataType::Int32
+        | DataType::UInt32
+        | DataType::Float32
+        | DataType::Date32
+        | DataType::Time32(_)
+        | DataType::Decimal32(_, _) => Some(4),
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date64
+        | DataType::Time64(_)
+        | DataType::Timestamp(_, _)
+        | DataType::Duration(_)
+        | DataType::Decimal64(_, _)
+        | DataType::Interval(IntervalUnit::YearMonth) => Some(8),
+        DataType::Decimal128(_, _)
+        | DataType::Interval(IntervalUnit::DayTime | IntervalUnit::MonthDayNano) => Some(16),
+        DataType::Decimal256(_, _) => Some(32),
+        DataType::FixedSizeBinary(w) => Some((*w).max(0) as usize),
+        _ => None,
+    }
+}
+
+fn estimate_single_value_hydrated_bytes(
+    values: &dyn Array,
+    idx: usize,
+    depth: usize,
+) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
+    if idx >= values.len() {
+        return Err("Dictionary/REE value index out of bounds".to_string());
+    }
+    if values.is_null(idx) {
+        return Ok(match values.data_type() {
+            DataType::LargeUtf8 | DataType::LargeBinary => 8,
+            DataType::Utf8View | DataType::BinaryView => 16,
+            DataType::Utf8 | DataType::Binary => 4,
+            dt => fixed_element_byte_width(dt).unwrap_or(8),
+        });
+    }
+    if let Some(w) = fixed_element_byte_width(values.data_type()) {
+        return Ok(w);
+    }
+    match values.data_type() {
+        DataType::Utf8 => {
+            let a = values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| "Expected Utf8 dictionary values".to_string())?;
+            a.value(idx)
+                .len()
+                .checked_add(4)
+                .ok_or_else(|| "Utf8 element size overflow".to_string())
+        }
+        DataType::LargeUtf8 => {
+            let a = values
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .ok_or_else(|| "Expected LargeUtf8 dictionary values".to_string())?;
+            a.value(idx)
+                .len()
+                .checked_add(8)
+                .ok_or_else(|| "LargeUtf8 element size overflow".to_string())
+        }
+        DataType::Utf8View => {
+            let a = values
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .ok_or_else(|| "Expected Utf8View dictionary values".to_string())?;
+            a.value(idx)
+                .len()
+                .checked_add(16)
+                .ok_or_else(|| "Utf8View element size overflow".to_string())
+        }
+        DataType::Binary => {
+            let a = values
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .ok_or_else(|| "Expected Binary dictionary values".to_string())?;
+            a.value(idx)
+                .len()
+                .checked_add(4)
+                .ok_or_else(|| "Binary element size overflow".to_string())
+        }
+        DataType::LargeBinary => {
+            let a = values
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .ok_or_else(|| "Expected LargeBinary dictionary values".to_string())?;
+            a.value(idx)
+                .len()
+                .checked_add(8)
+                .ok_or_else(|| "LargeBinary element size overflow".to_string())
+        }
+        DataType::BinaryView => {
+            let a = values
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .ok_or_else(|| "Expected BinaryView dictionary values".to_string())?;
+            a.value(idx)
+                .len()
+                .checked_add(16)
+                .ok_or_else(|| "BinaryView element size overflow".to_string())
+        }
+        _ => {
+            // Nested container value (List/Struct/Map/Union/nested Dictionary): slice 1 element and recurse
+            let single = values.slice(idx, 1);
+            estimate_array_hydrated_bytes(single.as_ref(), depth + 1)
+        }
+    }
+}
+
+fn estimate_dictionary_hydrated<K: arrow::datatypes::ArrowDictionaryKeyType>(
+    col: &dyn Array,
+    depth: usize,
+) -> Result<usize, String> {
+    let dict = col
+        .as_any()
+        .downcast_ref::<DictionaryArray<K>>()
+        .ok_or_else(|| "Failed to downcast DictionaryArray for IPC budget estimation".to_string())?;
+    let keys = dict.keys();
+    let values = dict.values();
+    let mut cached_elem_sizes: Vec<Option<usize>> = vec![None; values.len()];
+    let validity_bytes = (keys.len().saturating_add(7)) / 8;
+    let mut total = validity_bytes.saturating_add(64);
+    let null_elem_size = match values.data_type() {
+        DataType::LargeUtf8 | DataType::LargeBinary => 8,
+        DataType::Utf8View | DataType::BinaryView => 16,
+        DataType::Utf8 | DataType::Binary => 4,
+        dt => fixed_element_byte_width(dt).unwrap_or(8),
+    };
+    for i in 0..keys.len() {
+        let elem_bytes = if keys.is_null(i) {
+            null_elem_size
+        } else {
+            let raw_key = keys.value(i);
+            let idx = raw_key
+                .to_usize()
+                .ok_or_else(|| "Negative or invalid Dictionary key index".to_string())?;
+            if idx >= values.len() {
+                return Err("Dictionary key index out of bounds".to_string());
+            }
+            if let Some(sz) = cached_elem_sizes[idx] {
+                sz
+            } else {
+                let sz = estimate_single_value_hydrated_bytes(values.as_ref(), idx, depth + 1)?;
+                cached_elem_sizes[idx] = Some(sz);
+                sz
+            }
+        };
+        total = total
+            .checked_add(elem_bytes)
+            .ok_or_else(|| "Dictionary IPC hydration byte count overflow".to_string())?;
+    }
+    Ok(total.max(col.get_array_memory_size()))
+}
+
+fn estimate_ree_hydrated<R: arrow::datatypes::RunEndIndexType>(
+    col: &dyn Array,
+    depth: usize,
+) -> Result<usize, String> {
+    let ree = col
+        .as_any()
+        .downcast_ref::<RunArray<R>>()
+        .ok_or_else(|| "Failed to downcast RunArray for IPC budget estimation".to_string())?;
+    let run_ends = ree.run_ends().values();
+    let values = ree.values();
+    let mut prev_end: usize = 0;
+    let mut total: usize = 64;
+    for (run_idx, end_val) in run_ends.iter().enumerate() {
+        let end_u = end_val
+            .to_usize()
+            .ok_or_else(|| "Invalid negative RunEndEncoded run_end".to_string())?;
+        if end_u < prev_end {
+            return Err("Non-monotonic RunEndEncoded run_ends".to_string());
+        }
+        let run_len = end_u - prev_end;
+        prev_end = end_u;
+        let elem_sz = estimate_single_value_hydrated_bytes(values.as_ref(), run_idx, depth + 1)?;
+        let run_bytes = run_len
+            .checked_mul(elem_sz)
+            .ok_or_else(|| "RunEndEncoded expansion size overflow".to_string())?;
+        total = total
+            .checked_add(run_bytes)
+            .ok_or_else(|| "RunEndEncoded total size overflow".to_string())?;
+    }
+    Ok(total.max(col.get_array_memory_size()))
+}
+
+fn estimate_array_hydrated_bytes(col: &dyn Array, depth: usize) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
+    match col.data_type() {
+        DataType::Dictionary(k, _) => match k.as_ref() {
+            DataType::Int8 => estimate_dictionary_hydrated::<Int8Type>(col, depth),
+            DataType::Int16 => estimate_dictionary_hydrated::<Int16Type>(col, depth),
+            DataType::Int32 => estimate_dictionary_hydrated::<Int32Type>(col, depth),
+            DataType::Int64 => estimate_dictionary_hydrated::<Int64Type>(col, depth),
+            DataType::UInt8 => estimate_dictionary_hydrated::<UInt8Type>(col, depth),
+            DataType::UInt16 => estimate_dictionary_hydrated::<UInt16Type>(col, depth),
+            DataType::UInt32 => estimate_dictionary_hydrated::<UInt32Type>(col, depth),
+            DataType::UInt64 => estimate_dictionary_hydrated::<UInt64Type>(col, depth),
+            other => Err(format!("Unsupported Dictionary key type: {other:?}")),
+        },
+        DataType::RunEndEncoded(run_ends_field, _) => match run_ends_field.data_type() {
+            DataType::Int16 => estimate_ree_hydrated::<Int16Type>(col, depth),
+            DataType::Int32 => estimate_ree_hydrated::<Int32Type>(col, depth),
+            DataType::Int64 => estimate_ree_hydrated::<Int64Type>(col, depth),
+            other => Err(format!("Unsupported RunEndEncoded run_ends type: {other:?}")),
+        },
+        DataType::List(_) => {
+            let a = col
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| "Expected ListArray".to_string())?;
+            let child = estimate_array_hydrated_bytes(a.values().as_ref(), depth + 1)?;
+            let own = col
+                .get_array_memory_size()
+                .saturating_sub(a.values().get_array_memory_size());
+            own.checked_add(child)
+                .ok_or_else(|| "ListArray IPC hydration size overflow".to_string())
+        }
+        DataType::LargeList(_) => {
+            let a = col
+                .as_any()
+                .downcast_ref::<LargeListArray>()
+                .ok_or_else(|| "Expected LargeListArray".to_string())?;
+            let child = estimate_array_hydrated_bytes(a.values().as_ref(), depth + 1)?;
+            let own = col
+                .get_array_memory_size()
+                .saturating_sub(a.values().get_array_memory_size());
+            own.checked_add(child)
+                .ok_or_else(|| "LargeListArray IPC hydration size overflow".to_string())
+        }
+        DataType::ListView(_) => {
+            let a = col
+                .as_any()
+                .downcast_ref::<ListViewArray>()
+                .ok_or_else(|| "Expected ListViewArray".to_string())?;
+            let child = estimate_array_hydrated_bytes(a.values().as_ref(), depth + 1)?;
+            let own = col
+                .get_array_memory_size()
+                .saturating_sub(a.values().get_array_memory_size());
+            own.checked_add(child)
+                .ok_or_else(|| "ListViewArray IPC hydration size overflow".to_string())
+        }
+        DataType::LargeListView(_) => {
+            let a = col
+                .as_any()
+                .downcast_ref::<LargeListViewArray>()
+                .ok_or_else(|| "Expected LargeListViewArray".to_string())?;
+            let child = estimate_array_hydrated_bytes(a.values().as_ref(), depth + 1)?;
+            let own = col
+                .get_array_memory_size()
+                .saturating_sub(a.values().get_array_memory_size());
+            own.checked_add(child)
+                .ok_or_else(|| "LargeListViewArray IPC hydration size overflow".to_string())
+        }
+        DataType::FixedSizeList(_, _) => {
+            let a = col
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| "Expected FixedSizeListArray".to_string())?;
+            let child = estimate_array_hydrated_bytes(a.values().as_ref(), depth + 1)?;
+            let own = col
+                .get_array_memory_size()
+                .saturating_sub(a.values().get_array_memory_size());
+            own.checked_add(child)
+                .ok_or_else(|| "FixedSizeListArray IPC hydration size overflow".to_string())
+        }
+        DataType::Map(_, _) => {
+            let a = col
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .ok_or_else(|| "Expected MapArray".to_string())?;
+            let child = estimate_array_hydrated_bytes(a.entries(), depth + 1)?;
+            let own = col
+                .get_array_memory_size()
+                .saturating_sub(a.entries().get_array_memory_size());
+            own.checked_add(child)
+                .ok_or_else(|| "MapArray IPC hydration size overflow".to_string())
+        }
+        DataType::Struct(_) => {
+            let a = col
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| "Expected StructArray".to_string())?;
+            let mut sum = (a.len().saturating_add(7)) / 8;
+            for child in a.columns() {
+                sum = sum
+                    .checked_add(estimate_array_hydrated_bytes(child.as_ref(), depth + 1)?)
+                    .ok_or_else(|| "StructArray IPC hydration size overflow".to_string())?;
+            }
+            Ok(sum.max(col.get_array_memory_size()))
+        }
+        DataType::Union(fields, _) => {
+            let a = col
+                .as_any()
+                .downcast_ref::<UnionArray>()
+                .ok_or_else(|| "Expected UnionArray".to_string())?;
+            let mut sum = a.len().saturating_mul(8);
+            for (type_id, _) in fields.iter() {
+                sum = sum
+                    .checked_add(estimate_array_hydrated_bytes(
+                        a.child(type_id).as_ref(),
+                        depth + 1,
+                    )?)
+                    .ok_or_else(|| "UnionArray IPC hydration size overflow".to_string())?;
+            }
+            Ok(sum.max(col.get_array_memory_size()))
+        }
+        _ => Ok(col.get_array_memory_size()),
+    }
+}
 
 /// Conservative estimate of memory footprint when an Arrow parameter `RecordBatch` is stored and
 /// expanded row-by-row into DuckDB bind values (FA-P1-04). Accounts for Arrow buffers, variable-

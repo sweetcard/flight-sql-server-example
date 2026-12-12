@@ -278,6 +278,8 @@ impl Default for EngineConfig {
 pub struct Engine {
     pub shared_db: Arc<SharedDb>,
     pub pool: DuckDbPool,
+    /// Shared concurrency cap matching `pool_size` for `PooledRaw` C API connections (closes R5 4.2).
+    pub raw_conn_sem: Arc<tokio::sync::Semaphore>,
     pub memory_budget: Arc<MemoryBudget>,
     pub spool: Arc<ResultSpool>,
     pub config: EngineConfig,
@@ -453,9 +455,11 @@ impl Engine {
             memory_budget.clone(),
         ));
 
+        let raw_conn_cap = config.pool_size.max(1);
         Ok(Self {
             shared_db,
             pool,
+            raw_conn_sem: Arc::new(tokio::sync::Semaphore::new(raw_conn_cap)),
             memory_budget,
             spool,
             config,

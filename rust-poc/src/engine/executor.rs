@@ -1569,7 +1569,7 @@ impl Executor {
 
         #[allow(dead_code)]
         enum RoLease {
-            PooledRaw(RawConn),
+            PooledRaw(RawConn, tokio::sync::OwnedSemaphorePermit, PoolActiveGuard),
             Txn(OwnedMutexGuard<TxnConn>, TxnLease),
         }
 
@@ -1596,6 +1596,14 @@ impl Executor {
                 (RoLease::Txn(guard, tl), slot, ih)
             }
             None => {
+                self.metrics.pool_borrows_total.inc();
+                let raw_permit = await_with_deadline(
+                    deadline,
+                    self.engine.raw_conn_sem.clone().acquire_owned(),
+                    "Query timed out waiting for connection pool limit",
+                )
+                .await?
+                .map_err(|_| Status::unavailable("Raw connection semaphore closed"))?;
                 let engine = self.engine.clone();
                 let raw = await_with_deadline(
                     deadline,
@@ -1603,11 +1611,18 @@ impl Executor {
                     "Query timed out opening read-only execution connection",
                 )
                 .await?
-                .map_err(|e| Status::internal(format!("Raw connection join error: {e}")))?
-                .map_err(Status::internal)?;
+                .map_err(|e| {
+                    self.metrics.pool_borrow_errors_total.inc();
+                    Status::internal(format!("Raw connection join error: {e}"))
+                })?
+                .map_err(|e| {
+                    self.metrics.pool_borrow_errors_total.inc();
+                    Status::internal(e)
+                })?;
+                let active_guard = PoolActiveGuard::new(self.metrics.clone());
                 let slot = Arc::new(Mutex::new(ExecSlot::default()));
                 let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
-                (RoLease::PooledRaw(raw), slot, ih)
+                (RoLease::PooledRaw(raw, raw_permit, active_guard), slot, ih)
             }
         };
 
@@ -1668,7 +1683,7 @@ impl Executor {
 
                 let (raw, _ro_guard): (&RawConn, Option<ReadOnlyTxnRollbackGuard<'_>>) =
                     match &lease {
-                        RoLease::PooledRaw(r) => {
+                        RoLease::PooledRaw(r, _, _) => {
                             let guard = ReadOnlyTxnRollbackGuard::begin(r)
                                 .map_err(Status::internal)?;
                             (r, Some(guard))
@@ -1974,7 +1989,7 @@ impl Executor {
         #[allow(dead_code)]
         enum Lease {
             Pooled(deadpool::managed::Object<crate::engine::pool::DuckDbManager>, PoolActiveGuard),
-            PooledRaw(RawConn),
+            PooledRaw(RawConn, tokio::sync::OwnedSemaphorePermit, PoolActiveGuard),
             Txn(OwnedMutexGuard<TxnConn>, TxnLease),
         }
 
@@ -2002,6 +2017,14 @@ impl Executor {
                 (Lease::Txn(guard, tl), slot, ih)
             }
             None if use_raw_pooled => {
+                self.metrics.pool_borrows_total.inc();
+                let raw_permit = await_with_deadline(
+                    deadline,
+                    self.engine.raw_conn_sem.clone().acquire_owned(),
+                    "Query timed out waiting for connection pool limit",
+                )
+                .await?
+                .map_err(|_| Status::unavailable("Raw connection semaphore closed"))?;
                 let engine = self.engine.clone();
                 let raw = await_with_deadline(
                     deadline,
@@ -2009,11 +2032,18 @@ impl Executor {
                     "Query timed out opening execution connection",
                 )
                 .await?
-                .map_err(|e| Status::internal(format!("Raw connection join error: {e}")))?
-                .map_err(Status::internal)?;
+                .map_err(|e| {
+                    self.metrics.pool_borrow_errors_total.inc();
+                    Status::internal(format!("Raw connection join error: {e}"))
+                })?
+                .map_err(|e| {
+                    self.metrics.pool_borrow_errors_total.inc();
+                    Status::internal(e)
+                })?;
+                let active_guard = PoolActiveGuard::new(self.metrics.clone());
                 let slot = Arc::new(Mutex::new(ExecSlot::default()));
                 let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
-                (Lease::PooledRaw(raw), slot, ih)
+                (Lease::PooledRaw(raw, raw_permit, active_guard), slot, ih)
             }
             None => {
                 self.metrics.pool_borrows_total.inc();
@@ -2306,7 +2336,7 @@ impl Executor {
                         }
                         Ok(())
                     }
-                    Lease::PooledRaw(raw) => {
+                    Lease::PooledRaw(raw, _, _) => {
                         let raw_stmt = RawPreparedStmt::prepare(raw, &sql_owned)
                             .map_err(|e| map_raw_duckdb_err(e, deadline))?;
 
@@ -2523,7 +2553,7 @@ impl Executor {
                         tracing::warn!("Rolled back unexpected open transaction on dirty pooled connection");
                     }
                 }
-                Lease::PooledRaw(ref r) => {
+                Lease::PooledRaw(ref r, _, _) => {
                     if result_failed || worker_timed_out.load(Ordering::Acquire) {
                         let _ = r.exec_ignore("ROLLBACK");
                     }
@@ -2853,10 +2883,16 @@ impl Executor {
             tracing::info!("[Update] {}", redact_sql(sql));
         }
 
-        // FA-P1-09: Count bound parameters BEFORE any catalog dispatch so internal API invariants
-        // guarantee Catalog DDL never receives bound parameters and only unparameterized
-        // `DoPutStatementUpdate` can opt into homogeneous `COMMENT ON` batches.
+        // FA-P1-09 & R5 4.1: Enforce multi-statement entry boundary BEFORE RunMode dispatch so
+        // BOTH SingleNode AND MultiInstance reject multi-statement SQL via `execute_update_reserved`
+        // (only unparameterized `execute_statement_update_unparameterized` / `DoPutStatementUpdate`
+        // opts into multi-statement batches!).
         let total_param_rows_pre = count_param_rows(param_bundle.batches());
+        if !allow_comment_batch && cls.statement_count > 1 {
+            return Err(Status::invalid_argument(
+                "Multi-statement SQL updates are only allowed via unparameterized StatementUpdate",
+            ));
+        }
 
         // Single authoritative Catalog DDL entry point in MultiInstance mode (bounded queue + deadline-aware cancel, FA-P1-06)
         if cls.kind == StatementKind::CatalogDdl
@@ -2865,11 +2901,6 @@ impl Executor {
             if total_param_rows_pre > 0 {
                 return Err(Status::invalid_argument(
                     "Catalog DDL does not accept bound parameters",
-                ));
-            }
-            if !allow_comment_batch && cls.statement_count > 1 {
-                return Err(Status::invalid_argument(
-                    "Multi-statement COMMENT ON catalog batches are only allowed via unparameterized StatementUpdate",
                 ));
             }
             let coord = self.coordinator.as_ref().ok_or_else(|| {
@@ -2882,13 +2913,14 @@ impl Executor {
                 .map_err(Status::from);
         }
 
-        // FA-P1-01 + FA-P1-07 + R2-P1-02: Reuse caller-verified statement count when invoked from
-        // `execute_stream_reserved` (single deadline, zero duplicate precheck); otherwise run
-        // fail-closed native parser pre-check BEFORE acquiring QueryGate or touching any connection!
+        // FA-P1-01 + FA-P1-07 + R2-P1-02 + R5 4.1: Reuse caller-verified statement count when
+        // invoked from `execute_stream_reserved`; otherwise run fail-closed native parser pre-check
+        // BEFORE acquiring QueryGate or touching any connection (`allow_multi` strictly requires
+        // BOTH `allow_comment_batch` AND zero bound parameters!).
+        let allow_multi = allow_comment_batch && total_param_rows_pre == 0;
         let native_stmt_count = match prechecked_stmt_count {
-            Some(c) if total_param_rows_pre == 0 || c <= 1 => c,
+            Some(c) if allow_multi || c <= 1 => c,
             _ => {
-                let allow_multi = total_param_rows_pre == 0;
                 self.run_native_precheck_with_deadline(sql, allow_multi, deadline)
                     .await?
             }
@@ -2931,7 +2963,7 @@ impl Executor {
         #[allow(dead_code)]
         enum Lease {
             Pooled(deadpool::managed::Object<crate::engine::pool::DuckDbManager>, PoolActiveGuard),
-            PooledRaw(RawConn),
+            PooledRaw(RawConn, tokio::sync::OwnedSemaphorePermit, PoolActiveGuard),
             Txn(OwnedMutexGuard<TxnConn>, TxnLease),
         }
 
@@ -2958,9 +2990,17 @@ impl Executor {
                 (Lease::Txn(guard, tl), slot, ih)
             }
             ConnTarget::Pooled if total_param_rows_pre > 0 => {
-                // FA-P1-07: Parameterized pooled updates use native `RawConn` +
-                // `RawPreparedStmt::bind_and_execute_update_checked` so cancel/deadline is ALWAYS
-                // verified strictly AFTER the final native `duckdb_bind_*` and BEFORE execution!
+                // FA-P1-07 & R5 4.2: Parameterized pooled updates use bounded `raw_conn_sem` +
+                // `PoolActiveGuard` + native `RawConn` so concurrency respects `pool_size` even
+                // when QueryGate is unlimited, and cancel/deadline is verified strictly post-bind!
+                self.metrics.pool_borrows_total.inc();
+                let raw_permit = await_with_deadline(
+                    deadline,
+                    self.engine.raw_conn_sem.clone().acquire_owned(),
+                    "Update timed out waiting for connection pool limit",
+                )
+                .await?
+                .map_err(|_| Status::unavailable("Raw connection semaphore closed"))?;
                 let engine = self.engine.clone();
                 let raw = await_with_deadline(
                     deadline,
@@ -2968,11 +3008,18 @@ impl Executor {
                     "Update timed out opening execution connection",
                 )
                 .await?
-                .map_err(|e| Status::internal(format!("Raw connection join error: {e}")))?
-                .map_err(Status::internal)?;
+                .map_err(|e| {
+                    self.metrics.pool_borrow_errors_total.inc();
+                    Status::internal(format!("Raw connection join error: {e}"))
+                })?
+                .map_err(|e| {
+                    self.metrics.pool_borrow_errors_total.inc();
+                    Status::internal(e)
+                })?;
+                let active_guard = PoolActiveGuard::new(self.metrics.clone());
                 let slot = Arc::new(Mutex::new(ExecSlot::default()));
                 let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
-                (Lease::PooledRaw(raw), slot, ih)
+                (Lease::PooledRaw(raw, raw_permit, active_guard), slot, ih)
             }
             ConnTarget::Pooled => {
                 self.metrics.pool_borrows_total.inc();
@@ -3111,7 +3158,7 @@ impl Executor {
                             }
                             exec_res
                         }
-                        Lease::PooledRaw(raw) => {
+                        Lease::PooledRaw(raw, _, _) => {
                             let raw_stmt = RawPreparedStmt::prepare(raw, &sql_owned)
                                 .map_err(|e| map_raw_duckdb_err(e, deadline))?;
                             let mut total_rows: i64 = 0;
@@ -3201,7 +3248,7 @@ impl Executor {
                             p.mark_dirty();
                         }
                     }
-                    Lease::PooledRaw(ref r) => {
+                    Lease::PooledRaw(ref r, _, _) => {
                         if out.is_err() {
                             let _ = r.exec_ignore("ROLLBACK");
                         }
@@ -4006,12 +4053,11 @@ mod tests {
         // Inside RW txn: shadow persistent `shadow_tbl` with VARCHAR `id` + BIGINT `extra`
         // AND create txn-private `priv_tbl`!
         executor
-            .execute_update(
+            .execute_statement_update_unparameterized(
                 "CREATE TEMP TABLE shadow_tbl (id VARCHAR, extra BIGINT); \
                  INSERT INTO shadow_tbl VALUES ('k1', 777); \
                  CREATE TEMP TABLE priv_tbl (tag VARCHAR, score DOUBLE);",
                 ConnTarget::Txn(lease_ddl),
-                &[],
                 "admin",
                 None,
             )
@@ -4365,14 +4411,28 @@ mod tests {
             );
         }
 
-        // 3. Unparameterized multi-statement update inside txn works cleanly:
+        // 3. Unparameterized multi-statement update via `execute_statement_update_unparameterized`
+        //    (real DoPutStatementUpdate entry) inside txn works cleanly:
         //    (a) rollback leaves 0 rows; (b) commit applies BOTH statements (2 rows)!
-        let lease_ok = txns.get(&tid, "admin", "admin").unwrap();
-        executor
+        //    Meanwhile `execute_update_reserved` rejects multi-statement SQL EVEN in SingleNode (R5 4.1)!
+        let lease_reject = txns.get(&tid, "admin", "admin").unwrap();
+        let err_multi_reserved = executor
             .execute_update(
                 "INSERT INTO r2p102_tbl VALUES (10); INSERT INTO r2p102_tbl VALUES (20)",
-                ConnTarget::Txn(lease_ok),
+                ConnTarget::Txn(lease_reject),
                 &[],
+                "admin",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_multi_reserved.code(), tonic::Code::InvalidArgument);
+
+        let lease_ok = txns.get(&tid, "admin", "admin").unwrap();
+        executor
+            .execute_statement_update_unparameterized(
+                "INSERT INTO r2p102_tbl VALUES (10); INSERT INTO r2p102_tbl VALUES (20)",
+                ConnTarget::Txn(lease_ok),
                 "admin",
                 None,
             )
@@ -4389,10 +4449,9 @@ mod tests {
         let tid_commit = txns.begin(engine.clone(), "admin", "admin").await.unwrap();
         let lease_c = txns.get(&tid_commit, "admin", "admin").unwrap();
         executor
-            .execute_update(
+            .execute_statement_update_unparameterized(
                 "INSERT INTO r2p102_tbl VALUES (10); INSERT INTO r2p102_tbl VALUES (20)",
                 ConnTarget::Txn(lease_c),
-                &[],
                 "admin",
                 None,
             )
@@ -4403,6 +4462,74 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM r2p102_tbl", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cnt_c, 2, "Unparameterized multi-statement update commit must apply both rows!");
+
+        // 3b. R5 4.1: Standalone `execute_update_reserved` rejects multi-statement COMMENT batch
+        //     even with empty params, while `execute_statement_update_unparameterized` allows it!
+        conn.execute_batch("CREATE VIEW sn_v1 AS SELECT 1 AS a; CREATE VIEW sn_v2 AS SELECT 2 AS b;")
+            .unwrap();
+        let err_sn_comment = executor
+            .execute_update(
+                "COMMENT ON VIEW sn_v1 IS 'a'; COMMENT ON VIEW sn_v2 IS 'b';",
+                ConnTarget::Pooled,
+                &[],
+                "admin",
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_sn_comment.code(), tonic::Code::InvalidArgument);
+        executor
+            .execute_statement_update_unparameterized(
+                "COMMENT ON VIEW sn_v1 IS 'a'; COMMENT ON VIEW sn_v2 IS 'b';",
+                ConnTarget::Pooled,
+                "admin",
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 3c. R5 4.2: PooledRaw respects `pool_size` cap even when QueryGate is unlimited (`0`)!
+        let mut cap1_cfg = EngineConfig::default();
+        cap1_cfg.pool_size = 1;
+        let cap1_engine = Arc::new(Engine::open(cap1_cfg).unwrap());
+        {
+            let c1 = cap1_engine.open_dedicated_connection().unwrap();
+            c1.execute_batch("CREATE TABLE r6_cap1_tbl (v INT);").unwrap();
+        }
+        let cap1_metrics = MetricsState::new().metrics;
+        let cap1_gate = Arc::new(QueryGate::new(0, tokio_util::sync::CancellationToken::new()));
+        let cap1_exec = Executor::new(cap1_engine.clone(), cap1_gate, cap1_metrics.clone(), None, None);
+        let p_schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int32, false)]));
+        let p_batch = RecordBatch::try_new(p_schema, vec![Arc::new(Int32Array::from(vec![7]))]).unwrap();
+        // Hold the sole `raw_conn_sem` permit -> PooledRaw parameterized update MUST time out!
+        let held_raw = cap1_engine.raw_conn_sem.clone().acquire_owned().await.unwrap();
+        let err_cap = cap1_exec
+            .execute_update(
+                "INSERT INTO r6_cap1_tbl VALUES (?)",
+                ConnTarget::Pooled,
+                std::slice::from_ref(&p_batch),
+                "admin",
+                Some(Duration::from_millis(40)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_cap.code(), tonic::Code::DeadlineExceeded);
+        drop(held_raw);
+        // Once released, PooledRaw succeeds and updates `pool_borrows_total` cleanly!
+        let borrows_before = cap1_metrics.pool_borrows_total.get();
+        let affected = cap1_exec
+            .execute_update(
+                "INSERT INTO r6_cap1_tbl VALUES (?)",
+                ConnTarget::Pooled,
+                std::slice::from_ref(&p_batch),
+                "admin",
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(affected, 1);
+        assert!(cap1_metrics.pool_borrows_total.get() > borrows_before);
+        assert_eq!(cap1_metrics.pool_active_connections.get(), 0);
 
         // 4. R2-P2-01 + R3-P2-02: Genuine `StatementKind::Other` prepares cleanly ONCE (no double-move!)
         let other_sql = "VACUUM";

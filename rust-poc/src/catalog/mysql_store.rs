@@ -250,107 +250,143 @@ impl CatalogStore for MysqlCatalogStore {
             .await
             .map_err(|e| FlightSqlError::CatalogStore(format!("MySQL connect failed: {e}")))?;
 
-        conn.query_drop(
-            "CREATE TABLE IF NOT EXISTS engine_catalog_rev_alloc ( \
-                rev BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY \
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-        )
-        .await
-        .map_err(|e| FlightSqlError::CatalogStore(format!("Create rev_alloc table failed: {e}")))?;
+        // Serialize concurrent pod startup DDL migrations via MySQL/OceanBase advisory lock
+        // so simultaneous multi-pod boots never hit OceanBase `ERROR 1235` / `ERROR 4179` concurrent DDL errors!
+        let _got_lock: Option<i64> = conn
+            .query_first("SELECT GET_LOCK('flight_catalog_schema_migrate', 120)")
+            .await
+            .unwrap_or(None);
 
-        conn.query_drop(
-            "CREATE TABLE IF NOT EXISTS engine_catalog_views ( \
-                view_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY, \
-                canonical_key VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL, \
-                view_sql LONGTEXT NOT NULL, \
-                view_comment TEXT NULL, \
-                depends_on_json TEXT NOT NULL, \
-                deleted TINYINT(1) NOT NULL DEFAULT 0, \
-                revision BIGINT NOT NULL, \
-                updated_by VARCHAR(64) NOT NULL DEFAULT '', \
-                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
-                UNIQUE KEY uk_views_canonical_key (canonical_key), \
-                INDEX idx_views_revision (revision), \
-                INDEX idx_views_updated_at (updated_at) \
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
-        )
-        .await
-        .map_err(|e| FlightSqlError::CatalogStore(format!("Create views table failed: {e}")))?;
-
-        if let Err(e) = conn
-            .query_drop(
-                "ALTER TABLE engine_catalog_views ADD INDEX idx_views_updated_at (updated_at)",
+        let init_res: Result<(), FlightSqlError> = async {
+            conn.query_drop(
+                "CREATE TABLE IF NOT EXISTS engine_catalog_rev_alloc ( \
+                    rev BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY \
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
             )
             .await
-        {
-            let msg = e.to_string();
-            if !msg.contains("1061") && !msg.contains("Duplicate key name") {
-                tracing::debug!(error = %msg, "Optional idx_views_updated_at migration skipped");
-            }
-        }
-
-        conn.query_drop(
-            "CREATE TABLE IF NOT EXISTS engine_catalog_column_comments ( \
-                view_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
-                column_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
-                comment_text TEXT NULL, \
-                revision BIGINT NOT NULL, \
-                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
-                PRIMARY KEY (view_name, column_name), \
-                INDEX idx_col_comments_revision (revision) \
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
-        )
-        .await
-        .map_err(|e| {
-            FlightSqlError::CatalogStore(format!("Create column comments table failed: {e}"))
-        })?;
-
-        // FA-P1-10: Detect pre-existing ASCII case-colliding view_name rows BEFORE adding
-        // `uk_views_canonical_key` or migrating collations!
-        let existing_names: Vec<String> = conn
-            .query("SELECT view_name FROM engine_catalog_views")
-            .await
             .map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Scan existing view names failed: {e}"))
+                FlightSqlError::CatalogStore(format!("Create rev_alloc table failed: {e}"))
             })?;
-        let mut seen_canonical: HashMap<String, String> =
-            HashMap::with_capacity(existing_names.len());
-        for name in &existing_names {
-            let ckey = crate::catalog::canonical_view_key(name);
-            if let Some(prev) = seen_canonical.insert(ckey, name.clone()) {
-                return Err(FlightSqlError::CatalogStore(format!(
-                    "Conflicting case-variant views in engine_catalog_views: '{prev}' vs '{name}' (DuckDB identifiers are ASCII case-insensitive)"
-                )));
-            }
-        }
 
-        // FA-P1-10: Idempotently add `canonical_key` (`utf8mb4_bin`), backfill legacy rows,
-        // and add `UNIQUE INDEX uk_views_canonical_key (canonical_key)` so concurrent
-        // case-variant inserts (`MyView` vs `myview`) are atomically serialized at DB level!
-        if let Err(e) = conn
-            .query_drop(
-                "ALTER TABLE engine_catalog_views \
-                 ADD COLUMN canonical_key VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL",
+            conn.query_drop(
+                "CREATE TABLE IF NOT EXISTS engine_catalog_views ( \
+                    view_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY, \
+                    canonical_key VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL, \
+                    view_sql LONGTEXT NOT NULL, \
+                    view_comment TEXT NULL, \
+                    depends_on_json TEXT NOT NULL, \
+                    deleted TINYINT(1) NOT NULL DEFAULT 0, \
+                    revision BIGINT NOT NULL, \
+                    updated_by VARCHAR(64) NOT NULL DEFAULT '', \
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
+                    UNIQUE KEY uk_views_canonical_key (canonical_key), \
+                    INDEX idx_views_revision (revision), \
+                    INDEX idx_views_updated_at (updated_at) \
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
             )
             .await
-        {
-            let msg = e.to_string();
-            if !msg.contains("1060") && !msg.contains("Duplicate column") {
-                return Err(FlightSqlError::CatalogStore(format!(
-                    "Add canonical_key column failed: {e}"
-                )));
-            }
-        }
+            .map_err(|e| FlightSqlError::CatalogStore(format!("Create views table failed: {e}")))?;
 
-        let unkeyed_rows: Vec<(String, Option<String>)> = conn
-            .query("SELECT view_name, canonical_key FROM engine_catalog_views")
+            conn.query_drop(
+                "CREATE TABLE IF NOT EXISTS engine_catalog_column_comments ( \
+                    view_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
+                    column_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
+                    comment_text TEXT NULL, \
+                    revision BIGINT NOT NULL, \
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
+                    PRIMARY KEY (view_name, column_name), \
+                    INDEX idx_col_comments_revision (revision) \
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+            )
             .await
             .map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Scan canonical_key rows failed: {e}"))
+                FlightSqlError::CatalogStore(format!("Create column comments table failed: {e}"))
             })?;
-        for (vname, existing_ckey) in unkeyed_rows {
-            let expected_ckey = crate::catalog::canonical_view_key(&vname);
-            if existing_ckey.as_deref() != Some(expected_ckey.as_str()) {
+
+            // Inspect existing columns & indexes once so already-migrated clusters run ZERO ALTER TABLEs!
+            let existing_indexes: Vec<String> = conn
+                .query(
+                    "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS \
+                     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'engine_catalog_views'",
+                )
+                .await
+                .unwrap_or_default();
+            let has_idx = |name: &str| existing_indexes.iter().any(|s| s.eq_ignore_ascii_case(name));
+
+            if !has_idx("idx_views_updated_at") {
+                if let Err(e) = conn
+                    .query_drop(
+                        "ALTER TABLE engine_catalog_views ADD INDEX idx_views_updated_at (updated_at)",
+                    )
+                    .await
+                {
+                    let msg = e.to_string();
+                    if !msg.contains("1061") && !msg.contains("Duplicate key name") {
+                        tracing::debug!(error = %msg, "Optional idx_views_updated_at migration skipped");
+                    }
+                }
+            }
+
+            // FA-P1-10: Detect pre-existing ASCII case-colliding view_name rows BEFORE adding
+            // `uk_views_canonical_key` or migrating collations!
+            let existing_names: Vec<String> = conn
+                .query("SELECT view_name FROM engine_catalog_views")
+                .await
+                .map_err(|e| {
+                    FlightSqlError::CatalogStore(format!("Scan existing view names failed: {e}"))
+                })?;
+            let mut seen_canonical: HashMap<String, String> =
+                HashMap::with_capacity(existing_names.len());
+            for name in &existing_names {
+                let ckey = crate::catalog::canonical_view_key(name);
+                if let Some(prev) = seen_canonical.insert(ckey, name.clone()) {
+                    return Err(FlightSqlError::CatalogStore(format!(
+                        "Conflicting case-variant views in engine_catalog_views: '{prev}' vs '{name}' (DuckDB identifiers are ASCII case-insensitive)"
+                    )));
+                }
+            }
+
+            let col_info: Vec<(String, String, Option<String>)> = conn
+                .query(
+                    "SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME \
+                     FROM information_schema.COLUMNS \
+                     WHERE TABLE_SCHEMA = DATABASE() \
+                       AND TABLE_NAME IN ('engine_catalog_views', 'engine_catalog_column_comments') \
+                       AND COLUMN_NAME IN ('view_name', 'column_name', 'canonical_key')",
+                )
+                .await
+                .unwrap_or_default();
+            let has_canonical_col = col_info.iter().any(|(t, c, _)| {
+                t.eq_ignore_ascii_case("engine_catalog_views")
+                    && c.eq_ignore_ascii_case("canonical_key")
+            });
+
+            if !has_canonical_col {
+                if let Err(e) = conn
+                    .query_drop(
+                        "ALTER TABLE engine_catalog_views \
+                         ADD COLUMN canonical_key VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL",
+                    )
+                    .await
+                {
+                    let msg = e.to_string();
+                    if !msg.contains("1060") && !msg.contains("Duplicate column") {
+                        return Err(FlightSqlError::CatalogStore(format!(
+                            "Add canonical_key column failed: {e}"
+                        )));
+                    }
+                }
+            }
+
+            // Backfill any NULL/mismatched canonical_key rows (only touches rows needing update)
+            let unkeyed_rows: Vec<(String, Option<String>)> = conn
+                .query("SELECT view_name, canonical_key FROM engine_catalog_views WHERE canonical_key IS NULL")
+                .await
+                .map_err(|e| {
+                    FlightSqlError::CatalogStore(format!("Scan unkeyed canonical_key rows failed: {e}"))
+                })?;
+            for (vname, _) in unkeyed_rows {
+                let expected_ckey = crate::catalog::canonical_view_key(&vname);
                 conn.exec_drop(
                     "UPDATE engine_catalog_views SET canonical_key = ? WHERE view_name = ?",
                     (&expected_ckey, &vname),
@@ -362,111 +398,112 @@ impl CatalogStore for MysqlCatalogStore {
                     ))
                 })?;
             }
-        }
 
-        if let Err(e) = conn
-            .query_drop(
-                "ALTER TABLE engine_catalog_views ADD UNIQUE INDEX uk_views_canonical_key (canonical_key)",
-            )
-            .await
-        {
-            let msg = e.to_string();
-            if !msg.contains("1061") && !msg.contains("Duplicate key name") {
-                return Err(FlightSqlError::CatalogStore(format!(
-                    "Add uk_views_canonical_key unique index failed: {e}"
-                )));
+            if !has_idx("uk_views_canonical_key") {
+                if let Err(e) = conn
+                    .query_drop(
+                        "ALTER TABLE engine_catalog_views ADD UNIQUE INDEX uk_views_canonical_key (canonical_key)",
+                    )
+                    .await
+                {
+                    let msg = e.to_string();
+                    if !msg.contains("1061") && !msg.contains("Duplicate key name") {
+                        return Err(FlightSqlError::CatalogStore(format!(
+                            "Add uk_views_canonical_key unique index failed: {e}"
+                        )));
+                    }
+                }
             }
-        }
 
-        // FA-P1-10: Upgrade legacy `utf8mb4_general_ci` PK columns to `utf8mb4_bin` so accented
-        // names (`cafe` vs `café`) match DuckDB's exact ASCII-only case-folding semantics!
-        let col_collations: Vec<(String, String, Option<String>)> = conn
-            .query(
-                "SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME \
-                 FROM information_schema.COLUMNS \
-                 WHERE TABLE_SCHEMA = DATABASE() \
-                   AND TABLE_NAME IN ('engine_catalog_views', 'engine_catalog_column_comments') \
-                   AND COLUMN_NAME IN ('view_name', 'column_name')",
-            )
-            .await
-            .unwrap_or_default();
-        for (tbl, col, coll) in col_collations {
-            if coll.as_deref() != Some("utf8mb4_bin") {
-                let alter_sql = format!(
-                    "ALTER TABLE {tbl} MODIFY COLUMN {col} VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"
-                );
-                if let Err(e) = conn.query_drop(&alter_sql).await {
+            // FA-P1-10: Upgrade legacy `utf8mb4_general_ci` PK columns to `utf8mb4_bin` so accented
+            // names (`cafe` vs `café`) match DuckDB's exact ASCII-only case-folding semantics!
+            for (tbl, col, coll) in col_info {
+                if col.eq_ignore_ascii_case("canonical_key") {
+                    continue;
+                }
+                if coll.as_deref() != Some("utf8mb4_bin") {
+                    let alter_sql = format!(
+                        "ALTER TABLE {tbl} MODIFY COLUMN {col} VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"
+                    );
+                    if let Err(e) = conn.query_drop(&alter_sql).await {
+                        tracing::warn!(
+                            table = %tbl,
+                            column = %col,
+                            current_collation = ?coll,
+                            error = %e,
+                            "Could not alter legacy catalog column collation to utf8mb4_bin in-place; canonical_key unique index remains active"
+                        );
+                    } else {
+                        tracing::info!(
+                            table = %tbl,
+                            column = %col,
+                            "Migrated catalog key column collation to utf8mb4_bin"
+                        );
+                    }
+                }
+            }
+
+            if let Ok(Some(sql_mode)) = conn.query_first::<String, _>("SELECT @@sql_mode").await {
+                if !sql_mode.contains("STRICT_ALL_TABLES") && !sql_mode.contains("STRICT_TRANS_TABLES") {
                     tracing::warn!(
-                        table = %tbl,
-                        column = %col,
-                        current_collation = ?coll,
-                        error = %e,
-                        "Could not alter legacy catalog column collation to utf8mb4_bin in-place; canonical_key unique index remains active"
-                    );
-                } else {
-                    tracing::info!(
-                        table = %tbl,
-                        column = %col,
-                        "Migrated catalog key column collation to utf8mb4_bin"
+                        sql_mode = %sql_mode,
+                        "Catalog DB sql_mode is non-strict; Rust pre-flight capacity validation and strict INSERT remain active"
                     );
                 }
             }
-        }
 
-        if let Ok(Some(sql_mode)) = conn.query_first::<String, _>("SELECT @@sql_mode").await {
-            if !sql_mode.contains("STRICT_ALL_TABLES") && !sql_mode.contains("STRICT_TRANS_TABLES") {
-                tracing::warn!(
-                    sql_mode = %sql_mode,
-                    "Catalog DB sql_mode is non-strict; Rust pre-flight capacity validation and strict INSERT remain active"
-                );
-            }
-        }
-
-        // Seamless upgrade seed: ensure engine_catalog_rev_alloc starts strictly above any
-        // pre-existing revision in engine_catalog_views or legacy engine_catalog_seq.
-        let max_view_rev: i64 = conn
-            .query_first("SELECT COALESCE(MAX(revision), 0) FROM engine_catalog_views")
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Read max view rev failed: {e}")))?
-            .unwrap_or(0);
-        let legacy_seq_rev: i64 = match conn
-            .query_first::<i64, _>("SELECT rev FROM engine_catalog_seq WHERE id = 1")
-            .await
-        {
-            Ok(v) => v.unwrap_or(0),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("1146") || msg.contains("doesn't exist") {
-                    0
-                } else {
-                    return Err(FlightSqlError::CatalogStore(format!(
-                        "Read legacy engine_catalog_seq failed: {e}"
-                    )));
+            // Seamless upgrade seed: ensure engine_catalog_rev_alloc starts strictly above any
+            // pre-existing revision in engine_catalog_views or legacy engine_catalog_seq.
+            let max_view_rev: i64 = conn
+                .query_first("SELECT COALESCE(MAX(revision), 0) FROM engine_catalog_views")
+                .await
+                .map_err(|e| FlightSqlError::CatalogStore(format!("Read max view rev failed: {e}")))?
+                .unwrap_or(0);
+            let legacy_seq_rev: i64 = match conn
+                .query_first::<i64, _>("SELECT rev FROM engine_catalog_seq WHERE id = 1")
+                .await
+            {
+                Ok(v) => v.unwrap_or(0),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("1146") || msg.contains("doesn't exist") {
+                        0
+                    } else {
+                        return Err(FlightSqlError::CatalogStore(format!(
+                            "Read legacy engine_catalog_seq failed: {e}"
+                        )));
+                    }
                 }
+            };
+            let current_alloc_rev: i64 = conn
+                .query_first("SELECT COALESCE(MAX(rev), 0) FROM engine_catalog_rev_alloc")
+                .await
+                .map_err(|e| FlightSqlError::CatalogStore(format!("Read max alloc rev failed: {e}")))?
+                .unwrap_or(0);
+
+            let seed = max_view_rev.max(legacy_seq_rev);
+            if seed > current_alloc_rev {
+                conn.exec_drop(
+                    "INSERT IGNORE INTO engine_catalog_rev_alloc (rev) VALUES (?)",
+                    (seed,),
+                )
+                .await
+                .map_err(|e| {
+                    FlightSqlError::CatalogStore(format!("Seed rev_alloc table failed: {e}"))
+                })?;
             }
-        };
-        let current_alloc_rev: i64 = conn
-            .query_first("SELECT COALESCE(MAX(rev), 0) FROM engine_catalog_rev_alloc")
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Read max alloc rev failed: {e}")))?
-            .unwrap_or(0);
 
-        let seed = max_view_rev.max(legacy_seq_rev);
-        if seed > current_alloc_rev {
-            conn.exec_drop(
-                "INSERT IGNORE INTO engine_catalog_rev_alloc (rev) VALUES (?)",
-                (seed,),
-            )
-            .await
-            .map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Seed rev_alloc table failed: {e}"))
-            })?;
+            self.last_pruned_rev
+                .store(current_alloc_rev.max(seed), Ordering::Relaxed);
+            Ok(())
         }
+        .await;
 
-        self.last_pruned_rev
-            .store(current_alloc_rev.max(seed), Ordering::Relaxed);
+        let _ = conn
+            .query_drop("SELECT RELEASE_LOCK('flight_catalog_schema_migrate')")
+            .await;
 
-        Ok(())
+        init_res
     }
 
     async fn load_all(&self) -> Result<CatalogDelta, FlightSqlError> {

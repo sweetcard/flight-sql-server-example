@@ -370,10 +370,23 @@ fn detect_uri_opening_quote(text: &str, scheme_sep_abs: usize) -> Option<char> {
     }
 }
 
+/// Returns `true` when `next_ch` is a plausible delimiter following a closing quote of a URI
+/// literal (EOF, whitespace, or SQL/log punctuation like `)`, `]`, `,`, `;`).
+/// If a single quote is immediately followed by an identifier/URI character (such as DuckDB's
+/// evaluated string error `Could not convert string 'https://.../p?label=O'Brien&custom=CANARY' to INT32`),
+/// it is an embedded apostrophe INSIDE the URI value and MUST NOT terminate redaction early!
+#[inline]
+fn is_closing_quote_boundary(next_ch: Option<char>) -> bool {
+    match next_ch {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';' | '>' | '|'),
+    }
+}
+
 /// Redact URI userinfo (`scheme://userinfo@host...`, plus truncated `scheme://user:nonport`)
 /// scanning the FULL authority boundary — honoring SQL doubled quotes (`''`/`""`), backslash
-/// escapes (`\'`/`\"`), and NEVER terminating prematurely on `,`, `;`, `)`, or `]` inside
-/// userinfo before the final `@` (closes FA-P1-12).
+/// escapes (`\'`/`\"`), evaluated embedded apostrophes (`O'Brien`), and NEVER terminating
+/// prematurely on `,`, `;`, `)`, or `]` inside userinfo before the final `@` (closes FA-P1-12).
 fn redact_uri_userinfo(input: &str) -> String {
     let mut out = input.to_string();
     let mut search = 0usize;
@@ -391,30 +404,38 @@ fn redact_uri_userinfo(input: &str) -> String {
         while let Some((idx, ch)) = iter.next() {
             if let Some(q) = opening_quote {
                 if ch == '\\' {
-                    // Skip escaped char inside quoted literal
                     let _ = iter.next();
                     continue;
                 }
                 if ch == q {
-                    if let Some(&(_, next_ch)) = iter.peek() {
-                        if next_ch == q {
-                            // SQL doubled quote escape (`''` / `""`) inside quoted literal
-                            let _ = iter.next();
-                            continue;
-                        }
+                    let next_ch = iter.peek().map(|&(_, c)| c);
+                    if next_ch == Some(q) {
+                        // SQL doubled quote escape (`''` / `""`) inside quoted literal
+                        let _ = iter.next();
+                        continue;
                     }
-                    authority_end = idx;
-                    break;
+                    if is_closing_quote_boundary(next_ch) {
+                        authority_end = idx;
+                        break;
+                    }
+                    // Embedded apostrophe/quote inside evaluated error value (e.g. `O'Brien@host`)
+                    continue;
                 }
                 if matches!(ch, '/' | '?' | '#' | '\r' | '\n') {
                     authority_end = idx;
                     break;
                 }
-            } else if matches!(ch, '/' | '?' | '#' | '\'' | '"' | '`' | '<' | '>')
-                || ch.is_whitespace()
-            {
-                authority_end = idx;
-                break;
+            } else {
+                if matches!(ch, '/' | '?' | '#' | '<' | '>') || ch.is_whitespace() {
+                    authority_end = idx;
+                    break;
+                }
+                if matches!(ch, '\'' | '"' | '`')
+                    && is_closing_quote_boundary(iter.peek().map(|&(_, c)| c))
+                {
+                    authority_end = idx;
+                    break;
+                }
             }
             if ch == '@' {
                 last_at = Some(idx);
@@ -458,10 +479,11 @@ fn redact_uri_userinfo(input: &str) -> String {
 }
 
 /// Redact the ENTIRE query string (`?...`) of any `scheme://...` URI (FA-P1-12) so unknown
-/// signing/auth parameters (`?sig=`, `?label=O''Brien&custom=CANARY`, etc.) can NEVER leak,
-/// honoring SQL doubled quote escapes (`''`/`""`), backslash escapes (`\'`/`\"`), and unclosed
-/// quote tails (fail-closed to end of text!), plus fallback scrubbing of standalone `?key=val` /
-/// `&key=val` fragments.
+/// signing/auth parameters (`?sig=`, `?label=O''Brien&custom=CANARY`, AND evaluated error
+/// messages like `'https://.../p?label=O'Brien&custom=CANARY' to INT32`) can NEVER leak,
+/// honoring SQL doubled quote escapes (`''`/`""`), backslash escapes (`\'`/`\"`), embedded
+/// apostrophes, and unclosed quote tails (fail-closed to end of text!), plus fallback scrubbing
+/// of standalone `?key=val` / `&key=val` fragments.
 fn redact_query_secrets(input: &str) -> String {
     let mut out = input.to_string();
     let mut search = 0usize;
@@ -490,19 +512,30 @@ fn redact_query_secrets(input: &str) -> String {
                     }
                 }
                 if ch == q {
-                    if let Some(&(_, next_ch)) = iter.peek() {
-                        if next_ch == q {
-                            // SQL doubled quote escape (`''` / `""`) does NOT close the string!
-                            let _ = iter.next();
-                            continue;
-                        }
+                    let next_ch = iter.peek().map(|&(_, c)| c);
+                    if next_ch == Some(q) {
+                        // SQL doubled quote escape (`''` / `""`) does NOT close the string!
+                        let _ = iter.next();
+                        continue;
                     }
+                    if is_closing_quote_boundary(next_ch) {
+                        uri_end = idx;
+                        break;
+                    }
+                    // Embedded apostrophe inside evaluated value (e.g. `O'Brien&custom=CANARY`)
+                    continue;
+                }
+            } else {
+                if ch.is_whitespace() || matches!(ch, '<' | '>') {
                     uri_end = idx;
                     break;
                 }
-            } else if ch.is_whitespace() || matches!(ch, '\'' | '"' | '`' | '<' | '>') {
-                uri_end = idx;
-                break;
+                if matches!(ch, '\'' | '"' | '`')
+                    && is_closing_quote_boundary(iter.peek().map(|&(_, c)| c))
+                {
+                    uri_end = idx;
+                    break;
+                }
             }
         }
         if let Some(q) = q_pos {
@@ -1311,6 +1344,8 @@ mod tests {
         // redact_sql, sanitize_error_message, OR repeated sanitization!
         let sql_escaped_q = "SELECT 'https://example.invalid/p?label=O''Brien&custom=CANARY_SQL_QUOTE'";
         let err_escaped_q = "Binder Error: bad URI 'https://example.invalid/p?label=O''Brien&custom=CANARY_ERR_QUOTE'";
+        let err_eval_apostrophe = "Conversion Error: Could not convert string 'https://example.invalid/p?label=O'Brien&custom=CANARY_EVAL_APO' to INT32";
+        let err_unquoted_apostrophe = "IO Error: GET https://u:O'Brien,CANARY_UI_APO@example.invalid/p?label=O'Brien&custom=CANARY_Q_APO failed";
         let unclosed_q = "Parser Error near 'https://example.invalid/p?label=O''Brien&custom=CANARY_UNCLOSED";
         let userinfo_punct = "IO Error: GET https://u:abc,CANARY_UI_COMMA)x@example.invalid/p?k=CANARY_UI_TAIL failed";
         let userinfo_quoted_sql = "SELECT 'https://u:O''Brien,CANARY_UI_SQL@example.invalid/p?a=O''Brien&custom=CANARY_BOTH'";
@@ -1319,6 +1354,8 @@ mod tests {
         for (label, raw_in, canaries) in [
             ("sql_escaped_q", sql_escaped_q, vec!["CANARY_SQL_QUOTE", "O''Brien"]),
             ("err_escaped_q", err_escaped_q, vec!["CANARY_ERR_QUOTE", "O''Brien"]),
+            ("err_eval_apostrophe", err_eval_apostrophe, vec!["CANARY_EVAL_APO", "O'Brien"]),
+            ("err_unquoted_apostrophe", err_unquoted_apostrophe, vec!["CANARY_UI_APO", "CANARY_Q_APO", "O'Brien"]),
             ("unclosed_q", unclosed_q, vec!["CANARY_UNCLOSED", "O''Brien"]),
             ("userinfo_punct", userinfo_punct, vec!["CANARY_UI_COMMA", "CANARY_UI_TAIL", "u:abc"]),
             ("userinfo_quoted_sql", userinfo_quoted_sql, vec!["CANARY_UI_SQL", "CANARY_BOTH", "O''Brien"]),

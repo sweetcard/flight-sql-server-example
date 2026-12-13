@@ -14,9 +14,15 @@ pub struct MemoryBudget {
     used: AtomicUsize,
     max_bytes: usize,
     #[cfg(test)]
+    peak_used_bytes: AtomicUsize,
+    #[cfg(test)]
     arrow_schema_export_calls: AtomicU64,
     #[cfg(test)]
     arrow_chunk_export_calls: AtomicU64,
+    #[cfg(test)]
+    enum_dict_length_reads: AtomicU64,
+    #[cfg(test)]
+    enum_dict_copied_bytes: AtomicU64,
     #[cfg(test)]
     param_lt_acquired: AtomicU64,
     #[cfg(test)]
@@ -29,9 +35,15 @@ impl MemoryBudget {
             used: AtomicUsize::new(0),
             max_bytes: max_bytes.max(1024),
             #[cfg(test)]
+            peak_used_bytes: AtomicUsize::new(0),
+            #[cfg(test)]
             arrow_schema_export_calls: AtomicU64::new(0),
             #[cfg(test)]
             arrow_chunk_export_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            enum_dict_length_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            enum_dict_copied_bytes: AtomicU64::new(0),
             #[cfg(test)]
             param_lt_acquired: AtomicU64::new(0),
             #[cfg(test)]
@@ -47,6 +59,11 @@ impl MemoryBudget {
     #[cfg(test)]
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn peak_used_bytes(&self) -> usize {
+        self.peak_used_bytes.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -67,6 +84,25 @@ impl MemoryBudget {
     #[cfg(test)]
     pub fn arrow_chunk_export_calls(&self) -> u64 {
         self.arrow_chunk_export_calls.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn record_enum_dict_length_read(&self, copied_bytes: u64) {
+        self.enum_dict_length_reads.fetch_add(1, Ordering::AcqRel);
+        if copied_bytes > 0 {
+            self.enum_dict_copied_bytes
+                .fetch_add(copied_bytes, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn enum_dict_length_reads(&self) -> u64 {
+        self.enum_dict_length_reads.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn enum_dict_copied_bytes(&self) -> u64 {
+        self.enum_dict_copied_bytes.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -115,6 +151,8 @@ impl MemoryBudget {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => {
+                    #[cfg(test)]
+                    self.peak_used_bytes.fetch_max(next, Ordering::AcqRel);
                     return Ok(MemoryReservation {
                         budget: Arc::clone(self),
                         bytes,

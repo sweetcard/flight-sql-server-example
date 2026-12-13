@@ -372,15 +372,23 @@ impl Engine {
         }
         if !config.temp_directory.trim().is_empty() {
             let tmp = config.temp_directory.trim();
-            let _ = std::fs::create_dir_all(tmp);
+            std::fs::create_dir_all(tmp)
+                .map_err(|e| format!("Cannot create DuckDB temp_directory: {e}"))?;
+            // Existing directories can be read-only even when create_dir_all succeeds.
+            let probe = std::path::Path::new(tmp).join(format!(".flight-{}", uuid::Uuid::new_v4()));
+            std::fs::File::create_new(&probe)
+                .map_err(|e| format!("DuckDB temp_directory is not writable: {e}"))?;
+            std::fs::remove_file(&probe)
+                .map_err(|e| format!("Cannot clean DuckDB temp_directory probe: {e}"))?;
             let tmp_esc = escape_sql_literal(tmp);
-            let _ = conn.execute_batch(&format!("SET GLOBAL temp_directory = '{tmp_esc}'"));
+            conn.execute_batch(&format!("SET GLOBAL temp_directory = '{tmp_esc}'"))
+                .map_err(|e| format!("Failed to set temp_directory: {e}"))?;
         }
         if !config.max_temp_size.trim().is_empty() {
             let mts = escape_sql_literal(config.max_temp_size.trim());
-            let _ = conn.execute_batch(&format!(
+            conn.execute_batch(&format!(
                 "SET GLOBAL max_temp_directory_size = '{mts}'"
-            ));
+            )).map_err(|e| format!("Failed to set max_temp_directory_size: {e}"))?;
         }
 
         // 6. Attach default in-memory catalog alias (e.g. "doris") for :memory: stateless mode
@@ -409,6 +417,32 @@ impl Engine {
             );
         }
 
+        // DuckDB normalizes byte units. Compare its own canonical settings before
+        // and after INIT_SQL, only for options explicitly owned by this server.
+        let setting = |key: &str| -> Result<String, String> {
+            conn.query_row(
+                &format!("SELECT current_setting('{key}')::VARCHAR"),
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Failed to verify DuckDB {key}: {e}"))
+        };
+        let mut expected = Vec::new();
+        for (key, configured) in [
+            ("temp_directory", &config.temp_directory),
+            ("max_temp_directory_size", &config.max_temp_size),
+            ("memory_limit", &config.memory_limit),
+            ("threads", &config.threads),
+        ] {
+            if !configured.trim().is_empty() {
+                let value = setting(key)?;
+                if value.is_empty() || (key == "temp_directory" && value != configured.trim()) {
+                    return Err(format!("DuckDB {key} did not take effect"));
+                }
+                expected.push((key, value));
+            }
+        }
+
         // 8. Run user INIT_SQL via execute_batch (sanitize any credentials/URIs in error diagnostics, FA-P1-12)
         if !config.init_sql.trim().is_empty() {
             conn.execute_batch(&config.init_sql).map_err(|e| {
@@ -417,6 +451,12 @@ impl Engine {
                     sanitize_error_message(&e.to_string())
                 )
             })?;
+        }
+
+        for (key, value) in expected {
+            if setting(key)? != value {
+                return Err(format!("INIT_SQL changed configured DuckDB {key}"));
+            }
         }
 
         // 9. Lock kernel sandbox LAST (after extensions, spill dir, S3 secret, and INIT_SQL)
@@ -567,4 +607,28 @@ impl Engine {
 /// Safely double-quote a DuckDB identifier (`"` -> `""`).
 pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+#[test]
+fn configured_spill_must_be_writable_and_survive_init() {
+    for config in [
+        EngineConfig {
+            temp_directory: "/proc/flight-spill-unwritable".into(),
+            ..Default::default()
+        },
+        EngineConfig {
+            max_temp_size: "not-a-size".into(),
+            ..Default::default()
+        },
+        EngineConfig {
+            max_temp_size: "4GB".into(),
+            init_sql: "SET GLOBAL max_temp_directory_size='2GB'".into(),
+            ..Default::default()
+        },
+    ] {
+        let err = Engine::open(config)
+            .err()
+            .expect("bad spill configuration must fail");
+        assert!(err.contains("temp_directory"), "{err}");
+    }
 }

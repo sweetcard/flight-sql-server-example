@@ -2710,7 +2710,10 @@ pub fn validate_schema_nesting_and_bytes(schema: &Schema) -> Result<usize, Strin
     Ok(total)
 }
 
-fn validate_field_nesting_and_bytes(field: &Field, depth: usize) -> Result<usize, String> {
+pub(super) fn validate_field_nesting_and_bytes(
+    field: &Field,
+    depth: usize,
+) -> Result<usize, String> {
     if depth > MAX_SCHEMA_NESTING_DEPTH {
         return Err(format!(
             "Arrow schema nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"

@@ -14,6 +14,8 @@ pub struct MemoryBudget {
     used: AtomicUsize,
     max_bytes: usize,
     #[cfg(test)]
+    peak_used_bytes: AtomicUsize,
+    #[cfg(test)]
     arrow_schema_export_calls: AtomicU64,
     #[cfg(test)]
     param_lt_acquired: AtomicU64,
@@ -26,6 +28,8 @@ impl MemoryBudget {
         Self {
             used: AtomicUsize::new(0),
             max_bytes: max_bytes.max(1024),
+            #[cfg(test)]
+            peak_used_bytes: AtomicUsize::new(0),
             #[cfg(test)]
             arrow_schema_export_calls: AtomicU64::new(0),
             #[cfg(test)]
@@ -40,9 +44,13 @@ impl MemoryBudget {
         self.max_bytes
     }
 
-    #[cfg(test)]
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn peak_used_bytes(&self) -> usize {
+        self.peak_used_bytes.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -101,6 +109,8 @@ impl MemoryBudget {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => {
+                    #[cfg(test)]
+                    self.peak_used_bytes.fetch_max(next, Ordering::AcqRel);
                     return Ok(MemoryReservation {
                         budget: Arc::clone(self),
                         bytes,

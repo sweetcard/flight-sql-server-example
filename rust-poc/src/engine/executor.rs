@@ -990,8 +990,8 @@ impl Executor {
                         if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
                             return Err(Status::permission_denied(sanitize_error_message(msg.trim())));
                         }
-                        if let Some(msg) = err_msg.strip_prefix("RESOURCE_EXHAUSTED:") {
-                            return Err(Status::resource_exhausted(sanitize_error_message(msg.trim())));
+                        if let Some(status) = resource_error(&err_msg) {
+                            return Err(status);
                         }
                         if let Some(msg) = err_msg.strip_prefix("INVALID_ARGUMENT:") {
                             return Err(Status::invalid_argument(sanitize_error_message(msg.trim())));
@@ -1099,8 +1099,8 @@ impl Executor {
                     if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
                         return Err(Status::permission_denied(sanitize_error_message(msg.trim())));
                     }
-                    if let Some(msg) = err_msg.strip_prefix("RESOURCE_EXHAUSTED:") {
-                        return Err(Status::resource_exhausted(sanitize_error_message(msg.trim())));
+                    if let Some(status) = resource_error(&err_msg) {
+                        return Err(status);
                     }
                     if let Some(msg) = err_msg.strip_prefix("INVALID_ARGUMENT:") {
                         return Err(Status::invalid_argument(sanitize_error_message(msg.trim())));
@@ -1349,8 +1349,8 @@ impl Executor {
                     if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
                         return Err(Status::permission_denied(sanitize_error_message(msg.trim())));
                     }
-                    if let Some(msg) = err_msg.strip_prefix("RESOURCE_EXHAUSTED:") {
-                        return Err(Status::resource_exhausted(sanitize_error_message(msg.trim())));
+                    if let Some(status) = resource_error(&err_msg) {
+                        return Err(status);
                     }
                     if err_msg.contains("VARIANT column") {
                         return Err(Status::invalid_argument(sanitize_error_message(&err_msg)));
@@ -1391,7 +1391,8 @@ impl Executor {
         deadline: Option<Instant>,
     ) -> Result<PreparedSchemaResult, Status> {
         self.audit.spool_exec_starts.fetch_add(1, Ordering::AcqRel);
-        let max_bytes = self.engine.spool.max_bytes();
+        let max_bytes = query_spool_limit(self.engine.memory_budget.max_bytes())
+            .min(self.engine.spool.max_bytes());
         let (schema, batches, reservation) = self
             .execute_collect_batches(sql, target, &[], cls, deadline, Some(max_bytes))
             .await?;
@@ -1774,8 +1775,8 @@ impl Executor {
                 .map_err(|err_msg| {
                     if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
                         Status::permission_denied(sanitize_error_message(msg.trim()))
-                    } else if let Some(msg) = err_msg.strip_prefix("RESOURCE_EXHAUSTED:") {
-                        Status::resource_exhausted(sanitize_error_message(msg.trim()))
+                    } else if let Some(status) = resource_error(&err_msg) {
+                        status
                     } else if err_msg.contains("VARIANT column") {
                         Status::invalid_argument(sanitize_error_message(&err_msg))
                     } else if err_msg.contains("INTERRUPT") || err_msg.contains("Interrupted") {
@@ -3336,8 +3337,28 @@ pub fn is_catalog_missing_error(msg: &str) -> bool {
         && (msg.contains("does not exist") || msg.contains("not found"))
 }
 
+fn query_spool_limit(budget: usize) -> usize {
+    const MIB: usize = 1024 * 1024;
+    if budget < 16 * MIB {
+        budget
+    } else {
+        (budget / 4).clamp(4 * MIB, 64 * MIB)
+    }
+}
+
+pub(crate) fn resource_error(msg: &str) -> Option<Status> {
+    if msg.contains("Out of Memory Error") {
+        return Some(Status::resource_exhausted("DuckDB memory limit exceeded"));
+    }
+    msg.strip_prefix("RESOURCE_EXHAUSTED:")
+        .map(|rest| Status::resource_exhausted(sanitize_error_message(rest.trim())))
+}
+
 fn map_duckdb_err(err: duckdb::Error, deadline: Option<Instant>) -> Status {
     let msg = err.to_string();
+    if let Some(status) = resource_error(&msg) {
+        return status;
+    }
     if msg.contains("INTERRUPT") || msg.contains("Interrupted") {
         if deadline.map(|dl| Instant::now() >= dl).unwrap_or(false) {
             return Status::from(FlightSqlError::DeadlineExceeded(
@@ -3350,6 +3371,9 @@ fn map_duckdb_err(err: duckdb::Error, deadline: Option<Instant>) -> Status {
 }
 
 fn map_raw_duckdb_err(msg: String, deadline: Option<Instant>) -> Status {
+    if let Some(status) = resource_error(&msg) {
+        return status;
+    }
     if msg.contains("INTERRUPT") || msg.contains("Interrupted") {
         if deadline.map(|dl| Instant::now() >= dl).unwrap_or(false) {
             return Status::from(FlightSqlError::DeadlineExceeded(
@@ -3360,9 +3384,6 @@ fn map_raw_duckdb_err(msg: String, deadline: Option<Instant>) -> Status {
     }
     if let Some(rest) = msg.strip_prefix("PERMISSION_DENIED:") {
         return Status::permission_denied(sanitize_error_message(rest.trim()));
-    }
-    if let Some(rest) = msg.strip_prefix("RESOURCE_EXHAUSTED:") {
-        return Status::resource_exhausted(sanitize_error_message(rest.trim()));
     }
     if let Some(rest) = msg.strip_prefix("INVALID_ARGUMENT:") {
         return Status::invalid_argument(sanitize_error_message(rest.trim()));
@@ -3398,6 +3419,23 @@ pub fn parse_grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Option<Dur
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spool_fairness_and_native_oom_status() {
+        const M: usize = 1024 * 1024;
+        for (budget, expected) in [(1, 1), (16, 4), (64, 16), (256, 64), (512, 64)] {
+            assert_eq!(super::query_spool_limit(budget * M), expected * M);
+        }
+        let engine = crate::engine::Engine::open(Default::default()).unwrap();
+        let raw = engine.open_raw_connection().unwrap();
+        raw.exec_ignore("SET memory_limit='1MB'").unwrap();
+        let native = raw
+            .exec_ignore("SELECT list(i) FROM range(1000000) t(i)")
+            .unwrap_err();
+        assert!(native.contains("Out of Memory Error"), "{native}");
+        let err = super::map_raw_duckdb_err(native, None);
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    }
+
     use super::*;
     use crate::engine::EngineConfig;
     use futures::StreamExt;

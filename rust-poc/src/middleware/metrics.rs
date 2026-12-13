@@ -181,6 +181,8 @@ impl ServerMetrics {
 
 #[derive(Clone)]
 pub struct MetricsState {
+    pub execution_budget: Option<Arc<crate::engine::spool::MemoryBudget>>,
+    execution_bytes: Gauge,
     pub registry: Arc<std::sync::Mutex<Registry>>,
     pub metrics: ServerMetrics,
 }
@@ -189,7 +191,15 @@ impl MetricsState {
     pub fn new() -> Self {
         let mut registry = Registry::default();
         let metrics = ServerMetrics::new(&mut registry);
+        let execution_bytes = Gauge::default();
+        registry.register(
+            "flight_sql_execution_bytes",
+            "Current execution memory reservations in bytes",
+            execution_bytes.clone(),
+        );
         Self {
+            execution_budget: None,
+            execution_bytes,
             registry: Arc::new(std::sync::Mutex::new(registry)),
             metrics,
         }
@@ -197,6 +207,9 @@ impl MetricsState {
 
     pub fn encode(&self) -> String {
         let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(budget) = &self.execution_budget {
+            self.execution_bytes.set(budget.used_bytes() as i64);
+        }
         let mut buf = String::new();
         let _ = prometheus_client::encoding::text::encode(&mut buf, &registry);
         buf

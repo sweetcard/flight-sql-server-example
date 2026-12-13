@@ -53,7 +53,7 @@ const DEFAULT_PARAM_UPLOAD_TIMEOUT_SECS: u64 = 60;
 /// Maximum idle gap (seconds) between inbound FlightData frames during parameter upload (R3-P1-01).
 const PARAM_UPLOAD_IDLE_TIMEOUT_SECS: u64 = 15;
 /// Maximum total weighted memory for inbound bound parameter batches on a single RPC (FA-P1-04).
-const MAX_PARAM_BATCH_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PARAM_BATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of parameter batches per DoPut RPC (FA-P1-04).
 const MAX_PARAM_BATCHES: usize = 1_024;
 /// Maximum total parameter rows per DoPut RPC (FA-P1-04).
@@ -1471,6 +1471,16 @@ async fn ensure_prepared_entry_coalesced(
 
 // ---- Statement (Ad-Hoc Query & Update) ----
 
+fn validate_inline_sql(sql: &str) -> Result<(), Status> {
+    use crate::flight::ticket::MAX_INLINE_SQL_BYTES;
+    if sql.len() > MAX_INLINE_SQL_BYTES {
+        return Err(Status::invalid_argument(format!(
+            "SQL exceeds {MAX_INLINE_SQL_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn get_flight_info_statement(
     executor: &Executor,
     txns: &TransactionManager,
@@ -1479,6 +1489,7 @@ pub async fn get_flight_info_statement(
     query: CommandStatementQuery,
     request: Request<FlightDescriptor>,
 ) -> Result<Response<FlightInfo>, Status> {
+    validate_inline_sql(&query.query)?;
     let (sub, role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
     let txn_id = query.transaction_id.as_ref().map(|b| b.to_vec());
@@ -1564,6 +1575,7 @@ pub async fn do_get_statement(
         .map_err(Status::from)?
         .ok_or_else(|| Status::invalid_argument("Statement ticket missing SQL payload"))?;
 
+    validate_inline_sql(&sql)?;
     // FA-P2-10: Validate transaction liveness BEFORE consuming any spooled result or executing!
     let target = resolve_target(txns, payload.txn_id.as_deref(), &req_sub, &req_role)?;
 
@@ -1648,6 +1660,7 @@ async fn do_put_statement_update_inner(
     role: &str,
     client_timeout: Option<Duration>,
 ) -> Result<i64, Status> {
+    validate_inline_sql(&ticket.query)?;
     let txn_id = ticket.transaction_id.as_ref().map(|b| b.to_vec());
     let target = resolve_target(txns, txn_id.as_deref(), sub, role)?;
 
@@ -1666,6 +1679,7 @@ pub async fn do_action_create_prepared_statement(
     query: ActionCreatePreparedStatementRequest,
     request: Request<Action>,
 ) -> Result<ActionCreatePreparedStatementResult, Status> {
+    validate_inline_sql(&query.query)?;
     // FA-P1-05: Atomically reserve BOTH a prepared-statement slot AND SQL metadata bytes
     // BEFORE running async `prepare_statement`! Refunded automatically on error or cancel.
     let slot_guard = prepared_store.try_reserve_slot()?;
@@ -2569,6 +2583,52 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::PermissionDenied);
+        }
+
+        // Invalid SQL would reach the parser if the size check were not first.
+        let huge = "!".repeat(crate::flight::ticket::MAX_INLINE_SQL_BYTES + 1);
+        let info = get_flight_info_statement(
+            &executor,
+            &txns,
+            &write_execs,
+            &signer,
+            CommandStatementQuery {
+                query: huge.clone(),
+                transaction_id: None,
+            },
+            Request::new(FlightDescriptor::default()),
+        )
+        .await
+        .unwrap_err();
+        let prepare = do_action_create_prepared_statement(
+            &executor,
+            &txns,
+            &prepared_store,
+            &signer,
+            ActionCreatePreparedStatementRequest {
+                query: huge.clone(),
+                transaction_id: None,
+            },
+            Request::new(Action::default()),
+        )
+        .await
+        .unwrap_err();
+        let update = do_put_statement_update_inner(
+            &executor,
+            &txns,
+            CommandStatementUpdate {
+                query: huge,
+                transaction_id: None,
+            },
+            "u1",
+            "user",
+            None,
+        )
+        .await
+        .unwrap_err();
+        for err in [info, prepare, update] {
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert!(err.message().contains("524288"));
         }
 
         // ZERO binder entry, ZERO probe, ZERO spool, ZERO stream, ZERO update starts across ALL 4 Flight entries!
@@ -6037,9 +6097,9 @@ mod tests {
 
         // --- Part A: §2.2 ParamLogicalTypeGuard net-zero native handle check (RW & RO) ---
         let sql_ok = "SELECT CAST(? AS STRUCT(\"a\" INTEGER)) IS NULL AS ok";
-        let big_field = "a".repeat(220_000);
+        let big_field = "a".repeat(55_000);
         let sql_budget = format!(
-            "SELECT CAST(? AS STRUCT(\"{big_field}\" INTEGER)) IS NULL AS ok"
+            "SELECT CAST(? AS STRUCT(\"a{big_field}\" INTEGER, \"b{big_field}\" INTEGER, \"c{big_field}\" INTEGER, \"d{big_field}\" INTEGER)) IS NULL AS ok"
         );
         let deep_type = format!("INTEGER{}", "[]".repeat(34));
         let sql_depth = format!("SELECT CAST(? AS {deep_type}) IS NULL AS ok");
@@ -6391,12 +6451,15 @@ mod tests {
         use futures::TryStreamExt;
         use prost::Message as ProstMessage;
 
-        let wide_col = "z".repeat(135_000);
+        // Keep the original 135 kB total width within the per-name RPC limit.
+        let wide_col = "z".repeat(45_000);
+        let columns =
+            format!(r#""{wide_col}", 0::TINYINT AS "b{wide_col}", 0::TINYINT AS "c{wide_col}""#);
         let rw_sql = format!(
-            "SELECT CAST(nextval('s_r12_bp') % 2 AS TINYINT) AS \"{wide_col}\" FROM range(32768)"
+            "SELECT CAST(nextval('s_r12_bp') % 2 AS TINYINT) AS {columns} FROM range(32768)"
         );
         let ro_sql = format!(
-            "SELECT CAST(i % 2 AS TINYINT) AS \"{wide_col}\" FROM range(32768) t(i)"
+            "SELECT CAST(i % 2 AS TINYINT) AS {columns} FROM range(32768) t(i)"
         );
 
         // 1. Direct executor stream backpressure + pointer identity + shared-reservation lifetime (RW & RO)
@@ -6458,7 +6521,7 @@ mod tests {
                 assert_eq!(
                     b.schema().field(0).name().as_ptr(),
                     header_ptr,
-                    "{label}: batch {idx} duplicated 135,000-byte column name String!"
+                    "{label}: batch {idx} duplicated wide column name String!"
                 );
                 assert_eq!(b.schema().field(0).name(), &wide_col);
             }
@@ -6621,7 +6684,7 @@ mod tests {
             let spool = ResultSpool::with_budget(8, 1024 * 1024, 60, engine.memory_budget.clone());
 
             // 3a. 0-row wide-schema spool still accounts 1x shared schema bytes inside ResultSpool!
-            let zero_sql = format!("SELECT CAST(1 AS TINYINT) AS \"{wide_col}\" WHERE 1 = 0");
+            let zero_sql = format!("SELECT CAST(1 AS TINYINT) AS {columns} WHERE 1 = 0");
             let cls0 = classify_sql(&zero_sql);
             let (s0, b0, r0) = executor
                 .execute_collect_batches(&zero_sql, ConnTarget::Pooled, &[], &cls0, None, Some(1024 * 1024))
@@ -6635,9 +6698,34 @@ mod tests {
                 spool.total_bytes() >= 135_161 && engine.memory_budget.used_bytes() >= 135_161,
                 "0-row spooled wide schema must keep shared reservation alive in ResultSpool"
             );
+            assert_eq!(
+                spool.total_bytes(),
+                engine.memory_budget.used_bytes(),
+                "0-row spool byte accounting must match MemoryBudget exactly"
+            );
             let taken0 = spool.take_authorized(b"k0", "admin", "admin").unwrap();
             assert_eq!(spool.total_bytes(), 0);
             drop(taken0);
+            assert_eq!(engine.memory_budget.used_bytes(), 0);
+
+            // 3a-neg. Sub-schema max_bytes cap rejects 0-row wide schema immediately and refunds to 0!
+            let cap_err = executor
+                .execute_collect_batches(
+                    &zero_sql,
+                    ConnTarget::Pooled,
+                    &[],
+                    &cls0,
+                    None,
+                    Some(100_000),
+                )
+                .await
+                .err()
+                .expect("expected RESOURCE_EXHAUSTED for sub-schema cap");
+            assert_eq!(cap_err.code(), tonic::Code::ResourceExhausted);
+            let cap_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < cap_dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert_eq!(engine.memory_budget.used_bytes(), 0);
 
             // 3b. Multi-batch wide-schema spool deduplicates shared schema (1x, not 16x!) & refunds to 0!
@@ -6654,12 +6742,15 @@ mod tests {
                 .insert_reserved(b"k1".to_vec(), s1, b1, r1, "admin".into(), "admin".into())
                 .unwrap();
             let spooled_used = engine.memory_budget.used_bytes();
+            assert_eq!(
+                spool.total_bytes(),
+                spooled_used,
+                "Multi-batch spool byte accounting must match MemoryBudget exactly"
+            );
             assert!(
                 spool.total_bytes() >= 135_161 + 16 * 2048
-                    && spool.total_bytes() < 350_000
-                    && spooled_used >= 135_161 + 16 * 2048
-                    && spooled_used < 350_000,
-                "Multi-batch spool must charge shared schema once (spool={}, budget={spooled_used})",
+                    && spool.total_bytes() < 350_000,
+                "Multi-batch spool must charge shared schema once (spool={})",
                 spool.total_bytes()
             );
             let taken1 = spool.take_authorized(b"k1", "admin", "admin").unwrap();
@@ -6667,5 +6758,16 @@ mod tests {
             drop(taken1);
             assert_eq!(engine.memory_budget.used_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn inline_sql_limit_counts_utf8_bytes() {
+        let limit = crate::flight::ticket::MAX_INLINE_SQL_BYTES;
+        let sql = "x".repeat(limit);
+        validate_inline_sql(&sql).unwrap();
+        assert_eq!(
+            validate_inline_sql(&(sql + "中")).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }

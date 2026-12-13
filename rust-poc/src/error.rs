@@ -57,7 +57,10 @@ impl From<FlightSqlError> for Status {
         let sanitized = crate::config::sanitize_error_message(&err.to_string());
         let msg = truncate_error_message(&sanitized);
         match err {
-            FlightSqlError::DuckDb(_) => Status::internal(msg),
+            FlightSqlError::DuckDb(ref e) => {
+                crate::engine::executor::resource_error(&e.to_string())
+                    .unwrap_or_else(|| Status::internal(msg))
+            }
             FlightSqlError::Arrow(_) => Status::internal(msg),
             FlightSqlError::InvalidArgument(_) => Status::invalid_argument(msg),
             FlightSqlError::PermissionDenied(_) => Status::permission_denied(msg),

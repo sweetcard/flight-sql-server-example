@@ -376,7 +376,7 @@ pub async fn do_get_tables(
 
                     // Enumerate matching tables INSIDE the exact same frozen read-only snapshot!
                     let list_stmt = RawPreparedStmt::prepare(&raw, &sql)
-                        .map_err(|e| Status::internal(sanitize_error_message(&e)))?;
+                        .map_err(|e| crate::engine::executor::resource_error(&e).unwrap_or_else(|| Status::internal(sanitize_error_message(&e))))?;
                     let mut list_stream = list_stmt
                         .bind_and_execute_streaming_checked(&params, Some(&memory_budget), || {
                             cancel_ctx.check_abort(deadline).map_err(|st| {
@@ -392,6 +392,8 @@ pub async fn do_get_tables(
                                 Status::deadline_exceeded("GetTables exceeded metadata timeout")
                             } else if e == "INTERRUPT_CANCELLED" {
                                 Status::cancelled("GetTables interrupted")
+                            } else if let Some(status) = crate::engine::executor::resource_error(&e) {
+                                status
                             } else {
                                 Status::internal(sanitize_error_message(&e))
                             }
@@ -406,6 +408,8 @@ pub async fn do_get_tables(
                                 } else {
                                     Status::cancelled("GetTables interrupted")
                                 }
+                            } else if let Some(status) = crate::engine::executor::resource_error(&e) {
+                                status
                             } else {
                                 Status::internal(sanitize_error_message(&e))
                             }
@@ -434,17 +438,17 @@ pub async fn do_get_tables(
                         for row_idx in 0..batch.num_rows() {
                             cancel_ctx.check_abort(deadline)?;
                             let cat = if c_arr.is_null(row_idx) {
-                                String::new()
+                                ""
                             } else {
-                                c_arr.value(row_idx).to_string()
+                                c_arr.value(row_idx)
                             };
                             let sch = if s_arr.is_null(row_idx) {
-                                String::new()
+                                ""
                             } else {
-                                s_arr.value(row_idx).to_string()
+                                s_arr.value(row_idx)
                             };
-                            let tbl = t_arr.value(row_idx).to_string();
-                            let ttype = tt_arr.value(row_idx).to_string();
+                            let tbl = t_arr.value(row_idx);
+                            let ttype = tt_arr.value(row_idx);
                             let row_bytes = cat
                                 .len()
                                 .saturating_add(sch.len())
@@ -454,7 +458,7 @@ pub async fn do_get_tables(
                             work_res
                                 .reserve_more(row_bytes)
                                 .map_err(Status::resource_exhausted)?;
-                            table_rows.push((cat, sch, tbl, ttype));
+                            table_rows.push((cat.to_owned(), sch.to_owned(), tbl.to_owned(), ttype.to_owned()));
                         }
                     }
                     drop(list_stream);
@@ -477,10 +481,11 @@ pub async fn do_get_tables(
                             ) {
                                 Ok((s, res)) => (s, res),
                                 Err(e) => {
-                                    if e.contains("RESOURCE_EXHAUSTED") {
-                                        return Err(Status::resource_exhausted(
-                                            sanitize_error_message(&e),
-                                        ));
+                                    if e.starts_with("INVALID_ARGUMENT:") {
+                                        return Err(Status::invalid_argument(sanitize_error_message(&e)));
+                                    }
+                                    if let Some(status) = crate::engine::executor::resource_error(&e) {
+                                        return Err(status);
                                     }
                                     if e.contains("INTERRUPT") || e.contains("Interrupted") {
                                         if cancel_ctx

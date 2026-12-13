@@ -136,7 +136,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Observability + Health (starts with ready = false!)
-    let metrics_state = MetricsState::new();
+    let mut metrics_state = MetricsState::new();
+    metrics_state.execution_budget = Some(engine.memory_budget.clone());
     let health_state = HealthState::with_metrics(metrics_state.clone());
     metrics_state
         .metrics
@@ -286,7 +287,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.copy_timeout
     );
 
-    let flight_svc = FlightServiceServer::new(service);
+    // Leave room for protobuf descriptors and IPC headers around a 64 MiB batch.
+    // The RPC layer applies its independent 512 KiB limit to SQL text.
+    let max_message = flight::statement::MAX_PARAM_BATCH_BYTES + 1024 * 1024;
+    let flight_svc = FlightServiceServer::new(service)
+        .max_decoding_message_size(max_message)
+        .max_encoding_message_size(max_message);
     let auth_layer = AuthLayer {
         config: auth_config,
         throttle: Arc::new(AuthThrottle::new()),
@@ -295,6 +301,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let metrics_layer = MetricsLayer::new(metrics_state.metrics.clone());
 
     let mut builder = Server::builder()
+        .max_concurrent_streams(64)
+        .initial_stream_window_size(1024 * 1024)
+        .initial_connection_window_size(8 * 1024 * 1024)
         .http2_keepalive_interval(Some(Duration::from_secs(15)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
         .tcp_keepalive(Some(Duration::from_secs(30)));

@@ -136,8 +136,8 @@ pub struct ServerConfig {
     #[arg(long, env = "CRITICAL_VIEWS", default_value = "")]
     pub critical_views: String,
 
-    /// Global in-flight parameter + output memory budget in bytes (default 256 MiB).
-    #[arg(long, env = "MAX_EXEC_MEMORY_BYTES", default_value = "268435456")]
+    /// In-flight parameter and output budget in bytes. MB and MiB suffixes denote 1024² bytes.
+    #[arg(long, env = "MAX_EXEC_MEMORY_BYTES", default_value = "268435456", value_parser = parse_execution_bytes)]
     pub max_exec_memory_bytes: usize,
 
     /// JWT token TTL in seconds (default 86400s / 24h; must exceed JDBC/Druid phyTimeoutMillis, e.g. 4h).
@@ -2552,6 +2552,9 @@ impl ServerConfig {
 
         match self.effective_run_mode_enum() {
             Ok(RunMode::MultiInstance) => {
+                if self.duckdb_memory_limit.trim().is_empty() {
+                    tracing::warn!("DUCKDB_MEMORY_LIMIT is unset in multi-instance mode. Set it explicitly to leave headroom for Arrow, RPC and spill buffers.");
+                }
                 if self.catalog_mysql_url.trim().is_empty() {
                     errors.push(
                         "CATALOG_MYSQL_URL is required when RUN_MODE is multi-instance".to_string(),
@@ -3430,4 +3433,26 @@ mod tests {
         scfg.secret_key = "k".repeat(16);
         assert!(scfg.validate().is_ok());
     }
+}
+
+fn parse_execution_bytes(input: &str) -> Result<usize, String> {
+    let (digits, scale) = match input
+        .strip_suffix("MiB")
+        .or_else(|| input.strip_suffix("MB"))
+    {
+        Some(n) => (n, 1024 * 1024),
+        None => (input, 1),
+    };
+    digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .ok_or_else(|| "Expected execution budget in bytes, MB or MiB".to_string())
+}
+
+#[test]
+fn execution_budget_units() {
+    assert_eq!(parse_execution_bytes("256MB").unwrap(), 268435456);
+    assert_eq!(parse_execution_bytes("268435456").unwrap(), 268435456);
+    assert!(parse_execution_bytes(&format!("{}MB", usize::MAX)).is_err());
 }

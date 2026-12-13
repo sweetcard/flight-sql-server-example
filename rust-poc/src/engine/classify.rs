@@ -84,19 +84,16 @@ fn classify_single_statement(stmt: &str) -> (StatementKind, bool, bool) {
             }
         }
 
-        // Writable CTEs (e.g. `WITH cte AS (...) INSERT/UPDATE/DELETE/MERGE ...`) MUST be classified as Dml!
-        "WITH" => {
-            if contains_top_level_keyword(stmt, "INSERT")
-                || contains_top_level_keyword(stmt, "UPDATE")
-                || contains_top_level_keyword(stmt, "DELETE")
-                || contains_top_level_keyword(stmt, "MERGE")
-                || contains_top_level_keyword(stmt, "COPY")
-            {
-                StatementKind::Dml
-            } else {
-                StatementKind::Query
+        "WITH" => scan_keywords(stmt, |word, top, body| {
+            if !top && !body {
+                return None;
             }
-        }
+            match word.to_ascii_uppercase().as_str() {
+                "COPY" => Some(StatementKind::CopyTo),
+                "INSERT" | "UPDATE" | "DELETE" | "MERGE" => Some(StatementKind::Dml),
+                _ => None,
+            }
+        }).unwrap_or(StatementKind::Query),
 
         "PRAGMA" => {
             if SAFE_READONLY_PRAGMAS.contains(&t1) && !stmt.contains('=') {
@@ -581,6 +578,14 @@ pub fn leading_keywords(sql: &str, max_tokens: usize) -> Vec<String> {
 
 /// Check if an uppercase keyword appears at top level (outside quotes, comments, and parentheses).
 fn contains_top_level_keyword(sql: &str, kw: &str) -> bool {
+    scan_keywords(sql, |word, top, _| (top && word.eq_ignore_ascii_case(kw)).then_some(())).is_some()
+}
+
+/// Report the top-level and CTE body positions of each unquoted word.
+fn scan_keywords<T>(sql: &str, mut visit: impl FnMut(&str, bool, bool) -> Option<T>) -> Option<T> {
+    #[derive(Clone, Copy)]
+    enum Cte { Other, As, Not, Materialized, Body }
+    let mut cte = Cte::Other;
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -611,6 +616,7 @@ fn contains_top_level_keyword(sql: &str, kw: &str) -> bool {
                 }
             }
             b'\'' => {
+                cte = Cte::Other;
                 i += 1;
                 while i < len {
                     if bytes[i] == b'\'' {
@@ -626,6 +632,7 @@ fn contains_top_level_keyword(sql: &str, kw: &str) -> bool {
                 }
             }
             b'"' => {
+                cte = Cte::Other;
                 i += 1;
                 while i < len {
                     if bytes[i] == b'"' {
@@ -640,11 +647,26 @@ fn contains_top_level_keyword(sql: &str, kw: &str) -> bool {
                     }
                 }
             }
+            b'$' => {
+                cte = Cte::Other;
+                if let Some(end) = parse_dollar_tag(bytes, i) {
+                    let tag = &sql[i..=end];
+                    i = end + 1;
+                    i += sql[i..].find(tag).map_or(len - i, |pos| pos + tag.len());
+                } else {
+                    i += 1;
+                }
+            }
             b'(' => {
+                cte = match cte {
+                    Cte::As | Cte::Materialized | Cte::Body => Cte::Body,
+                    _ => Cte::Other,
+                };
                 paren_depth += 1;
                 i += 1;
             }
             b')' => {
+                cte = Cte::Other;
                 paren_depth = paren_depth.saturating_sub(1);
                 i += 1;
             }
@@ -653,14 +675,25 @@ fn contains_top_level_keyword(sql: &str, kw: &str) -> bool {
                 while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                if paren_depth == 0 && sql[start..i].eq_ignore_ascii_case(kw) {
-                    return true;
+                let word = &sql[start..i];
+                if let Some(result) = visit(word, paren_depth == 0, matches!(cte, Cte::Body)) {
+                    return Some(result);
                 }
+                cte = match cte {
+                    _ if word.eq_ignore_ascii_case("AS") => Cte::As,
+                    Cte::As if word.eq_ignore_ascii_case("NOT") => Cte::Not,
+                    Cte::As | Cte::Not if word.eq_ignore_ascii_case("MATERIALIZED") => Cte::Materialized,
+                    _ => Cte::Other,
+                };
             }
-            _ => i += 1,
+            b if b.is_ascii_whitespace() => i += 1,
+            _ => {
+                cte = Cte::Other;
+                i += 1;
+            }
         }
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -782,5 +815,30 @@ mod tests {
         let tbl_ddl = classify_sql("CREATE TABLE t1 (x INT)");
         assert!(check_policy(&tbl_ddl, false, RunMode::MultiInstance, "admin", true, false).is_err());
         assert!(check_policy(&tbl_ddl, false, RunMode::SingleNode, "admin", true, false).is_ok());
+    }
+}
+
+#[test]
+fn wave1_cte_write_classification() {
+    for (kw, kind) in [
+        ("COPY", StatementKind::CopyTo),
+        ("INSERT", StatementKind::Dml),
+        ("UPDATE", StatementKind::Dml),
+        ("DELETE", StatementKind::Dml),
+        ("MERGE", StatementKind::Dml),
+    ] {
+        for hint in ["", "MATERIALIZED", "NOT MATERIALIZED"] {
+            let sql = format!("WITH a AS (SELECT 1), b AS {hint} (/* comment */ (({kw} t))) SELECT 1");
+            let cls = classify_sql(&sql);
+            assert_eq!(cls.kind, kind, "{sql}");
+            assert!(cls.is_write);
+        }
+    }
+    for sql in [
+        "WITH a AS (SELECT 'AS (COPY' AS x) SELECT * FROM a",
+        "WITH a AS (SELECT 1 AS \"DELETE\") SELECT $$UPDATE$$ FROM a",
+        "WITH a AS (SELECT 1) SELECT (SELECT 2) FROM a /* COPY */",
+    ] {
+        assert!(!classify_sql(sql).is_write, "{sql}");
     }
 }

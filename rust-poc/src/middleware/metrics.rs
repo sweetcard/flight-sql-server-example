@@ -48,6 +48,7 @@ pub struct ServerMetrics {
 
     pub query_timeouts_total: Counter,
     pub query_gate_rejections_total: Counter,
+    pub binder_prepare_starts: Counter,
     pub spool_bytes: Gauge,
 }
 
@@ -128,6 +129,9 @@ impl ServerMetrics {
         let query_timeouts_total = Counter::default();
         registry.register("flight_sql_query_timeouts", "Queries that hit timeout", query_timeouts_total.clone());
 
+        let binder_prepare_starts = Counter::default();
+        registry.register("flight_sql_binder_prepare_starts", "Restricted statements entering the DuckDB binder", binder_prepare_starts.clone());
+
         let query_gate_rejections_total = Counter::default();
         registry.register("flight_sql_query_gate_rejections", "Queries rejected at concurrency gate", query_gate_rejections_total.clone());
 
@@ -156,6 +160,7 @@ impl ServerMetrics {
             catalog_sync_lag_seconds,
             query_timeouts_total,
             query_gate_rejections_total,
+            binder_prepare_starts,
             spool_bytes,
         }
     }

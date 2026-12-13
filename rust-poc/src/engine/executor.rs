@@ -57,6 +57,7 @@ pub struct TxnConn {
     pub raw: RawConn,
     readonly: bool,
     initial_txid: String,
+    pending_local_ddl: Option<Arc<tokio::sync::Mutex<()>>>,
     pub interrupt_handle: ExecInterruptHandle,
     pub exec_slot: Arc<Mutex<ExecSlot>>,
 }
@@ -69,6 +70,7 @@ impl TxnConn {
             raw,
             readonly: false,
             initial_txid,
+            pending_local_ddl: None,
             interrupt_handle,
         }
     }
@@ -80,11 +82,21 @@ impl TxnConn {
             raw,
             readonly: true,
             initial_txid,
+            pending_local_ddl: None,
             interrupt_handle,
         }
     }
 
     pub fn exec_control_sql(&self, sql: &str) -> Result<(), String> {
+        if sql == "COMMIT" {
+            if let Some(lock) = &self.pending_local_ddl {
+                // EndTransaction runs on a blocking worker. Serialize publication
+                // with autocommit DDL only once our edits are ready to commit.
+                let _ddl_guard = lock.blocking_lock();
+                self.raw.exec_ignore(sql)?;
+                return self.raw.refresh_local_views();
+            }
+        }
         self.raw.exec_ignore(sql)
     }
 
@@ -135,7 +147,7 @@ impl TxnConn {
 /// enabling direct proof of zero binder entry AND zero downstream execution on rejected restricted requests (P0-01).
 #[derive(Debug, Default)]
 pub struct ExecAuditCounters {
-    pub binder_prepare_starts: AtomicU64,
+    pub binder_prepare_starts: prometheus_client::metrics::counter::Counter,
     #[allow(dead_code)]
     pub txn_probe_starts: AtomicU64,
     pub spool_exec_starts: AtomicU64,
@@ -147,7 +159,7 @@ impl ExecAuditCounters {
     #[cfg(test)]
     pub fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
         (
-            self.binder_prepare_starts.load(Ordering::Acquire),
+            self.binder_prepare_starts.get(),
             self.txn_probe_starts.load(Ordering::Acquire),
             self.spool_exec_starts.load(Ordering::Acquire),
             self.stream_exec_starts.load(Ordering::Acquire),
@@ -590,10 +602,13 @@ impl Executor {
             engine,
             query_gate,
             prepare_semaphore: Arc::new(tokio::sync::Semaphore::new(prep_permits)),
+            audit: Arc::new(ExecAuditCounters {
+                binder_prepare_starts: metrics.binder_prepare_starts.clone(),
+                ..Default::default()
+            }),
             metrics,
             coordinator,
             syncer,
-            audit: Arc::new(ExecAuditCounters::default()),
         }
     }
 
@@ -1273,7 +1288,7 @@ impl Executor {
                                         &guard.raw,
                                         &sql_owned,
                                         &cls_clone,
-                                        Some(&audit.binder_prepare_starts),
+                                        Some(audit.binder_prepare_starts.inner()),
                                         &budget_tx,
                                     )?;
                                     verified.introspect_schemas(&budget_tx)
@@ -1326,7 +1341,7 @@ impl Executor {
                                         &raw,
                                         &sql_owned,
                                         &cls_clone,
-                                        Some(&audit.binder_prepare_starts),
+                                        Some(audit.binder_prepare_starts.inner()),
                                         &engine.memory_budget,
                                     )?;
                                     verified.introspect_schemas(&engine.memory_budget)
@@ -1782,7 +1797,7 @@ impl Executor {
                     raw,
                     &sql_owned,
                     &cls_clone,
-                    Some(&audit.binder_prepare_starts),
+                    Some(audit.binder_prepare_starts.inner()),
                     &memory_budget,
                 )
                 .map_err(|err_msg| {
@@ -3001,7 +3016,11 @@ impl Executor {
             cls.kind,
             StatementKind::CatalogDdl | StatementKind::PhysicalTableDdl
         );
-        let ddl_guard = if is_local_ddl {
+        let local_registry = (is_local_ddl && self.engine.config.run_mode == RunMode::SingleNode)
+            .then(|| (self.engine.managed_views.clone(), self.engine.ddl_mutex.clone()));
+        // Never wait for a transaction connection while holding the publication
+        // lock. EndTransaction acquires these locks in the opposite order.
+        let ddl_guard = if is_local_ddl && !in_txn {
             Some(
                 await_with_deadline(
                     deadline,
@@ -3191,6 +3210,11 @@ impl Executor {
                                     return Err(liveness_st);
                                 }
                             }
+                            if exec_res.is_ok() {
+                                if let Some((_, lock)) = &local_registry {
+                                    t.pending_local_ddl = Some(lock.clone());
+                                }
+                            }
                             exec_res
                         }
                         Lease::PooledRaw(raw, _, _) => {
@@ -3240,6 +3264,9 @@ impl Executor {
                                             }
                                         })?;
                                     total_rows = total_rows.saturating_add(affected);
+                                    if local_registry.is_some() {
+                                        raw.refresh_local_views().map_err(Status::internal)?;
+                                    }
                                 }
                             }
                             Ok(total_rows)
@@ -3256,6 +3283,9 @@ impl Executor {
                                 audit.update_exec_starts.fetch_add(1, Ordering::AcqRel);
                                 conn.execute_batch(&sql_owned)
                                     .map_err(|e| map_duckdb_err(e, deadline))?;
+                                if let Some((views, _)) = &local_registry {
+                                    super::refresh_local_views(conn, views).map_err(Status::internal)?;
+                                }
                                 Ok(0)
                             } else {
                                 audit.update_exec_starts.fetch_add(1, Ordering::AcqRel);
@@ -3521,6 +3551,16 @@ mod tests {
         // Pre-bind rejected SQLs: ALL MUST be blocked BEFORE DuckDB's binder (`binder_prepare_starts == 0`)
         // AND with ZERO probe/spool/stream/update starts!
         let prebind_forbidden_sqls = [
+            "WITH x AS (COPY (SELECT 1) TO 'never.parquet') SELECT 1",
+            "WITH x AS MATERIALIZED (INSERT INTO p0_tbl VALUES (2)) SELECT 1",
+            "WITH x AS NOT MATERIALIZED (UPDATE p0_tbl SET x=2) SELECT 1",
+            "WITH x AS (DELETE FROM p0_tbl) SELECT 1",
+            "SHOW ALL TABLES",
+            "SHOW VARIABLES",
+            "SUMMARIZE (SELECT 1)",
+            "DESCRIBE 'v_safe'",
+            "SELECT * FROM t: 'v_safe'",
+            "SELECT * FROM main.'v_safe'",
             "PIVOT (SELECT 'A' AS k, 1 AS v) ON k USING SUM(v)",
             "WITH cte AS (SELECT 1 AS x) INSERT INTO p0_tbl SELECT x FROM cte",
             "SELECT 1; CREATE VIEW smuggled_v AS SELECT 1",
@@ -4346,7 +4386,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            ro_executor.audit.binder_prepare_starts.load(Ordering::Acquire) >= 1,
+            ro_executor.audit.binder_prepare_starts.get() >= 1,
             "R3-P2-02: restricted readonly execution MUST enter the verified readonly binder path!"
         );
         let mut first_rows_ro = 0usize;
@@ -5022,6 +5062,76 @@ mod tests {
             assert_eq!(answer, "49999995000000");
             drop(active);
             assert_eq!(slot.lock().unwrap().epoch, 4);
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave1_standalone {
+    use super::*;
+    use crate::engine::EngineConfig;
+    use crate::flight::transaction::TransactionManager;
+    use crate::middleware::metrics::MetricsState;
+    use futures::StreamExt;
+
+    fn setup(config: EngineConfig) -> Executor {
+        Executor::new(
+            Arc::new(Engine::open(config).unwrap()),
+            Arc::new(QueryGate::new(4, tokio_util::sync::CancellationToken::new())),
+            MetricsState::new().metrics, None, None,
+        )
+    }
+
+    async fn reader(executor: &Executor, name: &str, allowed: bool) {
+        let sql = format!("SELECT * FROM main.{name}");
+        let result = executor.execute_stream(&sql, ConnTarget::Pooled, &[], "user", None).await;
+        if allowed {
+            let (_, mut stream) = result.unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
+            assert!(stream.next().await.is_none());
+        } else {
+            assert_eq!(result.err().expect(&sql).code(), tonic::Code::PermissionDenied);
+        }
+    }
+
+    #[tokio::test]
+    async fn persisted_readonly() {
+        let path = std::env::temp_dir().join(format!("{}.duckdb", uuid::Uuid::new_v4()));
+        duckdb::Connection::open(&path).unwrap()
+            .execute_batch("CREATE VIEW persisted AS SELECT 42; CREATE TABLE hidden (i INT)").unwrap();
+        let executor = setup(EngineConfig {
+            database_filename: path.to_string_lossy().into_owned(),
+            readonly: true,
+            ..Default::default()
+        });
+        reader(&executor, "persisted", true).await;
+        reader(&executor, "hidden", false).await;
+        drop(executor);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_ddl_and_transaction_visibility() {
+        let executor = setup(EngineConfig {
+            has_admin_password: true,
+            init_sql: "CREATE VIEW original AS SELECT 1".into(),
+            ..Default::default()
+        });
+        reader(&executor, "original", true).await;
+        let txns = TransactionManager::new(60, executor.metrics.clone());
+        for commit in [false, true] {
+            let tid = txns.begin(executor.engine.clone(), "admin", "admin").await.unwrap();
+            let lease = txns.get(&tid, "admin", "admin").unwrap();
+            executor.execute_update("ALTER VIEW original RENAME TO renamed", ConnTarget::Txn(lease), &[], "admin", None).await.unwrap();
+            reader(&executor, "original", true).await;
+            reader(&executor, "renamed", false).await;
+            txns.end(&tid, commit, "admin", "admin").await.unwrap();
+            reader(&executor, "original", !commit).await;
+            reader(&executor, "renamed", commit).await;
+        }
+        for sql in ["CREATE OR REPLACE VIEW ReNamed AS SELECT 2", "DROP VIEW renamed"] {
+            executor.execute_update(sql, ConnTarget::Pooled, &[], "admin", None).await.unwrap();
+            reader(&executor, "renamed", sql.starts_with("CREATE")).await;
         }
     }
 }

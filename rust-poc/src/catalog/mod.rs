@@ -242,10 +242,11 @@ pub fn canonical_view_key(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// Keep only the identity of definitions actually installed by the catalog writer.
-/// A same-name replacement in another catalog or outside replay is not a grant.
+/// Only a matching catalog and exact installed definition grant access.
+type ViewIdentities = HashMap<String, (String, [u8; 32])>;
+
 #[derive(Clone, Default)]
-pub struct ManagedViews(Arc<DashMap<String, (String, [u8; 32])>>);
+pub struct ManagedViews(Arc<std::sync::RwLock<ViewIdentities>>);
 
 impl ManagedViews {
     pub fn refresh(&self, conn: &duckdb::Connection, name: &str) -> Result<(), String> {
@@ -260,21 +261,36 @@ impl ManagedViews {
                AND translate(view_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')=?",
             [canonical_view_key(name)], |r| Ok((r.get(0)?, r.get(1)?))
         ).map_err(|_| "Cannot verify installed main view definition".to_string())?;
-        self.0.insert(canonical_view_key(name), (db, Sha256::digest(sql.as_bytes()).into()));
+        self.0.write().map_err(|_| "View registry unavailable")?
+            .insert(canonical_view_key(name), (db, Sha256::digest(sql.as_bytes()).into()));
+        Ok(())
+    }
+
+    /// SingleNode owns just the default catalog. Build the replacement off-lock,
+    /// then publish it in one step, including when the last view was dropped.
+    pub(crate) fn replace_local(&self, rows: impl IntoIterator<Item = (String, String, String)>) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        let snapshot = rows.into_iter().map(|(db, name, sql)| {
+            (canonical_view_key(&name), (db, Sha256::digest(sql.as_bytes()).into()))
+        }).collect();
+        *self.0.write().map_err(|_| "View registry unavailable")? = snapshot;
         Ok(())
     }
 
     pub fn revoke(&self, name: &str) {
-        self.0.remove(&canonical_view_key(name));
+        if let Ok(mut views) = self.0.write() {
+            views.remove(&canonical_view_key(name));
+        }
     }
 
     pub fn matches(&self, db: &str, name: &str, sql: &str) -> bool {
         use sha2::{Digest, Sha256};
-        self.0.get(&canonical_view_key(name))
-            .is_some_and(|hash| hash.value().0 == db && hash.value().1.as_slice() == &Sha256::digest(sql.as_bytes())[..])
+        let key = canonical_view_key(name);
+        let digest = Sha256::digest(sql.as_bytes());
+        self.0.read().is_ok_and(|views| views.get(&key)
+            .is_some_and(|(catalog, hash)| catalog == db && hash[..] == digest[..]))
     }
 }
-
 
 /// Runtime observability, local confirmation watermarks, and quarantine state for catalog sync.
 pub struct CatalogState {

@@ -182,6 +182,22 @@ impl MysqlCatalogStore {
                 return Err(fail(format!("missing or incompatible index {table}.{index}")));
             }
         }
+        // Compare both watermarks in one statement so concurrent catalog writes
+        // cannot give the allocator and the view table different snapshots.
+        let missing: Option<u64> = conn.query_first(
+            "SELECT COUNT(*) FROM engine_catalog_views WHERE deleted = 0 AND canonical_key IS NULL"
+        ).await.map_err(|e| fail(e.to_string()))?;
+        if missing != Some(0) {
+            return Err(fail("active views with NULL canonical_key".into()));
+        }
+        let watermarks: Option<(i64, i64)> = conn.query_first(
+            "SELECT COALESCE(MAX(rev), 0),
+                    (SELECT COALESCE(MAX(revision), 0) FROM engine_catalog_views)
+             FROM engine_catalog_rev_alloc"
+        ).await.map_err(|e| fail(e.to_string()))?;
+        if !watermarks.is_some_and(|(allocated, required)| allocated >= required) {
+            return Err(fail("engine_catalog_rev_alloc behind view revisions".into()));
+        }
         tracing::info!("verify-only catalog schema verified");
         Ok(())
     }

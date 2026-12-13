@@ -1759,6 +1759,69 @@ fn verify_referenced_views_recursive(
     Ok(())
 }
 
+// DuckDB 2.0.1 always serializes cte_map on QueryNode and alias/sample on
+// TableRef. Other objects (expressions, modifiers, types) also have a "type".
+fn verify_node_kind(map: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let kind = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if kind == "COPY_INFO"
+        || ((map.contains_key("cte_map") || kind.ends_with("_NODE"))
+            && !matches!(kind, "SELECT_NODE" | "SET_OPERATION_NODE" | "RECURSIVE_CTE_NODE" | "CTE_NODE"))
+    {
+        return Err("PERMISSION_DENIED: Unsupported read-only query node".into());
+    }
+    if (map.contains_key("alias") && map.contains_key("sample") || kind == "SHOW_REF")
+        && !matches!(kind, "BASE_TABLE" | "SUBQUERY" | "JOIN" | "TABLE_FUNCTION"
+            | "EXPRESSION_LIST" | "CTE" | "EMPTY" | "PIVOT")
+    {
+        return Err("PERMISSION_DENIED: Unsupported read-only table reference".into());
+    }
+    Ok(())
+}
+
+// Byte offsets cover the entire reference, including prefix aliases and qualifiers.
+// A doubled quote inside an identifier toggles twice, preserving the quoted state.
+fn valid_table_slice(sql: &str, loc: u64, len: u64) -> bool {
+    let (Ok(start), Ok(length)) = (usize::try_from(loc), usize::try_from(len)) else {
+        return false;
+    };
+    let Some(token) = start.checked_add(length).and_then(|end| sql.get(start..end)) else {
+        return false;
+    };
+    let mut quoted = false;
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => quoted = !quoted,
+            b'\'' | b'$' if !quoted => return false,
+            b'-' if !quoted && bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if !quoted && bytes.get(i + 1) == Some(&b'*') => {
+                let mut depth = 1;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    match bytes.get(i..i + 2) {
+                        Some(b"/*") => { depth += 1; i += 2; }
+                        Some(b"*/") => { depth -= 1; i += 2; }
+                        _ => i += 1,
+                    }
+                }
+                if depth != 0 {
+                    return false;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    !token.is_empty() && !quoted
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_ast_value(
     raw: &RawConn,
@@ -1789,6 +1852,7 @@ fn walk_ast_value(
             }
         }
         serde_json::Value::Object(map) => {
+            verify_node_kind(map)?;
             let (source, depth) = if map.get("type").and_then(|v| v.as_str()) == Some("SUBQUERY")
                 || map.get("class").and_then(|v| v.as_str()) == Some("SUBQUERY") {
                 (SourceProvenance::UserSubquery, depth + 1)
@@ -1815,9 +1879,10 @@ fn walk_ast_value(
             if map.get("type").and_then(|v| v.as_str()) == Some("BASE_TABLE") {
                 // 2.0.1 encodes both strings and identifiers as BASE_TABLE. Inspect the
                 // original token before CTE matching, including a literal with a CTE's name.
-                let token = map.get("query_location").and_then(|v| v.as_u64())
-                    .and_then(|i| sql.get(i as usize..)).unwrap_or("");
-                if token.is_empty() || token.starts_with(['\'', '$']) || token.starts_with("E'") || token.starts_with("e'")
+                let valid = map.get("query_location").and_then(|v| v.as_u64())
+                    .zip(map.get("query_location_length").and_then(|v| v.as_u64()))
+                    .is_some_and(|(loc, len)| valid_table_slice(sql, loc, len));
+                if !valid
                     || map.get("table_name").and_then(|v| v.as_str())
                         .is_none_or(|name| name.is_empty() || name.contains(['/', '\\'])) {
                     return Err("PERMISSION_DENIED: Literal table references are forbidden".into());
@@ -2607,7 +2672,7 @@ fn query_i64_pair_raw(
 
 /// Run an internal metadata query on `raw` (in the current frozen transaction) and collect
 /// all VARCHAR columns safely via our Arrow chunk decoder.
-fn query_string_rows_raw(
+pub(super) fn query_string_rows_raw(
     raw: &RawConn,
     sql: &str,
     params: &[DuckValue],
@@ -3190,5 +3255,59 @@ fn wave1_managed_paths_and_source_boundaries() {
         "WITH c AS (SELECT * FROM read_parquet('s3://example/allowed/a')) SELECT * FROM c",
     ] {
         assert!(check(sql).unwrap_err().contains("PERMISSION_DENIED"), "{sql}");
+    }
+}
+
+#[test]
+fn wave1_reject_write_and_show_nodes() {
+    let engine = crate::engine::Engine::open(Default::default()).unwrap();
+    let raw = engine.open_raw_connection().unwrap();
+    let cache = ReadOnlySnapshotCache::new_lazy(engine.memory_budget.clone());
+    for sql in [
+        "WITH x AS (COPY (SELECT 1) TO 'never.parquet') SELECT 1",
+        "WITH x AS MATERIALIZED (INSERT INTO t VALUES (1)) SELECT 1",
+        "WITH x AS (UPDATE t SET i=1) SELECT 1",
+        "WITH x AS (DELETE FROM t) SELECT 1",
+        "SUMMARIZE 'private_data'", "SUMMARIZE (SELECT 1)", "DESCRIBE 'unregistered'",
+        "DESCRIBE", "DESC t", "SHOW private_data", "SHOW ALL TABLES", "SHOW VARIABLES",
+    ] {
+        let err = verify_ast_no_side_effects(&raw, sql, &cache).expect_err(sql);
+        assert!(err.starts_with("PERMISSION_DENIED"), "{sql} {err}");
+    }
+}
+
+#[test]
+fn wave1_table_location() {
+    let engine = crate::engine::Engine::open(Default::default()).unwrap();
+    let conn = engine.open_dedicated_connection().unwrap();
+    conn.execute_batch(r#"CREATE VIEW v AS SELECT 1; CREATE VIEW "a""b'c" AS SELECT 1 AS "d'e""#).unwrap();
+    for name in ["v", "a\"b'c"] {
+        engine.managed_views.refresh(&conn, name).unwrap();
+    }
+    let raw = engine.open_raw_connection().unwrap();
+    let cache = ReadOnlySnapshotCache::new_lazy(engine.memory_budget.clone());
+    assert!(!valid_table_slice("t: $$v$$", 0, 8));
+    assert!(!valid_table_slice("v", u64::MAX, 1));
+    assert!(!valid_table_slice("视图", 0, 1));
+    for sql in ["SELECT * FROM t: 'v'", "SELECT * FROM main.'v'"] {
+        let err = verify_ast_no_side_effects(&raw, sql, &cache).expect_err(sql);
+        assert!(err.contains("Literal table"), "{sql} {err}");
+    }
+    for sql in [r#"SELECT "d'e" FROM main."a""b'c""#, "SELECT * FROM v WHERE 'x'='x'"] {
+        verify_ast_no_side_effects(&raw, sql, &cache).unwrap();
+    }
+}
+
+#[test]
+fn wave1_closed_node_sets() {
+    use serde_json::json;
+    for node in [
+        json!({"type":"NEW_QUERY", "cte_map":{"map":[]}}),
+        json!({"type":"UNKNOWN", "alias":"", "sample":null}),
+        json!({"type":"MERGE_QUERY_NODE"}),
+        json!({"type":"STATEMENT_NODE"}),
+        json!({"type":"COPY_INFO"}),
+    ] {
+        assert!(verify_node_kind(node.as_object().unwrap()).is_err());
     }
 }

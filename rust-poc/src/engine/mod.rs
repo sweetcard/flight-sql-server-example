@@ -91,6 +91,20 @@ impl RawInterruptHandle {
     }
 }
 
+// Shared by pooled DDL, startup, and the raw Flight transaction connection.
+const LOCAL_VIEWS: &str = "SELECT database_name, view_name, sql FROM duckdb_views()
+    WHERE database_name=current_database() AND schema_name='main'
+      AND NOT internal AND NOT temporary";
+
+fn refresh_local_views(conn: &Connection, views: &crate::catalog::ManagedViews) -> Result<(), String> {
+    let snapshot = || {
+        let mut stmt = conn.prepare(LOCAL_VIEWS)?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, duckdb::Error>>()
+    };
+    views.replace_local(snapshot().map_err(|_| "Cannot read local main views")?)
+}
+
 /// RAII wrapper for a raw `libduckdb_sys::duckdb_connection` with safe interrupt coordination.
 pub struct RawConn {
     exec_slot: Arc<std::sync::Mutex<pool::ExecSlot>>,
@@ -111,6 +125,17 @@ impl RawConn {
             managed_views: Default::default(),
             interrupt_cell: Arc::new(std::sync::Mutex::new(Some(ptr as usize))),
         }
+    }
+
+    fn refresh_local_views(&self) -> Result<(), String> {
+        let rows = readonly_exec::query_string_rows_raw(self, LOCAL_VIEWS, &[])?;
+        let snapshot = rows.into_iter().map(|mut row| match row.as_mut_slice() {
+            [Some(db), Some(name), Some(sql)] => Ok((
+                std::mem::take(db), std::mem::take(name), std::mem::take(sql),
+            )),
+            _ => Err("Invalid local main view definition"),
+        }).collect::<Result<Vec<_>, _>>()?;
+        self.managed_views.replace_local(snapshot)
     }
 
     pub fn as_ptr(&self) -> libduckdb_sys::duckdb_connection {
@@ -520,6 +545,10 @@ impl Engine {
             tracing::info!(prefix_count = dirs.len(), "DuckDB kernel sandbox enabled");
         }
 
+        let managed_views = crate::catalog::ManagedViews::default();
+        if config.run_mode == RunMode::SingleNode {
+            refresh_local_views(&conn, &managed_views)?;
+        }
         drop(conn);
 
         let shared_db = Arc::new(shared_db);
@@ -547,7 +576,7 @@ impl Engine {
         let raw_conn_cap = config.pool_size.max(1);
         Ok(Self {
             shared_db,
-            managed_views: Default::default(),
+            managed_views,
             pool,
             raw_conn_sem: Arc::new(tokio::sync::Semaphore::new(raw_conn_cap)),
             #[cfg(test)]

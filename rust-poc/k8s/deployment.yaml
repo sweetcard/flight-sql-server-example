@@ -17,7 +17,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: flight-sql-server
-          image: flight-sql-server:latest
+          image: flight-sql-server:2.0.1-v2
           ports:
             - containerPort: 31337
               name: grpc
@@ -58,9 +58,8 @@ spec:
               value: "4"
             - name: LOG_LEVEL
               value: "info"
-          args:
-            - "-D"
-            - "/data/TPC-H-small.duckdb"
+            - name: DATABASE_FILENAME
+              value: ""
           livenessProbe:
             httpGet:
               path: /healthz

@@ -5,8 +5,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arrow::array::{Array, Int64Array, RecordBatch, StringArray, StructArray};
-use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use arrow::array::{Array, Int64Array, RecordBatch, RecordBatchOptions, StringArray, StructArray};
+use arrow::ffi::{from_ffi_and_data_type, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_schema::{DataType, Field, Schema};
 use duckdb::types::{TimeUnit as DuckTimeUnit, Value as DuckValue};
 
@@ -1002,13 +1002,15 @@ impl ReadOnlySnapshotCache {
 }
 
 /// Streaming Arrow `RecordBatch` iterator backed by a `duckdb_result` from
-/// `duckdb_execute_prepared_streaming`. Propagates mid-stream errors explicitly (P0-05).
+/// `duckdb_execute_prepared_streaming`. Propagates mid-stream errors explicitly (P0-05) and
+/// shares ONE pre-imported `Arc<Schema>` + `DataType::Struct(Fields)` across every yielded batch
+/// via `from_ffi_and_data_type` (zero per-batch field-name copies, closes FA-P1-04 R11 §2!).
 pub struct VerifiedArrowStream {
     arrow_options: ArrowOptionsGuard,
     result: DuckDbResultGuard,
     schema: Arc<Schema>,
-    ffi_schema: FFI_ArrowSchema,
-    _schema_res: Option<MemoryReservation>,
+    struct_data_type: DataType,
+    shared_schema_res: Option<Arc<MemoryReservation>>,
     exhausted: bool,
 }
 
@@ -1071,46 +1073,54 @@ impl VerifiedArrowStream {
             logical_types.push(guard);
         }
 
-        let (schema, ffi_schema) = if col_count == 0 {
-            (Arc::new(Schema::empty()), FFI_ArrowSchema::empty())
+        let schema = if col_count == 0 {
+            Arc::new(Schema::empty())
         } else {
             let raw_types: Vec<libduckdb_sys::duckdb_logical_type> =
                 logical_types.iter().map(|g| g.0).collect();
-            let pair = export_logical_types_to_arrow_schema(
+            let (schema, ffi_schema) = export_logical_types_to_arrow_schema(
                 arrow_options.0,
                 &raw_types,
                 &names,
                 memory_budget,
             )?;
+            // Drop C++ `FFI_ArrowSchema` (releasing DuckDB's 2x `owned_column_names` +
+            // `owned_type_names` immediately!) along with temporary `names`/`logical_types`.
+            // Per-batch imports use `from_ffi_and_data_type` with `struct_data_type` below!
+            drop(ffi_schema);
             drop(names);
             drop(logical_types);
-            pair
+            schema
         };
 
-        // Hold exact 3x resident schema bytes for the full stream lifetime until `VerifiedArrowStream`
-        // drops: DuckDB's live `FFI_ArrowSchema` holder retains BOTH `owned_column_names` +
-        // `owned_type_names` (2x), alongside Rust's `Arc<Schema>` `Field::name` strings (1x)!
-        if let Some(ref mut r) = export_res {
-            let stream_resident = if col_count == 0 {
-                0
-            } else {
-                resident_bytes.saturating_mul(3)
-            };
+        // Only 1x resident Rust `Arc<Schema>` remains alive (shared via `Arc` across the stream
+        // header, every yielded `RecordBatch`, queued channel items, and any spool entry!).
+        let shared_schema_res = export_res.map(|mut r| {
+            let stream_resident = if col_count == 0 { 0 } else { resident_bytes };
             r.shrink_to(stream_resident);
-        }
+            Arc::new(r)
+        });
+        let struct_data_type = DataType::Struct(schema.fields().clone());
 
         Ok(Self {
             arrow_options,
             result,
             schema,
-            ffi_schema,
-            _schema_res: export_res,
+            struct_data_type,
+            shared_schema_res,
             exhausted: false,
         })
     }
 
     pub fn schema(&self) -> Arc<Schema> {
         Arc::clone(&self.schema)
+    }
+
+    /// Clone the shared `Arc<MemoryReservation>` covering this stream's single `Arc<Schema>` so
+    /// downstream queues, `InterruptibleBatchStream`, and spools keep it alive until the LAST
+    /// holder drops (without double-charging!).
+    pub fn shared_schema_reservation(&self) -> Option<Arc<MemoryReservation>> {
+        self.shared_schema_res.as_ref().map(Arc::clone)
     }
 }
 
@@ -1154,15 +1164,27 @@ impl Iterator for VerifiedArrowStream {
             return Some(Err(err));
         }
 
-        let array_data = match unsafe { from_ffi(ffi_array, &self.ffi_schema) } {
-            Ok(d) => d,
+        // FA-P1-04 (R11 §2): Import directly with pre-built `DataType::Struct(self.schema.fields().clone())`
+        // (O(1) `Arc` refcount clone, ZERO per-batch `Field`/`String` allocations!) and attach the
+        // exact same `Arc::clone(&self.schema)` to every `RecordBatch`!
+        let array_data =
+            match unsafe { from_ffi_and_data_type(ffi_array, self.struct_data_type.clone()) } {
+                Ok(d) => d,
+                Err(e) => {
+                    self.exhausted = true;
+                    return Some(Err(format!("Failed to import DuckDB Arrow batch: {e}")));
+                }
+            };
+        let struct_array = StructArray::from(array_data);
+        let (_, columns, _) = struct_array.into_parts();
+        let options = RecordBatchOptions::new().with_row_count(Some(size as usize));
+        match RecordBatch::try_new_with_options(Arc::clone(&self.schema), columns, &options) {
+            Ok(batch) => Some(Ok(batch)),
             Err(e) => {
                 self.exhausted = true;
-                return Some(Err(format!("Failed to import DuckDB Arrow batch: {e}")));
+                Some(Err(format!("Failed to construct DuckDB RecordBatch: {e}")))
             }
-        };
-        let struct_array = StructArray::from(array_data);
-        Some(Ok(RecordBatch::from(&struct_array)))
+        }
     }
 }
 

@@ -462,6 +462,7 @@ pub struct InterruptibleBatchStream {
     interrupt_handle: ExecInterruptHandle,
     epoch: u64,
     finished: bool,
+    _shared_schema_res: Option<Arc<MemoryReservation>>,
 }
 
 impl Stream for InterruptibleBatchStream {
@@ -1548,6 +1549,7 @@ impl Executor {
                     rem_timeout,
                 )
                 .await
+                .map(|(schema, _shared_schema_res, stream)| (schema, stream))
             };
 
             match res {
@@ -1634,7 +1636,8 @@ impl Executor {
             e
         })?;
 
-        let (schema_tx, schema_rx) = oneshot::channel::<Result<Arc<Schema>, Status>>();
+        let (schema_tx, schema_rx) =
+            oneshot::channel::<Result<(Arc<Schema>, Option<Arc<MemoryReservation>>), Status>>();
         let (batch_tx, batch_rx) = mpsc::channel::<Result<(RecordBatch, MemoryReservation), Status>>(8);
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let terminal_err: Arc<Mutex<Option<Status>>> = Arc::new(Mutex::new(None));
@@ -1821,8 +1824,9 @@ impl Executor {
                         })?;
 
                     let schema = stream.schema();
+                    let shared_schema_res = stream.shared_schema_reservation();
                     if let Some(tx) = schema_tx.take() {
-                        if tx.send(Ok(schema)).is_err() {
+                        if tx.send(Ok((schema, shared_schema_res.clone()))).is_err() {
                             return Ok(false);
                         }
                     }
@@ -1852,13 +1856,16 @@ impl Executor {
                                     return Ok(false);
                                 }
                                 let batch_bytes = batch.get_array_memory_size().max(64);
-                                let reservation = match memory_budget.try_reserve(batch_bytes) {
+                                let mut reservation = match memory_budget.try_reserve(batch_bytes) {
                                     Ok(r) => r,
                                     Err(msg) => {
                                         publish_err(Status::resource_exhausted(msg));
                                         return Ok(false);
                                     }
                                 };
+                                if let Some(ref s) = shared_schema_res {
+                                    reservation.attach_shared(Arc::clone(s));
+                                }
                                 match rt_handle.block_on(
                                     batch_tx.send_timeout(Ok((batch, reservation)), send_wait),
                                 ) {
@@ -1976,7 +1983,7 @@ impl Executor {
             drop(lease);
         });
 
-        let schema = await_with_deadline(
+        let (schema, shared_schema_res) = await_with_deadline(
             deadline,
             schema_rx,
             "Query timed out before producing result schema",
@@ -1997,6 +2004,7 @@ impl Executor {
             interrupt_handle,
             epoch,
             finished: false,
+            _shared_schema_res: shared_schema_res,
         };
         Ok((schema, Box::pin(stream)))
     }
@@ -2012,6 +2020,7 @@ impl Executor {
     ) -> Result<
         (
             Arc<Schema>,
+            Option<Arc<MemoryReservation>>,
             Pin<Box<dyn Stream<Item = Result<(RecordBatch, MemoryReservation), Status>> + Send>>,
         ),
         Status,
@@ -2029,7 +2038,8 @@ impl Executor {
             e
         })?;
 
-        let (schema_tx, schema_rx) = oneshot::channel::<Result<Arc<Schema>, Status>>();
+        let (schema_tx, schema_rx) =
+            oneshot::channel::<Result<(Arc<Schema>, Option<Arc<MemoryReservation>>), Status>>();
         let (batch_tx, batch_rx) = mpsc::channel::<Result<(RecordBatch, MemoryReservation), Status>>(8);
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let terminal_err: Arc<Mutex<Option<Status>>> = Arc::new(Mutex::new(None));
@@ -2147,36 +2157,44 @@ impl Executor {
 
                 let total_param_rows = count_param_rows(param_batches);
 
-                // Helper closure to send a batch with unified MemoryBudget reservation (FA-P1-04)
-                let send_batch = |batch: RecordBatch| -> bool {
-                    if worker_timed_out.load(Ordering::Acquire) {
-                        publish_err(Status::deadline_exceeded(
-                            "Query execution deadline exceeded",
-                        ));
-                        return false;
-                    }
-                    if worker_cancelled.load(Ordering::Acquire) {
-                        return false;
-                    }
-                    let send_wait = deadline
-                        .map(|dl| dl.saturating_duration_since(Instant::now()))
-                        .unwrap_or(Duration::from_secs(300));
-                    if send_wait.is_zero() {
-                        worker_timed_out.store(true, Ordering::Release);
-                        publish_err(Status::deadline_exceeded("Query streaming deadline exceeded"));
-                        return false;
-                    }
-                    let batch_bytes = batch.get_array_memory_size().max(64);
-                    let reservation = match memory_budget.try_reserve(batch_bytes) {
-                        Ok(r) => r,
-                        Err(msg) => {
-                            publish_err(Status::resource_exhausted(msg));
+                // Helper closure to send a batch with unified MemoryBudget reservation + shared
+                // stream schema guard (FA-P1-04 R11 §2: keeps shared Arc<Schema> accounted through
+                // channel backpressure and spooling until the VERY LAST holder drops!).
+                let send_batch =
+                    |batch: RecordBatch, shared_schema_res: Option<&Arc<MemoryReservation>>| -> bool {
+                        if worker_timed_out.load(Ordering::Acquire) {
+                            publish_err(Status::deadline_exceeded(
+                                "Query execution deadline exceeded",
+                            ));
                             return false;
                         }
-                    };
-                    match rt_handle
-                        .block_on(batch_tx.send_timeout(Ok((batch, reservation)), send_wait))
-                    {
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let send_wait = deadline
+                            .map(|dl| dl.saturating_duration_since(Instant::now()))
+                            .unwrap_or(Duration::from_secs(300));
+                        if send_wait.is_zero() {
+                            worker_timed_out.store(true, Ordering::Release);
+                            publish_err(Status::deadline_exceeded(
+                                "Query streaming deadline exceeded",
+                            ));
+                            return false;
+                        }
+                        let batch_bytes = batch.get_array_memory_size().max(64);
+                        let mut reservation = match memory_budget.try_reserve(batch_bytes) {
+                            Ok(r) => r,
+                            Err(msg) => {
+                                publish_err(Status::resource_exhausted(msg));
+                                return false;
+                            }
+                        };
+                        if let Some(s) = shared_schema_res {
+                            reservation.attach_shared(Arc::clone(s));
+                        }
+                        match rt_handle
+                            .block_on(batch_tx.send_timeout(Ok((batch, reservation)), send_wait))
+                        {
                         Ok(()) => true,
                         Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => {
                             tracing::warn!(
@@ -2215,15 +2233,16 @@ impl Executor {
                                         }
                                     })?;
                                 let schema = stream.schema();
+                                let shared_schema_res = stream.shared_schema_reservation();
                                 if let Some(tx) = schema_tx.take() {
-                                    if tx.send(Ok(schema)).is_err() {
+                                    if tx.send(Ok((schema, shared_schema_res.clone()))).is_err() {
                                         return Ok(false);
                                     }
                                 }
                                 for batch_res in &mut stream {
                                     match batch_res {
                                         Ok(b) => {
-                                            if !send_batch(b) {
+                                            if !send_batch(b, shared_schema_res.as_ref()) {
                                                 return Ok(false);
                                             }
                                         }
@@ -2292,15 +2311,16 @@ impl Executor {
                                         }
                                     })?;
                                 let schema = stream.schema();
+                                let shared_schema_res = stream.shared_schema_reservation();
                                 if let Some(tx) = schema_tx.take() {
-                                    if tx.send(Ok(schema)).is_err() {
+                                    if tx.send(Ok((schema, shared_schema_res.clone()))).is_err() {
                                         return Ok(false);
                                     }
                                 }
                                 for batch_res in &mut stream {
                                     match batch_res {
                                         Ok(b) => {
-                                            if !send_batch(b) {
+                                            if !send_batch(b, shared_schema_res.as_ref()) {
                                                 return Ok(false);
                                             }
                                         }
@@ -2380,8 +2400,9 @@ impl Executor {
                                 }
                             })?;
                             let schema = stream.schema();
+                            let shared_schema_res = stream.shared_schema_reservation();
                             if let Some(tx) = schema_tx.take() {
-                                if tx.send(Ok(schema)).is_err() {
+                                if tx.send(Ok((schema, shared_schema_res.clone()))).is_err() {
                                     return Ok(());
                                 }
                             }
@@ -2389,7 +2410,7 @@ impl Executor {
                             for batch_res in &mut stream {
                                 match batch_res {
                                     Ok(b) => {
-                                        if !send_batch(b) {
+                                        if !send_batch(b, shared_schema_res.as_ref()) {
                                             ok = false;
                                             break;
                                         }
@@ -2466,15 +2487,16 @@ impl Executor {
                                         }
                                     })?;
                                 let schema = stream.schema();
+                                let shared_schema_res = stream.shared_schema_reservation();
                                 if let Some(tx) = schema_tx.take() {
-                                    if tx.send(Ok(schema)).is_err() {
+                                    if tx.send(Ok((schema, shared_schema_res.clone()))).is_err() {
                                         return Ok(false);
                                     }
                                 }
                                 for batch_res in &mut stream {
                                     match batch_res {
                                         Ok(b) => {
-                                            if !send_batch(b) {
+                                            if !send_batch(b, shared_schema_res.as_ref()) {
                                                 return Ok(false);
                                             }
                                         }
@@ -2590,7 +2612,7 @@ impl Executor {
             drop(lease);
         });
 
-        let schema = await_with_deadline(
+        let (schema, shared_schema_res) = await_with_deadline(
             deadline,
             schema_rx,
             "Query timed out before producing result schema",
@@ -2611,8 +2633,9 @@ impl Executor {
             interrupt_handle,
             epoch,
             finished: false,
+            _shared_schema_res: shared_schema_res.clone(),
         };
-        Ok((schema, Box::pin(stream)))
+        Ok((schema, shared_schema_res, Box::pin(stream)))
     }
 
     /// Execute a query and collect all batches (used for unpreparable PIVOT spooling).
@@ -2642,7 +2665,7 @@ impl Executor {
             ConnTarget::Txn(t) => Some(t),
         };
 
-        let (schema, mut stream) = self
+        let (schema, shared_schema_res, mut stream) = self
             .execute_stream_once(
                 sql,
                 txn_arc,
@@ -2654,8 +2677,18 @@ impl Executor {
             .await?;
 
         let mut batches = Vec::new();
-        let mut total_bytes: usize = 0;
         let mut reservation = MemoryReservation::empty(self.engine.memory_budget.clone());
+        if let Some(s) = shared_schema_res {
+            reservation.attach_shared(s);
+        }
+        let mut total_bytes: usize = reservation.total_bytes();
+        if let Some(cap) = max_bytes {
+            if total_bytes > cap {
+                return Err(Status::resource_exhausted(format!(
+                    "Query result exceeded spool memory limit ({cap} bytes)"
+                )));
+            }
+        }
         while let Some(item) = stream.next().await {
             let (batch, batch_res) = item?;
             let batch_bytes = batch_res.bytes().max(batch.get_array_memory_size().max(64));
@@ -2667,7 +2700,7 @@ impl Executor {
                     )));
                 }
             }
-            // Direct ownership transfer — zero gap, zero double-count, zero Arc leak!
+            // Direct ownership transfer — zero gap, zero double-count, deduplicated shared schema!
             reservation.absorb(batch_res);
             batches.push(batch);
         }
@@ -2770,14 +2803,14 @@ impl Executor {
                                 }
                             })?;
                         let schema = stream.schema();
+                        let shared_schema_res = stream.shared_schema_reservation();
+                        let _ = crate::engine::params::validate_schema_nesting_and_bytes(&schema)
+                            .map_err(Status::invalid_argument)?;
                         let mut batches = Vec::new();
                         let mut reservation = MemoryReservation::empty(memory_budget.clone());
-                        let schema_est =
-                            crate::engine::params::validate_schema_nesting_and_bytes(&schema)
-                                .map_err(Status::invalid_argument)?;
-                        reservation
-                            .reserve_more(schema_est)
-                            .map_err(Status::resource_exhausted)?;
+                        if let Some(s) = shared_schema_res {
+                            reservation.attach_shared(s);
+                        }
                         for item in stream {
                             let batch = item.map_err(|e| map_raw_duckdb_err(e, deadline))?;
                             check_worker_abort(&worker_cancelled, &worker_timed_out, deadline)?;
@@ -3398,6 +3431,7 @@ mod tests {
             interrupt_handle: ExecInterruptHandle::DuckDb(ih),
             epoch: 1,
             finished: false,
+            _shared_schema_res: None,
         };
 
         assert!(stream.next().await.unwrap().is_ok());
@@ -4884,6 +4918,7 @@ mod tests {
             interrupt_handle: ih,
             epoch: 1,
             finished: false,
+            _shared_schema_res: None,
         };
         assert!(stream.next().await.unwrap().is_ok());
         assert!(

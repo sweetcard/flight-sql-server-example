@@ -6007,6 +6007,7 @@ mod tests {
             assert_eq!(batches.len(), 1);
             let out_list = batches[0].column(0).as_any().downcast_ref::<ListArray>().unwrap();
             assert_eq!(out_list.len(), 1);
+            assert!(!out_list.is_null(0), "{mode}: single empty list must be non-NULL");
             assert_eq!(out_list.value(0).len(), 0);
             assert_eq!(ok_8m.used_bytes(), 0);
             assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
@@ -6348,6 +6349,12 @@ mod tests {
             let out_schema = batches[0].schema();
             assert_eq!(out_schema.fields().len(), 81);
             assert_eq!(out_schema.field(0).name(), "n");
+            let n_col = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap();
+            assert_eq!(n_col.value(0), 1, "Expected nextval('s_r11_widen') == 1");
             for i in 0..80 {
                 assert_eq!(
                     out_schema.field(i + 1).name(),
@@ -6356,6 +6363,309 @@ mod tests {
                 );
             }
             assert_eq!(engine_8m.memory_budget.used_bytes(), 0);
+        }
+    }
+
+    /// Codex R11 §2.2 closure verification:
+    /// Multi-batch backpressure (32,768 rows = 16 DuckDB chunks of 2,048 rows, single 135,000-byte
+    /// column name under 1 MiB budget) across BOTH RO & RW (`PooledRaw` with `nextval`), verifying:
+    /// 1. All 16 yielded `RecordBatch`es share the EXACT same `Arc<Schema>` and `field(0).name().as_ptr()`
+    ///    as the stream header (`from_ffi_and_data_type`, zero per-batch String copies!).
+    /// 2. The single shared `Arc<MemoryReservation>` (1x schema bytes, zero double-charge) stays alive
+    ///    through full 8-batch channel backpressure AND after `InterruptibleBatchStream` drops while
+    ///    batches remain alive, and refunds atomically to 0 once the final batch drops!
+    /// 3. Full Flight `GetFlightInfo` + `DoGet` normal drain (all 32,768 rows + exact 135,000-byte name
+    ///    + OK metric + 0 refund) AND early consumer drop (0 refund + no OK metric) on BOTH RO & RW!
+    /// 4. `execute_collect_batches` + `ResultSpool::insert_reserved` preserves shared schema reservation
+    ///    for both 0-row and multi-batch spools with zero double-charge and 0 refund on drop!
+    #[tokio::test]
+    async fn test_r12_fa_p1_04_multi_batch_shared_schema_backpressure_and_spool() {
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_flight::error::FlightError;
+        use crate::engine::classify::classify_sql;
+        use crate::engine::executor::ConnTarget;
+        use crate::engine::spool::{ReservedBatches, ResultSpool};
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use futures::TryStreamExt;
+        use prost::Message as ProstMessage;
+
+        let wide_col = "z".repeat(135_000);
+        let rw_sql = format!(
+            "SELECT CAST(nextval('s_r12_bp') % 2 AS TINYINT) AS \"{wide_col}\" FROM range(32768)"
+        );
+        let ro_sql = format!(
+            "SELECT CAST(i % 2 AS TINYINT) AS \"{wide_col}\" FROM range(32768) t(i)"
+        );
+
+        // 1. Direct executor stream backpressure + pointer identity + shared-reservation lifetime (RW & RO)
+        for (label, sql, role, force_ro) in [
+            ("RW_pooled_nextval", &rw_sql, "admin", false),
+            ("RO_verified_stream", &ro_sql, "readonly", true),
+        ] {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 1024 * 1024;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let setup = engine.open_raw_connection().unwrap();
+            setup.exec_ignore("CREATE SEQUENCE s_r12_bp START 1").unwrap();
+
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+
+            let empty_params = Arc::new(ReservedBatches::empty(engine.memory_budget.clone()));
+            let (header_schema, mut stream) = executor
+                .execute_stream_reserved(sql, ConnTarget::Pooled, empty_params, role, None, force_ro)
+                .await
+                .unwrap();
+
+            // Allow producer to fill the bounded mpsc::channel(8) under backpressure before reading!
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while engine.memory_budget.used_bytes() < 135_161 + 8 * 2048
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let queued_used = engine.memory_budget.used_bytes();
+            assert!(
+                queued_used >= 135_161 + 8 * 2048 && queued_used < 1024 * 1024,
+                "{label}: expected bounded backpressure usage (1x shared schema + 8 queued batches), got {queued_used}"
+            );
+
+            // Drain ALL 16 batches (32,768 rows) while keeping EVERY `(batch, res)` alive simultaneously!
+            let mut held: Vec<(RecordBatch, MemoryReservation)> = Vec::new();
+            let mut total_rows = 0usize;
+            while let Some(item) = stream.next().await {
+                let (b, r) = item.unwrap();
+                total_rows += b.num_rows();
+                held.push((b, r));
+            }
+            assert_eq!(total_rows, 32_768, "{label}: row count mismatch");
+            assert!(held.len() >= 16, "{label}: expected >= 16 batches, got {}", held.len());
+
+            // Drop `stream` (and producer's `VerifiedArrowStream`) while ALL 16 batches stay alive!
+            drop(stream);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Verify EXACT Arc<Schema> & field(0).name().as_ptr() identity across header + ALL batches!
+            let header_ptr = header_schema.field(0).name().as_ptr();
+            for (idx, (b, _)) in held.iter().enumerate() {
+                assert!(
+                    Arc::ptr_eq(&b.schema(), &header_schema),
+                    "{label}: batch {idx} did NOT share exact Arc<Schema> with header!"
+                );
+                assert_eq!(
+                    b.schema().field(0).name().as_ptr(),
+                    header_ptr,
+                    "{label}: batch {idx} duplicated 135,000-byte column name String!"
+                );
+                assert_eq!(b.schema().field(0).name(), &wide_col);
+            }
+
+            // Shared 1x schema reservation MUST remain active while batches live (and NOT 16x!)
+            let held_used = engine.memory_budget.used_bytes();
+            assert!(
+                held_used >= 135_161 + 16 * 2048 && held_used < 350_000,
+                "{label}: expected 1x shared schema + 16 batch buffers alive after stream drop, got {held_used}"
+            );
+
+            // Drop all batches except the final one -> shared schema reservation STILL alive!
+            let last = held.pop().unwrap();
+            drop(held);
+            let last_used = engine.memory_budget.used_bytes();
+            assert!(
+                last_used >= 135_161 && last_used < 160_000,
+                "{label}: expected 1x shared schema + 1 batch alive on last holder, got {last_used}"
+            );
+
+            // Drop the final batch -> atomic refund to exact 0!
+            drop(last);
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: leaked budget after final batch drop");
+        }
+
+        // 2. Full Flight GetFlightInfo + DoGet (normal full drain AND early consumer drop) on 1 MiB (RW & RO)
+        for (label, sql, role) in [
+            ("Flight_RW_nextval", &rw_sql, "admin"),
+            ("Flight_RO_verified", &ro_sql, "readonly"),
+        ] {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 1024 * 1024;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let setup = engine.open_raw_connection().unwrap();
+            setup.exec_ignore("CREATE SEQUENCE s_r12_bp START 1").unwrap();
+
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: role.into(),
+                role: role.into(),
+            };
+
+            // 2a. Normal full drain under 1 MiB (with backpressure pause before first poll!)
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.clone(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth.clone());
+            let stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            // Let producer fill channel(8) under backpressure before consumer begins polling!
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let decoded: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                stream.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap();
+            let total_rows: usize = decoded.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(total_rows, 32_768, "{label}: full DoGet row count mismatch");
+            assert_eq!(decoded[0].schema().field(0).name(), &wide_col);
+            // Wait briefly for detached worker cleanup if any
+            let cleanup_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < cleanup_dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: full drain did not refund to 0");
+            assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
+
+            // 2b. Early consumer drop after reading first frame under 1 MiB -> 0 refund & no 2nd OK!
+            let mut fi_req2 = Request::new(FlightDescriptor::default());
+            fi_req2.extensions_mut().insert(auth.clone());
+            let fi2 = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.clone(),
+                    transaction_id: None,
+                },
+                fi_req2,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any2 = arrow_flight::sql::Any::decode(
+                fi2.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket2: TicketStatementQuery = any2.unpack().unwrap().unwrap();
+            let mut dg_req2 = Request::new(Ticket::default());
+            dg_req2.extensions_mut().insert(auth);
+            let mut stream2 = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket2,
+                dg_req2,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let first = stream2.next().await.unwrap().unwrap();
+            assert!(!first.data_header.is_empty());
+            drop(stream2);
+            let drop_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < drop_dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: early drop leaked budget");
+            assert!(
+                ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"),
+                "{label}: early drop must NOT increment DoGet OK count"
+            );
+        }
+
+        // 3. Spool (`execute_collect_batches` + `ResultSpool::insert_reserved`) 0-row & multi-batch schema lifetime
+        {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 2 * 1024 * 1024;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let spool = ResultSpool::with_budget(8, 1024 * 1024, 60, engine.memory_budget.clone());
+
+            // 3a. 0-row wide-schema spool still accounts 1x shared schema bytes inside ResultSpool!
+            let zero_sql = format!("SELECT CAST(1 AS TINYINT) AS \"{wide_col}\" WHERE 1 = 0");
+            let cls0 = classify_sql(&zero_sql);
+            let (s0, b0, r0) = executor
+                .execute_collect_batches(&zero_sql, ConnTarget::Pooled, &[], &cls0, None, Some(1024 * 1024))
+                .await
+                .unwrap();
+            assert!(b0.is_empty());
+            spool
+                .insert_reserved(b"k0".to_vec(), s0, b0, r0, "admin".into(), "admin".into())
+                .unwrap();
+            assert!(
+                spool.total_bytes() >= 135_161 && engine.memory_budget.used_bytes() >= 135_161,
+                "0-row spooled wide schema must keep shared reservation alive in ResultSpool"
+            );
+            let taken0 = spool.take_authorized(b"k0", "admin", "admin").unwrap();
+            assert_eq!(spool.total_bytes(), 0);
+            drop(taken0);
+            assert_eq!(engine.memory_budget.used_bytes(), 0);
+
+            // 3b. Multi-batch wide-schema spool deduplicates shared schema (1x, not 16x!) & refunds to 0!
+            let cls1 = classify_sql(&ro_sql);
+            let (s1, b1, r1) = executor
+                .execute_collect_batches(&ro_sql, ConnTarget::Pooled, &[], &cls1, None, Some(1024 * 1024))
+                .await
+                .unwrap();
+            assert!(b1.len() >= 16);
+            for b in &b1 {
+                assert!(Arc::ptr_eq(&b.schema(), &s1));
+            }
+            spool
+                .insert_reserved(b"k1".to_vec(), s1, b1, r1, "admin".into(), "admin".into())
+                .unwrap();
+            let spooled_used = engine.memory_budget.used_bytes();
+            assert!(
+                spool.total_bytes() >= 135_161 + 16 * 2048
+                    && spool.total_bytes() < 350_000
+                    && spooled_used >= 135_161 + 16 * 2048
+                    && spooled_used < 350_000,
+                "Multi-batch spool must charge shared schema once (spool={}, budget={spooled_used})",
+                spool.total_bytes()
+            );
+            let taken1 = spool.take_authorized(b"k1", "admin", "admin").unwrap();
+            assert_eq!(spool.total_bytes(), 0);
+            drop(taken1);
+            assert_eq!(engine.memory_budget.used_bytes(), 0);
         }
     }
 }

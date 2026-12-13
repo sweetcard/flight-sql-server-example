@@ -80,6 +80,7 @@ impl MemoryBudget {
             return Ok(MemoryReservation {
                 budget: Arc::clone(self),
                 bytes: 0,
+                shared_guards: Vec::new(),
             });
         }
         let mut cur = self.used.load(Ordering::Acquire);
@@ -103,6 +104,7 @@ impl MemoryBudget {
                     return Ok(MemoryReservation {
                         budget: Arc::clone(self),
                         bytes,
+                        shared_guards: Vec::new(),
                     });
                 }
                 Err(actual) => cur = actual,
@@ -112,18 +114,46 @@ impl MemoryBudget {
 }
 
 /// RAII memory reservation guard — automatically releases reserved bytes on drop, error, or cancel.
+/// May also hold deduplicated `Arc<MemoryReservation>` handles for immutable shared objects (such
+/// as a streaming query's single shared `Arc<Schema>`) so the shared allocation remains accounted
+/// until its VERY LAST holder (header, queued batches, or spool) drops without double-charging!
 pub struct MemoryReservation {
     budget: Arc<MemoryBudget>,
     bytes: usize,
+    shared_guards: Vec<Arc<MemoryReservation>>,
 }
 
 impl MemoryReservation {
     pub fn empty(budget: Arc<MemoryBudget>) -> Self {
-        Self { budget, bytes: 0 }
+        Self {
+            budget,
+            bytes: 0,
+            shared_guards: Vec::new(),
+        }
     }
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Total bytes accounted by this reservation plus any distinct attached shared guards.
+    pub fn total_bytes(&self) -> usize {
+        let shared: usize = self.shared_guards.iter().map(|g| g.total_bytes()).sum();
+        self.bytes.saturating_add(shared)
+    }
+
+    /// Attach a shared `Arc<MemoryReservation>` (deduplicated by `Arc::ptr_eq`, zero double-charge).
+    pub fn attach_shared(&mut self, shared: Arc<MemoryReservation>) {
+        if shared.bytes == 0 && shared.shared_guards.is_empty() {
+            return;
+        }
+        if !self
+            .shared_guards
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &shared))
+        {
+            self.shared_guards.push(shared);
+        }
     }
 
     pub fn reserve_more(&mut self, add: usize) -> Result<(), String> {
@@ -141,6 +171,9 @@ impl MemoryReservation {
         if Arc::ptr_eq(&self.budget, &other.budget) {
             self.bytes = self.bytes.saturating_add(other.bytes);
             other.bytes = 0;
+            for g in other.shared_guards.drain(..) {
+                self.attach_shared(g);
+            }
         }
     }
 
@@ -318,7 +351,7 @@ impl ResultSpool {
         owner_sub: String,
         owner_role: String,
     ) -> Result<(), String> {
-        let byte_size = reservation.bytes().max(1);
+        let byte_size = reservation.total_bytes().max(1);
         if byte_size > self.max_bytes {
             return Err(format!(
                 "Unpreparable query result ({} bytes) exceeds spool budget ({} bytes)",

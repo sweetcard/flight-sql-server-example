@@ -320,9 +320,11 @@ impl<'a> VerifiedPreparedStmt<'a> {
                 logical_types.push(guard);
             }
 
+            let raw_types: Vec<libduckdb_sys::duckdb_logical_type> =
+                logical_types.iter().map(|g| g.0).collect();
             let (schema, _ffi_schema) = export_logical_types_to_arrow_schema(
                 arrow_opts_ptr,
-                &logical_types,
+                &raw_types,
                 &names,
                 Some(memory_budget),
             )?;
@@ -338,19 +340,22 @@ impl<'a> VerifiedPreparedStmt<'a> {
             let mut fields = Vec::with_capacity(param_count.min(64));
             for i in 0..param_count {
                 let field_name = format!("{i}");
-                let lt =
-                    unsafe { libduckdb_sys::duckdb_param_logical_type(prepared_ptr, (i + 1) as u64) };
+                let lt_guard = crate::engine::schema::ParamLogicalTypeGuard::new(
+                    unsafe {
+                        libduckdb_sys::duckdb_param_logical_type(prepared_ptr, (i + 1) as u64)
+                    },
+                    memory_budget,
+                );
                 let p_base = crate::engine::schema::reserve_duckdb_column_pre_export(
                     &mut export_res,
                     field_name.len(),
-                    lt,
+                    lt_guard.ptr,
                 )?;
                 resident_bytes = resident_bytes.saturating_add(p_base);
-                let arrow_type = if lt.is_null() {
+                let arrow_type = if lt_guard.ptr.is_null() {
                     DataType::Utf8
                 } else {
-                    let guard = LogicalTypeGuard(lt);
-                    let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(guard.0) };
+                    let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(lt_guard.ptr) };
                     if type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_INVALID
                         || type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_SQLNULL
                         || type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_ANY
@@ -360,7 +365,7 @@ impl<'a> VerifiedPreparedStmt<'a> {
                         let cname = CString::new(field_name.clone()).unwrap();
                         match export_logical_types_to_arrow_schema(
                             arrow_opts_ptr,
-                            &[guard],
+                            &[lt_guard.ptr],
                             &[cname],
                             Some(memory_budget),
                         ) {
@@ -1069,9 +1074,11 @@ impl VerifiedArrowStream {
         let (schema, ffi_schema) = if col_count == 0 {
             (Arc::new(Schema::empty()), FFI_ArrowSchema::empty())
         } else {
+            let raw_types: Vec<libduckdb_sys::duckdb_logical_type> =
+                logical_types.iter().map(|g| g.0).collect();
             let pair = export_logical_types_to_arrow_schema(
                 arrow_options.0,
-                &logical_types,
+                &raw_types,
                 &names,
                 memory_budget,
             )?;
@@ -1080,13 +1087,14 @@ impl VerifiedArrowStream {
             pair
         };
 
-        // Hold 2x resident schema bytes (Rust `Arc<Schema>` + live `FFI_ArrowSchema` holder)
-        // for the full stream lifetime until `VerifiedArrowStream` drops!
+        // Hold exact 3x resident schema bytes for the full stream lifetime until `VerifiedArrowStream`
+        // drops: DuckDB's live `FFI_ArrowSchema` holder retains BOTH `owned_column_names` +
+        // `owned_type_names` (2x), alongside Rust's `Arc<Schema>` `Field::name` strings (1x)!
         if let Some(ref mut r) = export_res {
             let stream_resident = if col_count == 0 {
                 0
             } else {
-                resident_bytes.saturating_mul(2)
+                resident_bytes.saturating_mul(3)
             };
             r.shrink_to(stream_resident);
         }
@@ -2963,12 +2971,11 @@ fn check_error_data(
 
 fn export_logical_types_to_arrow_schema(
     arrow_opts_ptr: libduckdb_sys::duckdb_arrow_options,
-    logical_types: &[LogicalTypeGuard],
+    logical_types: &[libduckdb_sys::duckdb_logical_type],
     names: &[CString],
     memory_budget: Option<&Arc<MemoryBudget>>,
 ) -> Result<(Arc<Schema>, FFI_ArrowSchema), String> {
-    let mut type_ptrs: Vec<libduckdb_sys::duckdb_logical_type> =
-        logical_types.iter().map(|g| g.0).collect();
+    let mut type_ptrs: Vec<libduckdb_sys::duckdb_logical_type> = logical_types.to_vec();
     let mut name_ptrs: Vec<*const c_char> =
         names.iter().map(|n| n.as_ptr() as *const c_char).collect();
     let mut ffi_schema = FFI_ArrowSchema::empty();

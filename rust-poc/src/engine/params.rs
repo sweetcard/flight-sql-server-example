@@ -1392,51 +1392,152 @@ fn innermost_list_child_unit_bytes(arr: &dyn Array, depth: usize) -> Result<usiz
     }
 }
 
-fn compose_dict_row_map<K: arrow::datatypes::ArrowDictionaryKeyType>(
-    values: &dyn Array,
-    row_map: Option<&[Option<usize>]>,
-) -> Result<(ArrayRef, Vec<Option<usize>>), String> {
-    let d = values
+/// Maximum logical row slots walked lazily when resolving nested `Dictionary`/`FixedSizeList`
+/// chains in `estimate_take_list_avg_prealloc` (bounds CPU time with ZERO heap allocation).
+const MAX_LAZY_ROW_MAP_SLOTS: usize = 1_048_576;
+
+/// Zero-allocation lazy row-transform layer stored in a fixed-depth stack array
+/// (`[RowTransform; MAX_SCHEMA_NESTING_DEPTH + 1]`) so nested-dictionary pre-allocation
+/// estimation NEVER allocates a `Vec<Option<usize>>` before `MemoryBudget` admission (closes
+/// FA-P1-04 R10 §2.4!).
+#[derive(Clone, Copy)]
+enum RowTransform<'a> {
+    Dict(&'a dyn Array),
+    FixedSizeList { vlen: usize },
+}
+
+fn dict_lookup_key_at<K: arrow::datatypes::ArrowDictionaryKeyType>(
+    arr: &dyn Array,
+    idx: usize,
+) -> Result<Option<usize>, String> {
+    let d = arr
         .as_any()
         .downcast_ref::<DictionaryArray<K>>()
         .ok_or_else(|| "Expected nested DictionaryArray".to_string())?;
-    let keys = d.keys();
-    let inner_len = d.values().len();
-    let out_len = row_map.map_or(d.len(), |m| m.len());
-    let mut composed = Vec::with_capacity(out_len);
-    for slot in 0..out_len {
-        let src_opt = match row_map {
-            Some(m) => m[slot],
-            None => Some(slot),
-        };
-        match src_opt {
-            None => composed.push(None),
-            Some(src) => {
-                if src >= keys.len() {
-                    return Err("Nested Dictionary row map index out of bounds".to_string());
-                }
-                if keys.is_null(src) {
-                    composed.push(None);
-                } else {
-                    let target = keys
-                        .value(src)
-                        .to_usize()
-                        .ok_or_else(|| "Negative or invalid nested Dictionary key index".to_string())?;
-                    if target >= inner_len {
-                        return Err("Nested Dictionary key index out of bounds".to_string());
-                    }
-                    composed.push(Some(target));
-                }
+    if idx >= d.keys().len() {
+        return Err("Nested Dictionary row map index out of bounds".to_string());
+    }
+    if d.keys().is_null(idx) {
+        return Ok(None);
+    }
+    let target = d
+        .keys()
+        .value(idx)
+        .to_usize()
+        .ok_or_else(|| "Negative or invalid nested Dictionary key index".to_string())?;
+    if target >= d.values().len() {
+        return Err("Nested Dictionary key index out of bounds".to_string());
+    }
+    Ok(Some(target))
+}
+
+fn dict_lookup_key(arr: &dyn Array, idx: usize) -> Result<Option<usize>, String> {
+    match arr.data_type() {
+        DataType::Dictionary(k, _) => match k.as_ref() {
+            DataType::Int8 => dict_lookup_key_at::<Int8Type>(arr, idx),
+            DataType::Int16 => dict_lookup_key_at::<Int16Type>(arr, idx),
+            DataType::Int32 => dict_lookup_key_at::<Int32Type>(arr, idx),
+            DataType::Int64 => dict_lookup_key_at::<Int64Type>(arr, idx),
+            DataType::UInt8 => dict_lookup_key_at::<UInt8Type>(arr, idx),
+            DataType::UInt16 => dict_lookup_key_at::<UInt16Type>(arr, idx),
+            DataType::UInt32 => dict_lookup_key_at::<UInt32Type>(arr, idx),
+            DataType::UInt64 => dict_lookup_key_at::<UInt64Type>(arr, idx),
+            other => Err(format!("Unsupported Dictionary key type: {other:?}")),
+        },
+        _ => Err("Expected DictionaryArray in RowTransform".to_string()),
+    }
+}
+
+fn dict_values_ref(arr: &dyn Array) -> Result<&dyn Array, String> {
+    match arr.data_type() {
+        DataType::Dictionary(k, _) => match k.as_ref() {
+            DataType::Int8 => Ok(arr
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int8Type>>()
+                .ok_or("Expected DictionaryArray")?
+                .values()
+                .as_ref()),
+            DataType::Int16 => Ok(arr
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int16Type>>()
+                .ok_or("Expected DictionaryArray")?
+                .values()
+                .as_ref()),
+            DataType::Int32 => Ok(arr
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int32Type>>()
+                .ok_or("Expected DictionaryArray")?
+                .values()
+                .as_ref()),
+            DataType::Int64 => Ok(arr
+                .as_any()
+                .downcast_ref::<DictionaryArray<Int64Type>>()
+                .ok_or("Expected DictionaryArray")?
+                .values()
+                .as_ref()),
+            DataType::UInt8 => Ok(arr
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt8Type>>()
+                .ok_or("Expected DictionaryArray")?
+                .values()
+                .as_ref()),
+            DataType::UInt16 => Ok(arr
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt16Type>>()
+                .ok_or("Expected DictionaryArray")?
+                .values()
+                .as_ref()),
+            DataType::UInt32 => Ok(arr
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt32Type>>()
+                .ok_or("Expected DictionaryArray")?
+                .values()
+                .as_ref()),
+            DataType::UInt64 => Ok(arr
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt64Type>>()
+                .ok_or("Expected DictionaryArray")?
+                .values()
+                .as_ref()),
+            other => Err(format!("Unsupported Dictionary key type: {other:?}")),
+        },
+        _ => Err("Expected DictionaryArray".to_string()),
+    }
+}
+
+fn resolve_row_transform_slot(
+    transforms: &[RowTransform<'_>],
+    slot: usize,
+    total_fsl_stride: usize,
+) -> Result<Option<usize>, String> {
+    let mut rem = slot;
+    let mut stride = total_fsl_stride;
+    let mut cur = rem / stride;
+    rem %= stride;
+    for &t in transforms {
+        match t {
+            RowTransform::Dict(arr) => match dict_lookup_key(arr, cur)? {
+                Some(next) => cur = next,
+                None => return Ok(None),
+            },
+            RowTransform::FixedSizeList { vlen } => {
+                stride /= vlen;
+                let sub = rem / stride;
+                rem %= stride;
+                cur = cur
+                    .checked_mul(vlen)
+                    .and_then(|v| v.checked_add(sub))
+                    .ok_or_else(|| "FixedSizeList row transform index overflow".to_string())?;
             }
         }
     }
-    Ok((d.values().clone(), composed))
+    Ok(Some(cur))
 }
 
 /// Compute `arrow_select::take::take_list`'s average-length pre-allocation (`take.rs:1015-1038`)
-/// for `List`/`LargeList`/`Map` columns — preserving the exact post-cast `row_map` and row count
+/// for `List`/`LargeList`/`Map` columns — preserving exact post-cast row mapping & row count
 /// across arbitrarily nested `Dictionary` -> `Struct` -> `FixedSizeList` -> `List`/`LargeList`/`Map`
-/// combinations AND recursing into nested `List<List<...>>` children (closes FA-P1-04)!
+/// combinations using a ZERO-ALLOCATION stack transform chain (closes FA-P1-04 R10 §2.4)!
 fn estimate_take_list_avg_prealloc(
     values: &dyn Array,
     keys_len: usize,
@@ -1445,12 +1546,16 @@ fn estimate_take_list_avg_prealloc(
     if !data_type_has_list_or_map(values.data_type()) {
         return Ok(0);
     }
-    estimate_take_list_avg_prealloc_mapped(values, None, keys_len, depth)
+    let mut stack = [RowTransform::FixedSizeList { vlen: 1 }; MAX_SCHEMA_NESTING_DEPTH + 1];
+    estimate_take_list_avg_prealloc_lazy(values, &mut stack, 0, values.len(), 1, keys_len, depth)
 }
 
-fn estimate_take_list_avg_prealloc_mapped(
-    values: &dyn Array,
-    row_map: Option<&[Option<usize>]>,
+fn estimate_take_list_avg_prealloc_lazy<'a>(
+    values: &'a dyn Array,
+    stack: &mut [RowTransform<'a>; MAX_SCHEMA_NESTING_DEPTH + 1],
+    t_len: usize,
+    logical_len: usize,
+    total_fsl_stride: usize,
     keys_len: usize,
     depth: usize,
 ) -> Result<usize, String> {
@@ -1462,33 +1567,38 @@ fn estimate_take_list_avg_prealloc_mapped(
     if keys_len == 0 || !data_type_has_list_or_map(values.data_type()) {
         return Ok(0);
     }
-    let val_len = row_map.map_or(values.len(), |m| m.len());
+    let val_len = if t_len == 0 { values.len() } else { logical_len };
     if val_len == 0 {
         return Ok(0);
     }
     match values.data_type() {
-        DataType::Dictionary(k, _) => {
-            let (inner_vals, composed) = match k.as_ref() {
-                DataType::Int8 => compose_dict_row_map::<Int8Type>(values, row_map)?,
-                DataType::Int16 => compose_dict_row_map::<Int16Type>(values, row_map)?,
-                DataType::Int32 => compose_dict_row_map::<Int32Type>(values, row_map)?,
-                DataType::Int64 => compose_dict_row_map::<Int64Type>(values, row_map)?,
-                DataType::UInt8 => compose_dict_row_map::<UInt8Type>(values, row_map)?,
-                DataType::UInt16 => compose_dict_row_map::<UInt16Type>(values, row_map)?,
-                DataType::UInt32 => compose_dict_row_map::<UInt32Type>(values, row_map)?,
-                DataType::UInt64 => compose_dict_row_map::<UInt64Type>(values, row_map)?,
-                other => return Err(format!("Unsupported Dictionary key type: {other:?}")),
-            };
-            estimate_take_list_avg_prealloc_mapped(
-                inner_vals.as_ref(),
-                Some(&composed),
+        DataType::Dictionary(_, _) => {
+            if t_len >= stack.len() {
+                return Err(format!(
+                    "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+                ));
+            }
+            let inner_vals = dict_values_ref(values)?;
+            let next_logical_len = if t_len == 0 { values.len() } else { logical_len };
+            if next_logical_len > MAX_LAZY_ROW_MAP_SLOTS {
+                return Err(format!(
+                    "Nested Dictionary expansion exceeds maximum estimation slot bound ({MAX_LAZY_ROW_MAP_SLOTS})"
+                ));
+            }
+            stack[t_len] = RowTransform::Dict(values);
+            estimate_take_list_avg_prealloc_lazy(
+                inner_vals,
+                stack,
+                t_len + 1,
+                next_logical_len,
+                total_fsl_stride,
                 keys_len,
                 depth + 1,
             )
         }
         DataType::Struct(_) => {
             // `take_struct` forwards the outer indices to every child column while preserving the
-            // exact post-cast `row_map` and row count produced by any enclosing Dictionary cast!
+            // exact post-cast transform stack and row count produced by any enclosing Dictionary cast!
             let a = values
                 .as_any()
                 .downcast_ref::<StructArray>()
@@ -1496,9 +1606,12 @@ fn estimate_take_list_avg_prealloc_mapped(
             let mut sum = 0usize;
             for c in a.columns() {
                 sum = sum
-                    .checked_add(estimate_take_list_avg_prealloc_mapped(
+                    .checked_add(estimate_take_list_avg_prealloc_lazy(
                         c.as_ref(),
-                        row_map,
+                        stack,
+                        t_len,
+                        logical_len,
+                        total_fsl_stride,
                         keys_len,
                         depth + 1,
                     )?)
@@ -1518,49 +1631,47 @@ fn estimate_take_list_avg_prealloc_mapped(
             let child_keys_len = keys_len
                 .checked_mul(vlen)
                 .ok_or_else(|| "FixedSizeList take_list keys_len overflow".to_string())?;
-            match row_map {
-                None => estimate_take_list_avg_prealloc_mapped(
+            if t_len == 0 {
+                estimate_take_list_avg_prealloc_lazy(
                     a.values().as_ref(),
-                    None,
+                    stack,
+                    0,
+                    a.values().len(),
+                    1,
                     child_keys_len,
                     depth + 1,
-                ),
-                Some(m) => {
-                    let expanded_len = m
-                        .len()
-                        .checked_mul(vlen)
-                        .ok_or_else(|| "FixedSizeList row_map expansion overflow".to_string())?;
-                    if expanded_len > 65_536 {
-                        return Err(
-                            "Nested Dictionary FixedSizeList expansion exceeds safe estimation bound"
-                                .to_string(),
-                        );
-                    }
-                    let mut child_map = Vec::with_capacity(expanded_len);
-                    for &slot in m {
-                        match slot {
-                            None => child_map.extend(std::iter::repeat_n(None, vlen)),
-                            Some(src) => {
-                                let base = src
-                                    .checked_mul(vlen)
-                                    .ok_or_else(|| "FixedSizeList child index overflow".to_string())?;
-                                for off in 0..vlen {
-                                    child_map.push(Some(base + off));
-                                }
-                            }
-                        }
-                    }
-                    estimate_take_list_avg_prealloc_mapped(
-                        a.values().as_ref(),
-                        Some(&child_map),
-                        child_keys_len,
-                        depth + 1,
-                    )
+                )
+            } else {
+                if t_len >= stack.len() {
+                    return Err(format!(
+                        "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+                    ));
                 }
+                let next_logical_len = logical_len
+                    .checked_mul(vlen)
+                    .ok_or_else(|| "FixedSizeList row_map expansion overflow".to_string())?;
+                let next_stride = total_fsl_stride
+                    .checked_mul(vlen)
+                    .ok_or_else(|| "FixedSizeList stride overflow".to_string())?;
+                if next_logical_len > MAX_LAZY_ROW_MAP_SLOTS {
+                    return Err(format!(
+                        "Nested Dictionary FixedSizeList expansion exceeds safe estimation bound ({MAX_LAZY_ROW_MAP_SLOTS})"
+                    ));
+                }
+                stack[t_len] = RowTransform::FixedSizeList { vlen };
+                estimate_take_list_avg_prealloc_lazy(
+                    a.values().as_ref(),
+                    stack,
+                    t_len + 1,
+                    next_logical_len,
+                    next_stride,
+                    child_keys_len,
+                    depth + 1,
+                )
             }
         }
         DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _) => {
-            let (total_child_len, child_arr): (usize, ArrayRef) = match values.data_type() {
+            let (vis, child_arr): (usize, ArrayRef) = match values.data_type() {
                 DataType::List(_) => {
                     let a = values
                         .as_any()
@@ -1569,23 +1680,10 @@ fn estimate_take_list_avg_prealloc_mapped(
                     let offs = a.value_offsets();
                     let vis_first = offs[0].as_usize();
                     let vis_last = offs[a.len()].as_usize();
-                    let vis = vis_last
+                    let v = vis_last
                         .checked_sub(vis_first)
                         .ok_or_else(|| "Invalid ListArray offsets".to_string())?;
-                    let total = match row_map {
-                        None => vis,
-                        Some(m) => {
-                            let mut s = 0usize;
-                            for &idx in m.iter().flatten() {
-                                let el = dict_list_entry_len(values, idx, depth + 1)?;
-                                s = s.checked_add(el).ok_or_else(|| {
-                                    "Mapped ListArray expanded child length overflow".to_string()
-                                })?;
-                            }
-                            s
-                        }
-                    };
-                    (total, a.values().slice(vis_first, vis))
+                    (v, a.values().slice(vis_first, v))
                 }
                 DataType::LargeList(_) => {
                     let a = values
@@ -1595,24 +1693,10 @@ fn estimate_take_list_avg_prealloc_mapped(
                     let offs = a.value_offsets();
                     let vis_first = offs[0].as_usize();
                     let vis_last = offs[a.len()].as_usize();
-                    let vis = vis_last
+                    let v = vis_last
                         .checked_sub(vis_first)
                         .ok_or_else(|| "Invalid LargeListArray offsets".to_string())?;
-                    let total = match row_map {
-                        None => vis,
-                        Some(m) => {
-                            let mut s = 0usize;
-                            for &idx in m.iter().flatten() {
-                                let el = dict_list_entry_len(values, idx, depth + 1)?;
-                                s = s.checked_add(el).ok_or_else(|| {
-                                    "Mapped LargeListArray expanded child length overflow"
-                                        .to_string()
-                                })?;
-                            }
-                            s
-                        }
-                    };
-                    (total, a.values().slice(vis_first, vis))
+                    (v, a.values().slice(vis_first, v))
                 }
                 DataType::Map(_, _) => {
                     let a = values
@@ -1622,25 +1706,35 @@ fn estimate_take_list_avg_prealloc_mapped(
                     let offs = a.value_offsets();
                     let vis_first = offs[0].as_usize();
                     let vis_last = offs[a.len()].as_usize();
-                    let vis = vis_last
+                    let v = vis_last
                         .checked_sub(vis_first)
                         .ok_or_else(|| "Invalid MapArray offsets".to_string())?;
-                    let total = match row_map {
-                        None => vis,
-                        Some(m) => {
-                            let mut s = 0usize;
-                            for &idx in m.iter().flatten() {
-                                let el = dict_list_entry_len(values, idx, depth + 1)?;
-                                s = s.checked_add(el).ok_or_else(|| {
-                                    "Mapped MapArray expanded child length overflow".to_string()
-                                })?;
-                            }
-                            s
-                        }
-                    };
-                    (total, std::sync::Arc::new(a.entries().slice(vis_first, vis)) as ArrayRef)
+                    (v, std::sync::Arc::new(a.entries().slice(vis_first, v)) as ArrayRef)
                 }
                 _ => unreachable!(),
+            };
+            if t_len > 0 && data_type_has_list_or_map(child_arr.data_type()) {
+                return Err(
+                    "Nested Dictionary containing multi-level List/Map values is not supported for Flight IPC hydration"
+                        .to_string(),
+                );
+            }
+            let total_child_len = if t_len == 0 {
+                vis
+            } else {
+                let transforms = &stack[..t_len];
+                let mut s = 0usize;
+                for slot in 0..val_len {
+                    if let Some(idx) =
+                        resolve_row_transform_slot(transforms, slot, total_fsl_stride)?
+                    {
+                        let el = dict_list_entry_len(values, idx, depth + 1)?;
+                        s = s.checked_add(el).ok_or_else(|| {
+                            "Mapped List/Map expanded child length overflow".to_string()
+                        })?;
+                    }
+                }
+                s
             };
             let own_prealloc = if total_child_len == 0 {
                 0usize
@@ -1657,14 +1751,19 @@ fn estimate_take_list_avg_prealloc_mapped(
                     .ok_or_else(|| "take_list child index prealloc overflow".to_string())?;
                 data_prealloc.max(idx_prealloc)
             };
-            // Also recurse into nested List/Struct children (e.g. `List<List<Int32>>`)
+            // Recurse into nested List/Struct children when not under a nested dict transform
             let nested_keys = (total_child_len / val_len)
                 .checked_mul(keys_len)
                 .unwrap_or(keys_len)
                 .max(keys_len);
-            let nested_prealloc = estimate_take_list_avg_prealloc_mapped(
+            let mut child_stack =
+                [RowTransform::FixedSizeList { vlen: 1 }; MAX_SCHEMA_NESTING_DEPTH + 1];
+            let nested_prealloc = estimate_take_list_avg_prealloc_lazy(
                 child_arr.as_ref(),
-                None,
+                &mut child_stack,
+                0,
+                child_arr.len(),
+                1,
                 nested_keys,
                 depth + 1,
             )?;

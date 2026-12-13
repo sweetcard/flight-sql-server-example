@@ -187,6 +187,44 @@ impl Drop for LogicalTypeGuard {
     }
 }
 
+/// RAII guard for `duckdb_param_logical_type` (accepts null pointers cleanly; guarantees
+/// `duckdb_destroy_logical_type` runs on EVERY early-return error path including budget and
+/// nesting-depth rejections — closes FA-P1-04 R10 §2.2!).
+pub(crate) struct ParamLogicalTypeGuard {
+    pub(crate) ptr: libduckdb_sys::duckdb_logical_type,
+    #[cfg(test)]
+    budget: Arc<MemoryBudget>,
+}
+
+impl ParamLogicalTypeGuard {
+    pub(crate) fn new(
+        ptr: libduckdb_sys::duckdb_logical_type,
+        budget: &Arc<MemoryBudget>,
+    ) -> Self {
+        #[cfg(test)]
+        if !ptr.is_null() {
+            budget.record_param_lt_acquired();
+        }
+        #[cfg(not(test))]
+        let _ = budget;
+        Self {
+            ptr,
+            #[cfg(test)]
+            budget: Arc::clone(budget),
+        }
+    }
+}
+
+impl Drop for ParamLogicalTypeGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { libduckdb_sys::duckdb_destroy_logical_type(&mut self.ptr) };
+            #[cfg(test)]
+            self.budget.record_param_lt_destroyed();
+        }
+    }
+}
+
 /// Native DuckDB C API fail-closed read-only verification (closes P0-01 across Prepare AND Execute).
 /// Delegates to `readonly_exec::prepare_and_verify_readonly`:
 /// - Rejects `EXPLAIN ANALYZE` / `EXPLAIN (... ANALYZE ...)`.
@@ -424,9 +462,11 @@ pub fn introspect_prepared_schemas(
                 logical_types.push(guard);
             }
 
+            let raw_types: Vec<libduckdb_sys::duckdb_logical_type> =
+                logical_types.iter().map(|g| g.0).collect();
             let schema = export_logical_types_to_arrow_schema(
                 arrow_opts_ptr,
-                &logical_types,
+                &raw_types,
                 &names,
                 Some(memory_budget),
             )?;
@@ -436,7 +476,8 @@ pub fn introspect_prepared_schemas(
         }
     };
 
-    // Step 4: Build parameter_schema (also incrementally budgeted)
+    // Step 4: Build parameter_schema (incrementally budgeted; RAII guard constructed IMMEDIATELY
+    // upon acquiring `duckdb_param_logical_type` so budget/depth errors NEVER leak native handles!)
     let param_count = unsafe { libduckdb_sys::duckdb_nparams(prepared_ptr) } as usize;
     let parameter_schema = if param_count == 0 {
         Arc::new(Schema::empty())
@@ -444,14 +485,17 @@ pub fn introspect_prepared_schemas(
         let mut fields = Vec::with_capacity(param_count.min(64));
         for i in 0..param_count {
             let field_name = format!("{i}");
-            let lt = unsafe { libduckdb_sys::duckdb_param_logical_type(prepared_ptr, (i + 1) as u64) };
-            let p_base = reserve_duckdb_column_pre_export(&mut export_res, field_name.len(), lt)?;
+            let lt_guard = ParamLogicalTypeGuard::new(
+                unsafe { libduckdb_sys::duckdb_param_logical_type(prepared_ptr, (i + 1) as u64) },
+                memory_budget,
+            );
+            let p_base =
+                reserve_duckdb_column_pre_export(&mut export_res, field_name.len(), lt_guard.ptr)?;
             resident_bytes = resident_bytes.saturating_add(p_base);
-            let arrow_type = if lt.is_null() {
+            let arrow_type = if lt_guard.ptr.is_null() {
                 DataType::Utf8
             } else {
-                let guard = LogicalTypeGuard(lt);
-                let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(guard.0) };
+                let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(lt_guard.ptr) };
                 if type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_INVALID
                     || type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_SQLNULL
                     || type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_ANY
@@ -461,7 +505,7 @@ pub fn introspect_prepared_schemas(
                     let cname = CString::new(field_name.clone()).unwrap();
                     match export_logical_types_to_arrow_schema(
                         arrow_opts_ptr,
-                        &[guard],
+                        &[lt_guard.ptr],
                         &[cname],
                         Some(memory_budget),
                     ) {
@@ -488,12 +532,11 @@ pub fn introspect_prepared_schemas(
 /// Convert a slice of DuckDB logical types + names into an Arrow `Schema` via `duckdb_to_arrow_schema`.
 fn export_logical_types_to_arrow_schema(
     arrow_opts_ptr: libduckdb_sys::duckdb_arrow_options,
-    logical_types: &[LogicalTypeGuard],
+    logical_types: &[libduckdb_sys::duckdb_logical_type],
     names: &[CString],
     memory_budget: Option<&Arc<MemoryBudget>>,
 ) -> Result<Arc<Schema>, String> {
-    let mut type_ptrs: Vec<libduckdb_sys::duckdb_logical_type> =
-        logical_types.iter().map(|g| g.0).collect();
+    let mut type_ptrs: Vec<libduckdb_sys::duckdb_logical_type> = logical_types.to_vec();
     let mut name_ptrs: Vec<*const c_char> =
         names.iter().map(|n| n.as_ptr() as *const c_char).collect();
     let mut ffi_schema = FFI_ArrowSchema::empty();

@@ -5203,8 +5203,13 @@ mod tests {
             );
             let fi_schema = fi_4m.try_decode_schema().unwrap();
             assert_eq!(fi_schema.fields().len(), 80);
-            assert_eq!(fi_schema.field(0).name(), &format!("{wide_prefix}c0"));
-            assert_eq!(fi_schema.field(79).name(), &format!("{wide_prefix}c79"));
+            for i in 0..80 {
+                assert_eq!(
+                    fi_schema.field(i).name(),
+                    &format!("{wide_prefix}c{i}"),
+                    "Field {i} exact name mismatch"
+                );
+            }
             assert_eq!(engine_4m.memory_budget.used_bytes(), 0);
         }
 
@@ -5895,6 +5900,462 @@ mod tests {
             }
             assert_eq!(ok_8m.used_bytes(), 0);
             assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
+        }
+
+        // 8i. Codex R10 Section 2.4: `Dictionary<UInt8, Dictionary<UInt8, List<Int32>>>` with
+        //     100,000 inner keys all selecting 1 empty list and 1 outer key `[0]` (~100 KiB raw):
+        //     Zero-allocation lazy `RowTransform` chain avoids 1.6 MiB estimator heap spike,
+        //     rejects under 1 MiB before cast on BOTH stream & vec, and decodes 1 empty list under 8 MiB!
+        let empty_list_vals = ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Int32, false)),
+            OffsetBuffer::new(vec![0i32, 0i32].into()),
+            Arc::new(Int32Array::from(Vec::<i32>::new())),
+            None::<NullBuffer>,
+        )
+        .unwrap();
+        let inner_100k_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0u8; 100_000]),
+            Arc::new(empty_list_vals),
+        )
+        .unwrap();
+        let outer_1_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0u8]),
+            Arc::new(inner_100k_dict),
+        )
+        .unwrap();
+        let i_schema = Arc::new(Schema::new(vec![Field::new(
+            "d100k",
+            outer_1_dict.data_type().clone(),
+            true,
+        )]));
+        let i_batch = RecordBatch::try_new(
+            i_schema.clone(),
+            vec![Arc::new(outer_1_dict)],
+        )
+        .unwrap();
+        let raw_i = i_batch.get_array_memory_size();
+        let est_i = estimate_ipc_slice_budget(&i_batch).unwrap();
+        assert!(
+            est_i.ipc_peak_bytes > 1024 * 1024,
+            "FA-P1-04 VIOLATED (R10 2.4): 100k inner dict hydration must exceed 1 MiB ({est_i:?})"
+        );
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = tight_1m.try_reserve(raw_i.max(64)).unwrap();
+            let mut out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    i_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((i_batch.clone(), in_res))])),
+                    tight_1m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    i_schema.clone(),
+                    vec![i_batch.clone()],
+                    in_res,
+                    tight_1m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let mut saw_re = false;
+            let mut data_frames = 0usize;
+            while let Some(item) = out.next().await {
+                match item {
+                    Ok(fd) if !fd.data_body.is_empty() => data_frames += 1,
+                    Ok(_) => {}
+                    Err(st) => {
+                        assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{mode}: {st}");
+                        saw_re = true;
+                    }
+                }
+            }
+            drop(out);
+            assert!(
+                saw_re && data_frames == 0,
+                "{mode}: R10 2.4 100k inner dict must reject under 1 MiB"
+            );
+            assert_eq!(tight_1m.used_bytes(), 0);
+            assert!(ms.encode().contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"));
+            assert!(!ms.encode().contains("method=\"DoGet\",status=\"OK\""));
+        }
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = ok_8m.try_reserve(raw_i.max(64)).unwrap();
+            let out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    i_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((i_batch.clone(), in_res))])),
+                    ok_8m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    i_schema.clone(),
+                    vec![i_batch.clone()],
+                    in_res,
+                    ok_8m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                out.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap();
+            assert_eq!(batches.len(), 1);
+            let out_list = batches[0].column(0).as_any().downcast_ref::<ListArray>().unwrap();
+            assert_eq!(out_list.len(), 1);
+            assert_eq!(out_list.value(0).len(), 0);
+            assert_eq!(ok_8m.used_bytes(), 0);
+            assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
+        }
+    }
+
+    /// Codex R10 §2.2 & §2.3 closure verification:
+    /// - §2.2: `ParamLogicalTypeGuard` guarantees exact net diff == 0 (`acquired == destroyed`)
+    ///   for normal, budget-rejected (220,000-byte STRUCT param under 1 MiB), AND nesting-depth-
+    ///   rejected (34-level nested LIST param) across BOTH RW (`CreatePreparedStatement`) and RO
+    ///   (`VerifiedPreparedStmt::introspect_schemas`) prepare paths!
+    /// - §2.3: Pooled zero-param one-shot `nextval` query where a view is widened to 80×8KiB
+    ///   between `GetFlightInfo` and `DoGet` MUST reject under 1 MiB BEFORE `duckdb_to_arrow_schema`
+    ///   (`arrow_schema_export_calls` stays `1 -> 1`, refund == 0), and succeed cleanly under 8 MiB
+    ///   preserving all 80 exact wide column names!
+    #[tokio::test]
+    async fn test_r11_fa_p1_04_param_guard_and_pooled_view_widening() {
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_flight::error::FlightError;
+        use crate::engine::classify::classify_sql;
+        use crate::engine::readonly_exec::prepare_and_verify_readonly;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use futures::TryStreamExt;
+        use prost::Message as ProstMessage;
+
+        // --- Part A: §2.2 ParamLogicalTypeGuard net-zero native handle check (RW & RO) ---
+        let sql_ok = "SELECT CAST(? AS STRUCT(\"a\" INTEGER)) IS NULL AS ok";
+        let big_field = "a".repeat(220_000);
+        let sql_budget = format!(
+            "SELECT CAST(? AS STRUCT(\"{big_field}\" INTEGER)) IS NULL AS ok"
+        );
+        let deep_type = format!("INTEGER{}", "[]".repeat(34));
+        let sql_depth = format!("SELECT CAST(? AS {deep_type}) IS NULL AS ok");
+
+        // A1. RW CreatePreparedStatement path (1 MiB budget for budget reject, 4 MiB for ok & depth)
+        {
+            let mut cfg_1m = EngineConfig::default();
+            cfg_1m.max_exec_memory_bytes = 1024 * 1024;
+            let engine_1m = Arc::new(Engine::open(cfg_1m).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine_1m.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let store = PreparedStore::new(300, engine_1m.memory_budget.clone(), ms.metrics.clone());
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+
+            let mut req = Request::new(Action::default());
+            req.extensions_mut().insert(AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            });
+            let err = do_action_create_prepared_statement(
+                &executor,
+                &txns,
+                &store,
+                &signer,
+                ActionCreatePreparedStatementRequest {
+                    query: sql_budget.clone(),
+                    transaction_id: None,
+                },
+                req,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::ResourceExhausted, "RW wide param must reject: {err}");
+            assert!(engine_1m.memory_budget.param_lt_acquired() > 0);
+            assert_eq!(
+                engine_1m.memory_budget.param_lt_acquired(),
+                engine_1m.memory_budget.param_lt_destroyed(),
+                "RW budget-rejected param leaked native LogicalType handle!"
+            );
+            assert_eq!(engine_1m.memory_budget.used_bytes(), 0);
+        }
+        {
+            let mut cfg_4m = EngineConfig::default();
+            cfg_4m.max_exec_memory_bytes = 4 * 1024 * 1024;
+            let engine_4m = Arc::new(Engine::open(cfg_4m).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine_4m.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let store = PreparedStore::new(300, engine_4m.memory_budget.clone(), ms.metrics.clone());
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+
+            // Normal param
+            let mut req_ok = Request::new(Action::default());
+            req_ok.extensions_mut().insert(AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            });
+            let _ = do_action_create_prepared_statement(
+                &executor,
+                &txns,
+                &store,
+                &signer,
+                ActionCreatePreparedStatementRequest {
+                    query: sql_ok.into(),
+                    transaction_id: None,
+                },
+                req_ok,
+            )
+            .await
+            .unwrap();
+            let acq_after_ok = engine_4m.memory_budget.param_lt_acquired();
+            assert!(acq_after_ok > 0);
+            assert_eq!(acq_after_ok, engine_4m.memory_budget.param_lt_destroyed());
+            assert!(engine_4m.memory_budget.used_bytes() > 0); // stored handle holds metadata
+            drop(store);
+            assert_eq!(engine_4m.memory_budget.used_bytes(), 0);
+
+            // Depth-rejected param (34-level nested LIST)
+            let store2 = PreparedStore::new(300, engine_4m.memory_budget.clone(), ms.metrics.clone());
+            let mut req_depth = Request::new(Action::default());
+            req_depth.extensions_mut().insert(AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            });
+            let err_d = do_action_create_prepared_statement(
+                &executor,
+                &txns,
+                &store2,
+                &signer,
+                ActionCreatePreparedStatementRequest {
+                    query: sql_depth.clone(),
+                    transaction_id: None,
+                },
+                req_depth,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_d.code(), tonic::Code::InvalidArgument, "RW deep param must reject: {err_d}");
+            assert!(engine_4m.memory_budget.param_lt_acquired() > acq_after_ok);
+            assert_eq!(
+                engine_4m.memory_budget.param_lt_acquired(),
+                engine_4m.memory_budget.param_lt_destroyed(),
+                "RW depth-rejected param leaked native LogicalType handle!"
+            );
+            assert_eq!(engine_4m.memory_budget.used_bytes(), 0);
+        }
+
+        // A2. RO VerifiedPreparedStmt::introspect_schemas path (normal, budget reject, depth reject)
+        {
+            let mut cfg_1m = EngineConfig::default();
+            cfg_1m.max_exec_memory_bytes = 1024 * 1024;
+            let engine_ro = Engine::open(cfg_1m).unwrap();
+            let raw = engine_ro.open_raw_connection().unwrap();
+
+            // Normal
+            let b_ok = Arc::new(MemoryBudget::new(4 * 1024 * 1024));
+            let v_ok = prepare_and_verify_readonly(&raw, sql_ok, &classify_sql(sql_ok), None, &b_ok).unwrap();
+            let s_ok = v_ok.introspect_schemas(&b_ok).unwrap();
+            drop(s_ok);
+            assert!(b_ok.param_lt_acquired() > 0);
+            assert_eq!(b_ok.param_lt_acquired(), b_ok.param_lt_destroyed());
+            assert_eq!(b_ok.used_bytes(), 0);
+
+            // Budget reject (1 MiB during `VerifiedPreparedStmt::introspect_schemas` after AST verify)
+            let b_1m = Arc::new(MemoryBudget::new(1024 * 1024));
+            let v_b = prepare_and_verify_readonly(&raw, &sql_budget, &classify_sql(&sql_budget), None, &b_ok).unwrap();
+            let err_b = v_b.introspect_schemas(&b_1m).err().unwrap();
+            assert!(err_b.contains("RESOURCE_EXHAUSTED"), "RO wide param err: {err_b}");
+            assert!(b_1m.param_lt_acquired() > 0);
+            assert_eq!(
+                b_1m.param_lt_acquired(),
+                b_1m.param_lt_destroyed(),
+                "RO budget-rejected param leaked native LogicalType handle!"
+            );
+            assert_eq!(b_1m.used_bytes(), 0);
+
+            // Depth reject (34-level LIST)
+            let b_d = Arc::new(MemoryBudget::new(4 * 1024 * 1024));
+            let v_d = prepare_and_verify_readonly(&raw, &sql_depth, &classify_sql(&sql_depth), None, &b_d).unwrap();
+            let err_d = v_d.introspect_schemas(&b_d).err().unwrap();
+            assert!(err_d.contains("INVALID_ARGUMENT"), "RO deep param err: {err_d}");
+            assert!(b_d.param_lt_acquired() > 0);
+            assert_eq!(
+                b_d.param_lt_acquired(),
+                b_d.param_lt_destroyed(),
+                "RO depth-rejected param leaked native LogicalType handle!"
+            );
+            assert_eq!(b_d.used_bytes(), 0);
+        }
+
+        // --- Part B: §2.3 Pooled one-shot `nextval` + view widened to 80x8KiB between GetFlightInfo & DoGet ---
+        let wide_prefix = "z".repeat(8192);
+        let cols_sql: String = (0..80)
+            .map(|i| format!("1 AS c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let widen_view_sql = format!(
+            "CREATE OR REPLACE VIEW v_r11_widen AS SELECT COLUMNS(*) AS \"{wide_prefix}\\0\" FROM (SELECT {cols_sql}) t"
+        );
+        let oneshot_sql = "SELECT nextval('s_r11_widen') AS n, v_r11_widen.* FROM v_r11_widen";
+
+        // B1. Under 1 MiB budget -> DoGet rejects BEFORE duckdb_to_arrow_schema (export count 1 -> 1)!
+        {
+            let mut cfg_1m = EngineConfig::default();
+            cfg_1m.max_exec_memory_bytes = 1024 * 1024;
+            let engine_1m = Arc::new(Engine::open(cfg_1m).unwrap());
+            let setup = engine_1m.open_raw_connection().unwrap();
+            setup.exec_ignore("CREATE SEQUENCE s_r11_widen START 1").unwrap();
+            setup.exec_ignore("CREATE VIEW v_r11_widen AS SELECT 1 AS c0").unwrap();
+
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine_1m.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: oneshot_sql.into(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(engine_1m.memory_budget.arrow_schema_export_calls(), 1);
+            assert_eq!(engine_1m.memory_budget.used_bytes(), 0);
+
+            // Legally widen view to 80x8KiB between GetFlightInfo and first DoGet!
+            setup.exec_ignore(&widen_view_sql).unwrap();
+
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let err = match do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            {
+                Ok(_) => panic!("FA-P1-04 VIOLATED (R10 2.3): widened pooled stream succeeded under 1 MiB!"),
+                Err(st) => st,
+            };
+            assert_eq!(
+                err.code(),
+                tonic::Code::ResourceExhausted,
+                "Expected RESOURCE_EXHAUSTED on widened pooled DoGet, got: {err}"
+            );
+            assert_eq!(
+                engine_1m.memory_budget.arrow_schema_export_calls(),
+                1,
+                "FA-P1-04 VIOLATED (R10 2.3): duckdb_to_arrow_schema ran during widened pooled DoGet under 1 MiB!"
+            );
+            assert_eq!(engine_1m.memory_budget.used_bytes(), 0);
+        }
+
+        // B2. Under 8 MiB budget -> succeeds, preserves all 81 columns (n + 80 exact wide names), refunds to 0!
+        {
+            let mut cfg_8m = EngineConfig::default();
+            cfg_8m.max_exec_memory_bytes = 8 * 1024 * 1024;
+            let engine_8m = Arc::new(Engine::open(cfg_8m).unwrap());
+            let setup = engine_8m.open_raw_connection().unwrap();
+            setup.exec_ignore("CREATE SEQUENCE s_r11_widen START 1").unwrap();
+            setup.exec_ignore("CREATE VIEW v_r11_widen AS SELECT 1 AS c0").unwrap();
+
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine_8m.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: oneshot_sql.into(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(engine_8m.memory_budget.arrow_schema_export_calls(), 1);
+
+            setup.exec_ignore(&widen_view_sql).unwrap();
+
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                stream.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap();
+            assert_eq!(engine_8m.memory_budget.arrow_schema_export_calls(), 2);
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), 1);
+            let out_schema = batches[0].schema();
+            assert_eq!(out_schema.fields().len(), 81);
+            assert_eq!(out_schema.field(0).name(), "n");
+            for i in 0..80 {
+                assert_eq!(
+                    out_schema.field(i + 1).name(),
+                    &format!("{wide_prefix}c{i}"),
+                    "Widened pooled output field {i} mismatch"
+                );
+            }
+            assert_eq!(engine_8m.memory_budget.used_bytes(), 0);
         }
     }
 }

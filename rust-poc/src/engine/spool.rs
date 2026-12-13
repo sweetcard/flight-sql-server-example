@@ -15,6 +15,10 @@ pub struct MemoryBudget {
     max_bytes: usize,
     #[cfg(test)]
     arrow_schema_export_calls: AtomicU64,
+    #[cfg(test)]
+    param_lt_acquired: AtomicU64,
+    #[cfg(test)]
+    param_lt_destroyed: AtomicU64,
 }
 
 impl MemoryBudget {
@@ -24,6 +28,10 @@ impl MemoryBudget {
             max_bytes: max_bytes.max(1024),
             #[cfg(test)]
             arrow_schema_export_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            param_lt_acquired: AtomicU64::new(0),
+            #[cfg(test)]
+            param_lt_destroyed: AtomicU64::new(0),
         }
     }
 
@@ -45,6 +53,26 @@ impl MemoryBudget {
     #[cfg(test)]
     pub fn arrow_schema_export_calls(&self) -> u64 {
         self.arrow_schema_export_calls.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn record_param_lt_acquired(&self) {
+        self.param_lt_acquired.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub fn record_param_lt_destroyed(&self) {
+        self.param_lt_destroyed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub fn param_lt_acquired(&self) -> u64 {
+        self.param_lt_acquired.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn param_lt_destroyed(&self) -> u64 {
+        self.param_lt_destroyed.load(Ordering::Acquire)
     }
 
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<MemoryReservation, String> {

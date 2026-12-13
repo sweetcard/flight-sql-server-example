@@ -7971,6 +7971,30 @@ mod tests {
             1024 * 1024,
         )
         .await;
+        let (ln_batches, ln_peak, _, _) = run_expect_ok(
+            "R15_2.2_NESTED_UNION_LONG_NAMES_8MiB",
+            &sql_long_names_union,
+            None,
+            8 * 1024 * 1024,
+        )
+        .await;
+        assert!(ln_peak > 1024 * 1024 && ln_peak <= 8 * 1024 * 1024);
+        assert_eq!(ln_batches.len(), 1);
+        let ln_outer_u = ln_batches[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(ln_outer_u.type_id(0), 0);
+        let ln_outer_list = ln_outer_u.child(0).as_any().downcast_ref::<ListArray>().unwrap();
+        let ln_inner_vals = ln_outer_list.value(0);
+        let ln_inner_u = ln_inner_vals.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(ln_inner_u.len(), 256);
+        let ln_m0_arr = ln_inner_u.child(0).as_any().downcast_ref::<Int8Array>().unwrap();
+        for idx in 0..256 {
+            assert_eq!(ln_inner_u.type_id(idx), 0, "long-name inner union tag mismatch at {idx}");
+            assert_eq!(
+                ln_m0_arr.value(idx),
+                (idx % 2) as i8,
+                "long-name inner union m0 mismatch at {idx}"
+            );
+        }
         let (nu_batches, nu_peak, _, _) =
             run_expect_ok("R15_2.2_NESTED_UNION_32M_16MiB", &sql_nested_union, None, 16 * 1024 * 1024)
                 .await;
@@ -8040,5 +8064,399 @@ mod tests {
             }
         }
         assert_eq!(total_rows, 5000);
+    }
+
+    /// Codex Full-Audit R16 regression (FA-P1-04 R15 §2.1 & §2.2 + R15-P2-01):
+    /// 1. §2.1 `ArenaAllocator` 16 MiB max regular block (`ARENA_ALLOCATOR_MAX_CAPACITY = 1 << 24`):
+    ///    - Exact VARCHAR counterexample `[repeat('x', 8388608), repeat('y', 13)]` rejected pre-export
+    ///      at 36 MiB (`arrow_chunk_export_calls == 0`) & verified full content/order at 64 MiB;
+    ///    - Matching BLOB counterexample `[encode(...), encode(...)]` rejected at 36 MiB & verified at 64 MiB;
+    ///    - Exact inline `12 B` vs `13 B` boundary + second-block doubling ladder (`1/2/4/8 MiB -> 2/4/8/16 MiB`)
+    ///      + clamping at `16 MiB` (`16 MiB + 13 B -> +16 MiB` and `32 MiB + 13 B -> +16 MiB`).
+    /// 2. §2.2 Lockstep DFS NULL & dynamic `PushBack` expansion:
+    ///    - Exact double-NULL LIST counterexample `CAST(NULL AS UNION(a INTEGER[][][16385]))`
+    ///      rejected pre-export at `1,500,000 B` (`arrow_chunk_export_calls == 0`) & verified at 4 MiB;
+    ///    - Multi-branch `STRUCT(x INTEGER[], y INTEGER[])[][16385]` lockstep NULL rejected pre-export
+    ///      & verified at 8 MiB;
+    ///    - Non-NULL dynamic `List::apply_value` (`list_transform(range(16385), i -> [i::INT])`) and
+    ///      dynamic `Map::apply_value` per-element `PushBack` rejected at tight budget & verified raised!
+    #[tokio::test]
+    async fn test_r16_fa_p1_04_arena_16mib_double_null_list_dynamic_pushback_and_bridge_macros() {
+        use arrow::array::{
+            Array, BinaryArray, FixedSizeListArray, Int32Array, ListArray, MapArray, StringArray,
+            UnionArray,
+        };
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_flight::error::FlightError;
+        use arrow_schema::DataType;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use futures::TryStreamExt;
+        use prost::Message as ProstMessage;
+
+        async fn run_expect_pre_export_reject(label: &str, sql: &str, budget_bytes: usize) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let mut stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+            let mut data_frames = 0usize;
+            let mut first_err: Option<Status> = None;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(fd) => {
+                        if !fd.data_body.is_empty() {
+                            data_frames += 1;
+                        }
+                    }
+                    Err(st) => {
+                        first_err = Some(st);
+                        break;
+                    }
+                }
+            }
+            drop(stream);
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let st = first_err.unwrap_or_else(|| panic!("{label}: expected RESOURCE_EXHAUSTED"));
+            assert_eq!(
+                st.code(),
+                tonic::Code::ResourceExhausted,
+                "{label}: expected ResourceExhausted, got {st:?}"
+            );
+            assert!(
+                st.message().contains("Global execution memory budget exceeded"),
+                "{label}: unexpected message: {}",
+                st.message()
+            );
+            assert_eq!(data_frames, 0, "{label}: must emit 0 data frames before rejection");
+            assert_eq!(
+                engine.memory_budget.arrow_chunk_export_calls(),
+                0,
+                "{label}: MUST reject BEFORE duckdb_data_chunk_to_arrow (0 native exports)"
+            );
+            assert!(
+                engine.memory_budget.peak_used_bytes() <= budget_bytes,
+                "{label}: peak_used_bytes {} exceeded limit {budget_bytes}",
+                engine.memory_budget.peak_used_bytes()
+            );
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: budget must drain to 0");
+            let m = ms.encode();
+            assert!(
+                m.lines()
+                    .any(|l| l.trim() == "flight_sql_errors_total{error_type=\"RESOURCE_EXHAUSTED\"} 1"),
+                "{label}: expected exact 1 RESOURCE_EXHAUSTED metric, got:\n{m}"
+            );
+            assert!(
+                !m.contains("method=\"DoGet\",status=\"OK\""),
+                "{label}: must NOT record DoGet OK:\n{m}"
+            );
+        }
+
+        async fn run_expect_ok(
+            label: &str,
+            sql: &str,
+            budget_bytes: usize,
+        ) -> (Vec<RecordBatch>, usize) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                stream.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap_or_else(|e| panic!("{label}: raised-budget stream failed: {e:?}"));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let peak = engine.memory_budget.peak_used_bytes();
+            assert!(
+                engine.memory_budget.arrow_chunk_export_calls() >= 1,
+                "{label}: expected at least 1 export on raised budget"
+            );
+            assert!(
+                peak <= budget_bytes,
+                "{label}: peak_used_bytes {peak} > limit {budget_bytes}"
+            );
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: budget must drain to 0");
+            assert!(
+                ms.encode()
+                    .lines()
+                    .any(|l| l.trim() == "flight_sql_requests_total{method=\"DoGet\",status=\"OK\"} 1"),
+                "{label}: expected DoGet OK=1"
+            );
+            (batches, peak)
+        }
+
+        // 1a. Codex R15 §2.1 VARCHAR exact counterexample: 36 MiB reject (0 exports) + 64 MiB full decode
+        let sql_arena_varchar =
+            "SELECT union_value(a := [repeat('x', 8388608), repeat('y', 13)]) AS u";
+        run_expect_pre_export_reject(
+            "R16_2.1_ARENA_VARCHAR_36MiB",
+            sql_arena_varchar,
+            36 * 1024 * 1024,
+        )
+        .await;
+        let (v_batches, v_peak) =
+            run_expect_ok("R16_2.1_ARENA_VARCHAR_64MiB", sql_arena_varchar, 64 * 1024 * 1024).await;
+        assert!(v_peak > 48 * 1024 * 1024 && v_peak <= 64 * 1024 * 1024);
+        assert_eq!(v_batches.len(), 1);
+        assert_eq!(v_batches[0].num_rows(), 1);
+        let v_u = v_batches[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(v_u.type_id(0), 0);
+        let v_list = v_u.child(0).as_any().downcast_ref::<ListArray>().unwrap();
+        let v_elems = v_list.value(0);
+        let v_strs = v_elems.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(v_strs.len(), 2);
+        assert_eq!(v_strs.value(0).len(), 8_388_608);
+        assert!(v_strs.value(0).bytes().all(|b| b == b'x'));
+        assert_eq!(v_strs.value(1), "yyyyyyyyyyyyy");
+
+        // 1b. Codex R15 §2.1 BLOB shared StringHeap path: 36 MiB reject + 64 MiB full decode
+        let sql_arena_blob =
+            "SELECT union_value(a := [encode(repeat('x', 8388608)), encode(repeat('y', 13))]) AS u";
+        run_expect_pre_export_reject(
+            "R16_2.1_ARENA_BLOB_36MiB",
+            sql_arena_blob,
+            36 * 1024 * 1024,
+        )
+        .await;
+        let (b_batches, b_peak) =
+            run_expect_ok("R16_2.1_ARENA_BLOB_64MiB", sql_arena_blob, 64 * 1024 * 1024).await;
+        assert!(b_peak > 48 * 1024 * 1024 && b_peak <= 64 * 1024 * 1024);
+        assert_eq!(b_batches.len(), 1);
+        let b_u = b_batches[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(b_u.type_id(0), 0);
+        let b_list = b_u.child(0).as_any().downcast_ref::<ListArray>().unwrap();
+        let b_elems = b_list.value(0);
+        let b_bins = b_elems.as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(b_bins.len(), 2);
+        assert_eq!(b_bins.value(0).len(), 8_388_608);
+        assert!(b_bins.value(0).iter().all(|&b| b == b'x'));
+        assert_eq!(b_bins.value(1), b"yyyyyyyyyyyyy");
+
+        // 1c. Exact ArenaAllocator inline 12/13 B boundary & second-block doubling/clamping ladder
+        //     (1 MiB -> +2 MiB, 2 MiB -> +4 MiB, 4 MiB -> +8 MiB, 8 MiB -> +16 MiB,
+        //      16 MiB -> +16 MiB cap, 32 MiB -> +16 MiB clamp-back).
+        for &(first_mib, expected_second_mib, test_budget_mib) in &[
+            (1usize, 2usize, 16usize),
+            (2, 4, 24),
+            (4, 8, 40),
+            (8, 16, 64),
+            (16, 16, 96),
+            (32, 16, 192),
+        ] {
+            let first_len = first_mib * 1024 * 1024;
+            let sql_12 = format!(
+                "SELECT union_value(a := [repeat('a', {first_len}), repeat('b', 12)]) AS u"
+            );
+            let sql_13 = format!(
+                "SELECT union_value(a := [repeat('a', {first_len}), repeat('b', 13)]) AS u"
+            );
+            let (_, p12) = run_expect_ok(
+                &format!("R16_ARENA_{first_mib}M_12B"),
+                &sql_12,
+                test_budget_mib * 1024 * 1024,
+            )
+            .await;
+            let (_, p13) = run_expect_ok(
+                &format!("R16_ARENA_{first_mib}M_13B"),
+                &sql_13,
+                test_budget_mib * 1024 * 1024,
+            )
+            .await;
+            let expected_delta = expected_second_mib * 1024 * 1024 + 1;
+            assert_eq!(
+                p13.saturating_sub(p12),
+                expected_delta,
+                "ArenaAllocator second-block delta mismatch for first={first_mib}MiB: p12={p12}, p13={p13}"
+            );
+        }
+
+        // 2a. Codex R15 §2.2 exact double-NULL LIST counterexample:
+        //     1,500,000 B reject (0 exports) + 4 MiB full schema/NULL decode.
+        let sql_double_null_list = "SELECT CAST(NULL AS UNION(a INTEGER[][][16385])) AS u";
+        run_expect_pre_export_reject(
+            "R16_2.2_DOUBLE_NULL_LIST_1500000",
+            sql_double_null_list,
+            1_500_000,
+        )
+        .await;
+        let (dn_batches, dn_peak) =
+            run_expect_ok("R16_2.2_DOUBLE_NULL_LIST_4MiB", sql_double_null_list, 4 * 1024 * 1024)
+                .await;
+        assert!(dn_peak > 1_500_000 && dn_peak <= 4 * 1024 * 1024);
+        assert_eq!(dn_batches.len(), 1);
+        assert_eq!(dn_batches[0].num_rows(), 1);
+        assert!(matches!(dn_batches[0].schema().field(0).data_type(), DataType::Union(_, _)));
+        let dn_u = dn_batches[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(dn_u.type_id(0), 0);
+        let dn_fsl = dn_u.child(0).as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+        assert!(dn_fsl.is_null(0));
+        assert_eq!(dn_fsl.value_length(), 16385);
+        match dn_fsl.value_type() {
+            DataType::List(outer_f) => match outer_f.data_type() {
+                DataType::List(inner_f) => assert_eq!(inner_f.data_type(), &DataType::Int32),
+                other => panic!("expected inner List(Int32), got {other:?}"),
+            },
+            other => panic!("expected outer List(List(Int32)), got {other:?}"),
+        }
+
+        // 2b. Multi-branch STRUCT lockstep NULL: both branches grow in lockstep during 16,385 NULLs
+        //     (old non-lockstep R15 peak ≈ 2,291 KiB < 2,350,000 B < R16 lockstep peak ≈ 2,409 KiB).
+        let sql_struct_lockstep_null =
+            "SELECT CAST(NULL AS UNION(a STRUCT(x INTEGER[], y INTEGER[])[][16385])) AS u";
+        run_expect_pre_export_reject(
+            "R16_2.2_STRUCT_LOCKSTEP_NULL_2350000",
+            sql_struct_lockstep_null,
+            2_350_000,
+        )
+        .await;
+        let (sl_batches, sl_peak) = run_expect_ok(
+            "R16_2.2_STRUCT_LOCKSTEP_NULL_8MiB",
+            sql_struct_lockstep_null,
+            8 * 1024 * 1024,
+        )
+        .await;
+        assert!(sl_peak > 2_350_000 && sl_peak <= 8 * 1024 * 1024);
+        assert_eq!(sl_batches.len(), 1);
+        let sl_u = sl_batches[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(sl_u.type_id(0), 0);
+        assert!(sl_u.child(0).is_null(0));
+
+        // 2c. Non-NULL dynamic `List::apply_value` & `Map::apply_value` per-element `PushBack` order
+        let sql_dyn_list =
+            "SELECT union_value(a := list_transform(range(16385), lambda i: [i::INTEGER])) AS u";
+        run_expect_pre_export_reject("R16_2.2_DYN_LIST_1MiB", sql_dyn_list, 1024 * 1024).await;
+        let (dl_batches, _) =
+            run_expect_ok("R16_2.2_DYN_LIST_16MiB", sql_dyn_list, 16 * 1024 * 1024).await;
+        assert_eq!(dl_batches.len(), 1);
+        let dl_u = dl_batches[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(dl_u.type_id(0), 0);
+        let dl_outer = dl_u.child(0).as_any().downcast_ref::<ListArray>().unwrap();
+        let dl_inner_any = dl_outer.value(0);
+        let dl_inner = dl_inner_any.as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(dl_inner.len(), 16385);
+        assert_eq!(
+            dl_inner.value(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0),
+            0
+        );
+        assert_eq!(
+            dl_inner.value(16384).as_any().downcast_ref::<Int32Array>().unwrap().value(0),
+            16384
+        );
+
+        let sql_dyn_map = "SELECT union_value(a := map(range(4097)::INTEGER[], list_transform(range(4097), lambda i: [i::INTEGER]))) AS u";
+        run_expect_pre_export_reject("R16_2.2_DYN_MAP_4MiB", sql_dyn_map, 4 * 1024 * 1024).await;
+        let (dm_batches, _) =
+            run_expect_ok("R16_2.2_DYN_MAP_32MiB", sql_dyn_map, 32 * 1024 * 1024).await;
+        assert_eq!(dm_batches.len(), 1);
+        let dm_u = dm_batches[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(dm_u.type_id(0), 0);
+        let dm_map = dm_u.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let dm_entries = dm_map.value(0);
+        assert_eq!(dm_entries.len(), 4097);
+        let dm_keys = dm_entries.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+        let dm_vals = dm_entries.column(1).as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(dm_keys.value(0), 0);
+        assert_eq!(dm_keys.value(4096), 4096);
+        assert_eq!(
+            dm_vals.value(4096).as_any().downcast_ref::<Int32Array>().unwrap().value(0),
+            4096
+        );
     }
 }

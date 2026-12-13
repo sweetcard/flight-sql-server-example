@@ -4,20 +4,45 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// Compile a minimal zero-copy C++ bridge against the EXACT locked DuckDB 2.0.1 headers exported
-/// by `libduckdb-sys` via Cargo's `DEP_DUCKDB_INCLUDE` (closes FA-P1-04 R13 §2.4 & R14-P2-01
-/// without any hand-written DuckDB class definitions or C++ ODR mismatch):
+/// by `libduckdb-sys` via Cargo's `DEP_DUCKDB_INCLUDE` (closes FA-P1-04 R13 §2.4, R14-P2-01 &
+/// R15-P2-01 with zero hand-written DuckDB class definitions and matching DEBUG/NDEBUG ODR macros):
 /// - `flight_duckdb_enum_values_vector`: returns a borrowed `const duckdb::Vector*` from
 ///   `duckdb::EnumType::GetValuesInsertOrder` so ENUM label lengths are read zero-copy.
 /// - `flight_duckdb_union_member_name_len` / `flight_duckdb_struct_child_name_len`: zero-copy
 ///   member/field name byte lengths for `Value::UNION` / `Value::STRUCT` copy-cost admission.
 /// - Compile-time `static_assert` validating ABI upper bounds (`sizeof(duckdb::Value) <= 64`,
-///   `sizeof(duckdb::ArrowAppendData) + 3 * sizeof(duckdb::ArrowBuffer) + 2 * sizeof(ArrowArray) <= 768`).
+///   `sizeof(duckdb::ArrowAppendData) + 3 * sizeof(duckdb::ArrowBuffer) + 2 * sizeof(ArrowArray) <= 768`)
+///   and exact `ArenaAllocator` / `string_t` constants (`ARENA_ALLOCATOR_INITIAL_CAPACITY == 2048`,
+///   `ARENA_ALLOCATOR_MAX_CAPACITY == 16 MiB`, `string_t::INLINE_LENGTH == 12`).
+fn resolve_tool(base: &str, target: &str, default_bin: &str) -> String {
+    let target_u = target.replace('-', "_");
+    let candidates = [
+        format!("{base}_{target}"),
+        format!("{base}_{target_u}"),
+        format!("TARGET_{base}"),
+        base.to_string(),
+    ];
+    for key in &candidates {
+        println!("cargo:rerun-if-env-changed={key}");
+        if let Ok(val) = env::var(key) {
+            if !val.trim().is_empty() {
+                return val;
+            }
+        }
+    }
+    default_bin.to_string()
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=DEP_DUCKDB_INCLUDE");
-    println!("cargo:rerun-if-env-changed=CXX");
-    println!("cargo:rerun-if-env-changed=AR");
+    println!("cargo:rerun-if-env-changed=DEBUG");
+    println!("cargo:rerun-if-env-changed=OPT_LEVEL");
+    println!("cargo:rerun-if-env-changed=PROFILE");
+    println!("cargo:rerun-if-env-changed=TARGET");
+    println!("cargo:rerun-if-env-changed=CXXFLAGS");
 
+    let target = env::var("TARGET").unwrap_or_default();
     let duckdb_include = env::var("DEP_DUCKDB_INCLUDE").expect(
         "DEP_DUCKDB_INCLUDE must be provided by direct dependency libduckdb-sys (links = \"duckdb\")",
     );
@@ -30,14 +55,22 @@ fn main() {
 #include <cstdint>
 #include <limits>
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/string_type.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/arrow/appender/append_data.hpp"
+#include "duckdb/storage/arena_allocator.hpp"
 
 static_assert(sizeof(duckdb::Value) <= 64,
               "DUCKDB_VALUE_SLOT_BYTES (64) must cover sizeof(duckdb::Value)");
 static_assert(sizeof(duckdb::ArrowAppendData) + 3 * sizeof(duckdb::ArrowBuffer) +
                   2 * sizeof(ArrowArray) <= 768,
               "ARROW_NODE_OVERHEAD_BYTES must cover DuckDB C++ ArrowAppendData + ArrowArray");
+static_assert(duckdb::ArenaAllocator::ARENA_ALLOCATOR_INITIAL_CAPACITY == 2048,
+              "DUCKDB_ARENA_INITIAL_CAP in readonly_exec.rs must match ArenaAllocator");
+static_assert(duckdb::ArenaAllocator::ARENA_ALLOCATOR_MAX_CAPACITY == (1ULL << 24ULL),
+              "DUCKDB_ARENA_MAX_CAP in readonly_exec.rs must match ArenaAllocator (16 MiB)");
+static_assert(duckdb::string_t::INLINE_LENGTH == 12,
+              "DUCKDB_STRING_INLINE_LENGTH in readonly_exec.rs must match string_t::INLINE_LENGTH");
 
 extern "C" const void *flight_duckdb_enum_values_vector(const void *logical_type) {
     if (!logical_type) {
@@ -89,9 +122,50 @@ extern "C" uint64_t flight_duckdb_struct_child_name_len(const void *logical_type
 
     fs::write(&cpp_path, cpp_src).expect("Failed to write flight_duckdb_shim.cpp");
 
-    let cxx = env::var("CXX").unwrap_or_else(|_| "c++".to_string());
-    let status = Command::new(&cxx)
-        .args(["-std=c++17", "-O2", "-fPIC", "-I"])
+    // Mirror `libduckdb-sys/build_bundled_cc.rs:125-136` so inline methods in DuckDB headers
+    // (e.g. `LogicalTypeInfo::AddRef`/`Release` using `D_ASSERT` in `assert.hpp:14-39`) expand
+    // identically across both translation units (closes R15-P2-01)!
+    let is_debug = match env::var("DEBUG") {
+        Ok(v) => v != "false" && v != "0",
+        Err(_) => false,
+    };
+    let assert_define = if is_debug { "-DDEBUG" } else { "-DNDEBUG" };
+    let opt_flag = match env::var("OPT_LEVEL").as_deref() {
+        Ok("0") => "-O0",
+        Ok("1") => "-O1",
+        Ok("2") => "-O2",
+        Ok("3") => "-O3",
+        Ok("s") => "-Os",
+        Ok("z") => "-Oz",
+        _ => "-O2",
+    };
+
+    let cxx = resolve_tool("CXX", &target, "c++");
+    let mut cmd = Command::new(&cxx);
+    cmd.args([
+        "-std=c++17",
+        opt_flag,
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-fPIC",
+        assert_define,
+    ]);
+    if is_debug {
+        cmd.arg("-g");
+    }
+    if target.contains("windows") {
+        cmd.arg("-DDUCKDB_BUILD_LIBRARY");
+    }
+    let target_u = target.replace('-', "_");
+    let target_cxxflags_key = format!("CXXFLAGS_{target_u}");
+    println!("cargo:rerun-if-env-changed={target_cxxflags_key}");
+    if let Ok(extra) = env::var(&target_cxxflags_key).or_else(|_| env::var("CXXFLAGS")) {
+        for flag in extra.split_whitespace() {
+            cmd.arg(flag);
+        }
+    }
+    let status = cmd
+        .arg("-I")
         .arg(&duckdb_include)
         .arg("-c")
         .arg(&cpp_path)
@@ -104,7 +178,7 @@ extern "C" uint64_t flight_duckdb_struct_child_name_len(const void *logical_type
         "C++ compiler '{cxx}' failed compiling flight_duckdb_shim.cpp with {status}"
     );
 
-    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
+    let ar = resolve_tool("AR", &target, "ar");
     let ar_status = Command::new(&ar)
         .args(["rcs"])
         .arg(&lib_path)

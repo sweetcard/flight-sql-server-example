@@ -1085,10 +1085,14 @@ const DUCKDB_VALUE_SET_ENTRY_BYTES: usize = 128;
 /// 96 B + 2-slot `new_children` 128 B + newly allocated `StructTypeInfo` ~256 B = 480 B).
 const DUCKDB_MAP_REBUILT_STRUCT_BYTES: usize = 480;
 
-/// DuckDB `ArenaAllocator` (`arena_allocator.cpp:63-94`) initial & max block capacities for
-/// `StringHeap` (`VectorStringBuffer::SetValue` -> `GetHeap().AddBlob`).
+/// DuckDB `ArenaAllocator` (`arena_allocator.hpp:31-32`, `arena_allocator.cpp:63-94`) initial &
+/// max regular block capacities (`2048` & `16 MiB = 1 << 24`) and `string_t::INLINE_LENGTH` (`12`)
+/// for `StringHeap` (`VectorStringBuffer::SetValue` -> `GetHeap().AddBlob`).
+/// All three constants are compile-time verified via `static_assert` in `build.rs` against locked
+/// DuckDB 2.0.1 headers (closes FA-P1-04 R15 §2.1)!
 const DUCKDB_ARENA_INITIAL_CAP: usize = 2048;
-const DUCKDB_ARENA_MAX_CAP: usize = 1024 * 1024;
+const DUCKDB_ARENA_MAX_CAP: usize = 1usize << 24;
+const DUCKDB_STRING_INLINE_LENGTH: usize = 12;
 
 #[inline]
 fn duckdb_validity_mask_bytes(capacity: usize) -> usize {
@@ -1964,8 +1968,8 @@ impl DuckDbArenaState {
     }
 
     fn alloc(&mut self, len: usize) -> Result<usize, String> {
-        // `string_t::INLINE_LENGTH == 12`
-        if len <= 12 {
+        // `string_t::INLINE_LENGTH == 12` (compile-time verified in `build.rs`)
+        if len <= DUCKDB_STRING_INLINE_LENGTH {
             return Ok(0);
         }
         let fits = self.head_cap > 0
@@ -2361,36 +2365,111 @@ impl DuckDbSetValueNode {
         Ok(())
     }
 
-    /// Recursively applies `count` NULL `SetValue(Value())` calls in O(depth * log(count))
-    /// (`array_vector.cpp:195-198`, `list_vector.cpp:233-237`, `struct_vector.cpp:191-194`).
-    fn apply_null(
-        &mut self,
-        count: usize,
-        tracker: &mut SetValueTracker<'_>,
-    ) -> Result<(), String> {
-        if count == 0 {
-            return Ok(());
+    /// Returns the maximum number of consecutive homogeneous `apply_null(1)` calls that can
+    /// execute on this subtree without triggering ANY `reserve` reallocation anywhere inside
+    /// (`usize::MAX` iff the subtree has no `List`/`Map` nodes or `array_size == 0`).
+    /// Used by `apply_null` to preserve DuckDB's EXACT per-element DFS resize order across
+    /// multi-layer `LIST`/`MAP`/`ARRAY`/`STRUCT`/`UNION` trees in O(nodes * log(count))
+    /// (closes FA-P1-04 R15 §2.2!).
+    fn steps_until_next_resize(&self) -> usize {
+        match &self.kind {
+            SetValueNodeKind::Leaf { .. } => usize::MAX,
+            SetValueNodeKind::FixedSizeList { array_size, child } => {
+                if *array_size == 0 {
+                    return usize::MAX;
+                }
+                let c = child.steps_until_next_resize();
+                if c == usize::MAX {
+                    usize::MAX
+                } else {
+                    c / *array_size
+                }
+            }
+            SetValueNodeKind::List { child_size, child } => child
+                .cur_cap
+                .saturating_sub(*child_size)
+                .min(child.steps_until_next_resize()),
+            SetValueNodeKind::Map {
+                child_size,
+                struct_cap,
+                key,
+                value,
+            } => struct_cap
+                .saturating_sub(*child_size)
+                .min(key.steps_until_next_resize())
+                .min(value.steps_until_next_resize()),
+            SetValueNodeKind::Struct { children } => children
+                .iter()
+                .map(Self::steps_until_next_resize)
+                .min()
+                .unwrap_or(usize::MAX),
+            SetValueNodeKind::Union { members, .. } => members
+                .iter()
+                .map(Self::steps_until_next_resize)
+                .min()
+                .unwrap_or(usize::MAX),
         }
+    }
+
+    /// Advances `child_size` counters for `steps` resize-free NULL pushes (caller guarantees
+    /// `steps <= self.steps_until_next_resize()`).
+    fn advance_null_no_resize(&mut self, steps: usize) {
+        if steps == 0 {
+            return;
+        }
+        match &mut self.kind {
+            SetValueNodeKind::Leaf { .. } => {}
+            SetValueNodeKind::FixedSizeList { array_size, child } => {
+                if *array_size > 0 && child.steps_until_next_resize() != usize::MAX {
+                    child.advance_null_no_resize(steps * *array_size);
+                }
+            }
+            SetValueNodeKind::List { child_size, child } => {
+                *child_size += steps;
+                child.advance_null_no_resize(steps);
+            }
+            SetValueNodeKind::Map {
+                child_size,
+                key,
+                value,
+                ..
+            } => {
+                *child_size += steps;
+                key.advance_null_no_resize(steps);
+                value.advance_null_no_resize(steps);
+            }
+            SetValueNodeKind::Struct { children } => {
+                for c in children {
+                    c.advance_null_no_resize(steps);
+                }
+            }
+            SetValueNodeKind::Union { members, .. } => {
+                for m in members {
+                    m.advance_null_no_resize(steps);
+                }
+            }
+        }
+    }
+
+    /// Executes a single `SetValue(Value())` step in DuckDB's exact DFS order
+    /// (`list_vector.cpp:58-60,233-237`, `vector_buffer.cpp:284-289`, `array_vector.cpp:195-198`,
+    /// `struct_vector.cpp:191-194`).
+    fn apply_null_one(&mut self, tracker: &mut SetValueTracker<'_>) -> Result<(), String> {
         match &mut self.kind {
             SetValueNodeKind::Leaf { .. } => Ok(()),
             SetValueNodeKind::FixedSizeList { array_size, child } => {
-                let child_count = count.checked_mul(*array_size).ok_or_else(|| {
-                    "RESOURCE_EXHAUSTED: DuckDB array NULL SetValue count overflow".to_string()
-                })?;
-                child.apply_null(child_count, tracker)
+                child.apply_null(*array_size, tracker)
             }
             SetValueNodeKind::List { child_size, child } => {
-                let target = child_size.checked_add(count).ok_or_else(|| {
+                let next_size = child_size.checked_add(1).ok_or_else(|| {
                     "RESOURCE_EXHAUSTED: DuckDB list NULL SetValue count overflow".to_string()
                 })?;
-                while child.cur_cap < target {
-                    let step_req = child.cur_cap.checked_add(1).ok_or_else(|| {
-                        "RESOURCE_EXHAUSTED: DuckDB list Reserve step overflow".to_string()
-                    })?;
-                    child.reserve(step_req, tracker)?;
+                if next_size > child.cur_cap {
+                    child.reserve(next_size, tracker)?;
                 }
-                *child_size = target;
-                child.apply_null(count, tracker)
+                child.apply_null_one(tracker)?;
+                *child_size = next_size;
+                Ok(())
             }
             SetValueNodeKind::Map {
                 child_size,
@@ -2398,14 +2477,11 @@ impl DuckDbSetValueNode {
                 key,
                 value,
             } => {
-                let target = child_size.checked_add(count).ok_or_else(|| {
+                let next_size = child_size.checked_add(1).ok_or_else(|| {
                     "RESOURCE_EXHAUSTED: DuckDB map NULL SetValue count overflow".to_string()
                 })?;
-                while *struct_cap < target {
-                    let step_req = struct_cap.checked_add(1).ok_or_else(|| {
-                        "RESOURCE_EXHAUSTED: DuckDB map Reserve step overflow".to_string()
-                    })?;
-                    let next_cap = next_power_of_two_duckdb(step_req).ok_or_else(|| {
+                if next_size > *struct_cap {
+                    let next_cap = next_power_of_two_duckdb(next_size).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: DuckDB map Reserve capacity overflow".to_string()
                     })?;
                     let old_val = duckdb_validity_mask_bytes(*struct_cap);
@@ -2417,23 +2493,49 @@ impl DuckDbSetValueNode {
                     value.reserve(next_cap, tracker)?;
                     *struct_cap = next_cap;
                 }
-                *child_size = target;
-                key.apply_null(count, tracker)?;
-                value.apply_null(count, tracker)
+                key.apply_null_one(tracker)?;
+                value.apply_null_one(tracker)?;
+                *child_size = next_size;
+                Ok(())
             }
             SetValueNodeKind::Struct { children } => {
                 for c in children {
-                    c.apply_null(count, tracker)?;
+                    c.apply_null_one(tracker)?;
                 }
                 Ok(())
             }
             SetValueNodeKind::Union { members, .. } => {
                 for m in members {
-                    m.apply_null(count, tracker)?;
+                    m.apply_null_one(tracker)?;
                 }
                 Ok(())
             }
         }
+    }
+
+    /// Recursively applies `count` NULL `SetValue(Value())` calls in exact DuckDB lockstep DFS
+    /// resize order while running in O(nodes * log(count)) by skipping resize-free segments
+    /// (`array_vector.cpp:195-198`, `list_vector.cpp:58-60,233-237`, `struct_vector.cpp:191-194`).
+    fn apply_null(
+        &mut self,
+        mut rem: usize,
+        tracker: &mut SetValueTracker<'_>,
+    ) -> Result<(), String> {
+        while rem > 0 {
+            let safe_batch = self.steps_until_next_resize();
+            if safe_batch == usize::MAX {
+                return Ok(());
+            }
+            if safe_batch == 0 {
+                self.apply_null_one(tracker)?;
+                rem -= 1;
+            } else {
+                let take = rem.min(safe_batch);
+                self.advance_null_no_resize(take);
+                rem -= take;
+            }
+        }
+        Ok(())
     }
 
     /// Recursively applies one active `SetValue(row_idx, resolved_value)` call, preserving exact
@@ -2517,24 +2619,36 @@ impl DuckDbSetValueNode {
                         "Invalid DuckDB UNION SetValue list slice [{off}..{end}) > child size {child_vec_size}"
                     ));
                 }
-                // Empty non-NULL list performs 0 `PushBack` calls (`list_vector.cpp:260-263`)!
+                // Empty non-NULL list performs 0 `PushBack` calls (`list_vector.cpp:239-242`)!
                 if len == 0 {
                     return Ok(());
                 }
-                let target = child_size.checked_add(len).ok_or_else(|| {
-                    "RESOURCE_EXHAUSTED: UNION SetValue list child count overflow".to_string()
-                })?;
-                while child.cur_cap < target {
-                    let step_req = child.cur_cap.checked_add(1).ok_or_else(|| {
-                        "RESOURCE_EXHAUSTED: UNION SetValue list Reserve overflow".to_string()
-                    })?;
-                    child.reserve(step_req, tracker)?;
-                }
-                *child_size = target;
                 if child_plan.has_dynamic_setvalue() {
+                    // Exact per-element `VectorListBuffer::PushBack` order (`list_vector.cpp:58-60,239-242`,
+                    // `vector_buffer.cpp:284-289`): reserve child by +1 only when needed and apply
+                    // each element immediately so dynamic descendants grow before later outer resizes!
                     for i in off..end {
+                        let next_size = child_size.checked_add(1).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION SetValue list child count overflow"
+                                .to_string()
+                        })?;
+                        if next_size > child.cur_cap {
+                            child.reserve(next_size, tracker)?;
+                        }
                         child.apply_value(child_vec, child_plan, i, tracker)?;
+                        *child_size = next_size;
                     }
+                } else {
+                    let target = child_size.checked_add(len).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION SetValue list child count overflow".to_string()
+                    })?;
+                    while child.cur_cap < target {
+                        let step_req = child.cur_cap.checked_add(1).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION SetValue list Reserve overflow".to_string()
+                        })?;
+                        child.reserve(step_req, tracker)?;
+                    }
+                    *child_size = target;
                 }
                 Ok(())
             }
@@ -2575,39 +2689,67 @@ impl DuckDbSetValueNode {
                 if len == 0 {
                     return Ok(());
                 }
-                let target = child_size.checked_add(len).ok_or_else(|| {
-                    "RESOURCE_EXHAUSTED: UNION SetValue map child count overflow".to_string()
-                })?;
-                while *struct_cap < target {
-                    let step_req = struct_cap.checked_add(1).ok_or_else(|| {
-                        "RESOURCE_EXHAUSTED: UNION SetValue map Reserve overflow".to_string()
-                    })?;
-                    let next_cap = next_power_of_two_duckdb(step_req).ok_or_else(|| {
-                        "RESOURCE_EXHAUSTED: UNION SetValue map Reserve capacity overflow".to_string()
-                    })?;
-                    let old_val = duckdb_validity_mask_bytes(*struct_cap);
-                    let new_val = duckdb_validity_mask_bytes(next_cap);
-                    if new_val != old_val {
-                        tracker.replace_live(old_val, new_val)?;
-                    }
-                    key.reserve(next_cap, tracker)?;
-                    value.reserve(next_cap, tracker)?;
-                    *struct_cap = next_cap;
-                }
-                *child_size = target;
                 if key_plan.has_dynamic_setvalue() || val_plan.has_dynamic_setvalue() {
+                    let struct_validity =
+                        unsafe { libduckdb_sys::duckdb_vector_get_validity(struct_child) };
                     let key_vec =
                         unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 0) };
                     let val_vec =
                         unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 1) };
                     for i in off..end {
-                        if key_plan.has_dynamic_setvalue() {
-                            key.apply_value(key_vec, key_plan, i, tracker)?;
+                        let next_size = child_size.checked_add(1).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION SetValue map child count overflow"
+                                .to_string()
+                        })?;
+                        if next_size > *struct_cap {
+                            let next_cap = next_power_of_two_duckdb(next_size).ok_or_else(|| {
+                                "RESOURCE_EXHAUSTED: UNION SetValue map Reserve capacity overflow"
+                                    .to_string()
+                            })?;
+                            let old_val = duckdb_validity_mask_bytes(*struct_cap);
+                            let new_val = duckdb_validity_mask_bytes(next_cap);
+                            if new_val != old_val {
+                                tracker.replace_live(old_val, new_val)?;
+                            }
+                            key.reserve(next_cap, tracker)?;
+                            value.reserve(next_cap, tracker)?;
+                            *struct_cap = next_cap;
                         }
-                        if val_plan.has_dynamic_setvalue() {
-                            value.apply_value(val_vec, val_plan, i, tracker)?;
+                        if !all_valid_at(&[], struct_validity, i) {
+                            key.apply_null_one(tracker)?;
+                            value.apply_null_one(tracker)?;
+                        } else {
+                            if key_plan.has_dynamic_setvalue() {
+                                key.apply_value(key_vec, key_plan, i, tracker)?;
+                            }
+                            if val_plan.has_dynamic_setvalue() {
+                                value.apply_value(val_vec, val_plan, i, tracker)?;
+                            }
                         }
+                        *child_size = next_size;
                     }
+                } else {
+                    let target = child_size.checked_add(len).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION SetValue map child count overflow".to_string()
+                    })?;
+                    while *struct_cap < target {
+                        let step_req = struct_cap.checked_add(1).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION SetValue map Reserve overflow".to_string()
+                        })?;
+                        let next_cap = next_power_of_two_duckdb(step_req).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION SetValue map Reserve capacity overflow"
+                                .to_string()
+                        })?;
+                        let old_val = duckdb_validity_mask_bytes(*struct_cap);
+                        let new_val = duckdb_validity_mask_bytes(next_cap);
+                        if new_val != old_val {
+                            tracker.replace_live(old_val, new_val)?;
+                        }
+                        key.reserve(next_cap, tracker)?;
+                        value.reserve(next_cap, tracker)?;
+                        *struct_cap = next_cap;
+                    }
+                    *child_size = target;
                 }
                 Ok(())
             }
@@ -3021,8 +3163,10 @@ fn estimate_single_row_value_tree_bytes(
                 .and_then(|v| v.checked_add(vec_ret))
                 .and_then(|v| v.checked_add(*member_types_copy_bytes))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION Value wrapper overflow".to_string())?;
-            // During `CopyMemberTypes` + `members.insert(begin, ...)` + `union_values` push_back:
+            // During `CopyMemberTypes` + `members.insert(begin, ...)` + `union_values` push_back,
+            // plus `UnionValue::GetTag` (`value.cpp:2049`) copying `StructValue::GetChildren` by value:
             let wrapper_build_extra = vec_realloc
+                .max(vec_ret)
                 .checked_add(*member_types_copy_bytes)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION Value build peak overflow".to_string())?;
             check_export_budget_ceiling(

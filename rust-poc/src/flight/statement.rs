@@ -9094,10 +9094,25 @@ mod tests {
         assert_eq!(er.len(), 2);
         let kr = er.column(0).as_any().downcast_ref::<ListArray>().unwrap();
         assert_eq!(kr.value(0).len(), 0);
-        assert_eq!(kr.value(1).len(), 1);
+        let kr1 = kr.value(1);
+        let kr1_fsl = kr1.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+        assert_eq!(kr1_fsl.len(), 1);
+        assert_eq!(kr1_fsl.value_length(), 128);
+        let kr1_i64 = kr1_fsl.values().as_any().downcast_ref::<Int64Array>().unwrap();
+        for j in 0..128usize {
+            assert_eq!(kr1_i64.value(j), j as i64);
+        }
         let vr = er.column(1).as_any().downcast_ref::<ListArray>().unwrap();
-        assert_eq!(vr.value(0).len(), 1);
-        assert_eq!(vr.value(1).len(), 16_384);
+        let vr0 = vr.value(0);
+        let vr0_i8 = vr0.as_any().downcast_ref::<Int8Array>().unwrap();
+        assert_eq!(vr0_i8.len(), 1);
+        assert_eq!(vr0_i8.value(0), 1);
+        let vr1 = vr.value(1);
+        let vr1_i8 = vr1.as_any().downcast_ref::<Int8Array>().unwrap();
+        assert_eq!(vr1_i8.len(), 16_384);
+        for i in 0..16_384usize {
+            assert_eq!(vr1_i8.value(i), (i % 2) as i8);
+        }
 
         // 4. Non-empty VARCHAR key triggering ArenaAllocator inside Value::Hash()
         let sql_str_key = "SELECT union_value(a := map([repeat('k', 400000)], [list_transform(range(8192), lambda i: (i % 2)::TINYINT)])) AS u";
@@ -9133,5 +9148,332 @@ mod tests {
         }
         let vh_i32 = eh.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
         assert_eq!(vh_i32.value(0), 42);
+    }
+
+    /// Regression test for FA-P1-04 (Codex R18 §2):
+    /// Every non-NULL `DECIMAL` element extracted by `Vector::GetValue` (`flat_vector.cpp:397-413`
+    /// -> `value.cpp:658-663` -> `types.cpp:1552`) allocates an independent `DecimalTypeInfo` on
+    /// the heap (`sizeof(DecimalTypeInfo) == 64`, bounded by `DUCKDB_DECIMAL_TYPE_INFO_BYTES = 80`
+    /// with compile-time `static_assert` in `build.rs`), whereas NULL `DECIMAL` elements share
+    /// the source `LogicalType` without allocating.
+    /// 1. Codex R18 §2.1 exact SQL (`UNION(MAP<BIGINT[128][], DECIMAL(38,0)[16384]>)`):
+    ///    - Rejected pre-export under 5,800,000 B (`arrow_chunk_export_calls == 0`, 0 data frames,
+    ///      1 `RESOURCE_EXHAUSTED`, 0 DoGet OK, balance 0).
+    ///    - Passes under 8 MiB verifying tag 0, empty key, `Decimal128(38, 0)`, and all 16,384 values.
+    /// 2. Same-budget (5,800,000 B) `TINYINT` positive control passes & verifies all 16,384 values.
+    /// 3. Same-budget (5,800,000 B) all-NULL `DECIMAL(38,0)` control passes (shared `type`, no
+    ///    overcharge); mixed 50% NULL / 50% non-NULL rejects at 5,800,000 B and passes at 8 MiB.
+    /// 4. `ARRAY` child (`DECIMAL(38,0)[16384]` inside `UNION`): non-NULL rejects at 2,500,000 B &
+    ///    verifies all 16,384 values at 8 MiB; all-NULL `DECIMAL(38,0)[16384]` passes at 2,500,000 B.
+    /// 5. Narrow physical `DECIMAL(9, 2)` (`INT32` 4 B physical vs `Decimal128` 16 B Arrow) as BOTH
+    ///    MAP key and MAP value inside `UNION` passes & verifies exact scaled values.
+    #[tokio::test]
+    async fn test_r19_fa_p1_04_decimal_typeinfo_and_null_vs_nonnull_admission() {
+        use arrow::array::{
+            Array, Decimal128Array, FixedSizeListArray, Int8Array, ListArray, MapArray, UnionArray,
+        };
+        use arrow::datatypes::DataType;
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_flight::error::FlightError;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use futures::TryStreamExt;
+        use prost::Message as ProstMessage;
+
+        async fn run_expect_pre_export_reject(label: &str, sql: &str, budget_bytes: usize) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let mut stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+            let mut first_err = None;
+            let mut data_frames = 0usize;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(fd) => {
+                        if !fd.data_body.is_empty() {
+                            data_frames += 1;
+                        }
+                    }
+                    Err(st) => {
+                        first_err = Some(st);
+                        break;
+                    }
+                }
+            }
+            drop(stream);
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let st = first_err.unwrap_or_else(|| {
+                panic!("{label}: expected RESOURCE_EXHAUSTED under {budget_bytes} B!")
+            });
+            assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{label}: {st:?}");
+            assert!(
+                st.message().contains("Global execution memory budget exceeded"),
+                "{label}: unexpected message: {}",
+                st.message()
+            );
+            assert_eq!(data_frames, 0, "{label}: leaked data frames before reject");
+            assert_eq!(
+                engine.memory_budget.arrow_chunk_export_calls(),
+                0,
+                "{label}: FA-P1-04 VIOLATED: native Arrow export ran before reject!"
+            );
+            assert_eq!(
+                engine.memory_budget.used_bytes(),
+                0,
+                "{label}: memory budget must refund to 0"
+            );
+            let m = ms.encode();
+            assert!(
+                m.lines().any(|l| {
+                    l.trim() == "flight_sql_requests_total{method=\"DoGet\",status=\"RESOURCE_EXHAUSTED\"} 1"
+                }),
+                "{label}: expected DoGet RESOURCE_EXHAUSTED == 1:\n{m}"
+            );
+            assert!(
+                !m.lines()
+                    .any(|l| l.starts_with("flight_sql_requests_total{method=\"DoGet\",status=\"OK\"}")),
+                "{label}: must NOT record DoGet OK:\n{m}"
+            );
+        }
+
+        async fn run_expect_ok(
+            label: &str,
+            sql: &str,
+            budget_bytes: usize,
+        ) -> (Vec<RecordBatch>, usize) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                stream.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap_or_else(|e| panic!("{label}: raised-budget stream failed: {e:?}"));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let peak = engine.memory_budget.peak_used_bytes();
+            assert!(
+                engine.memory_budget.arrow_chunk_export_calls() >= 1,
+                "{label}: expected >= 1 export"
+            );
+            assert!(peak <= budget_bytes, "{label}: peak {peak} > {budget_bytes}");
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: leaked budget");
+            assert!(
+                ms.encode()
+                    .lines()
+                    .any(|l| l.trim() == "flight_sql_requests_total{method=\"DoGet\",status=\"OK\"} 1"),
+                "{label}: expected DoGet OK == 1"
+            );
+            (batches, peak)
+        }
+
+        // 1. Codex R18 §2.1 exact SQL: UNION(MAP<BIGINT[128][], DECIMAL(38,0)[16384]>)
+        let sql_r18_dec = "SELECT union_value(a := map([CAST([] AS BIGINT[128][])], [list_transform(range(16384), lambda i: (i % 2)::DECIMAL(38,0))])) AS u";
+        run_expect_pre_export_reject("R19_2.1_DEC38_5800000", sql_r18_dec, 5_800_000).await;
+        let (bd, pd) = run_expect_ok("R19_2.1_DEC38_8MiB", sql_r18_dec, 8 * 1024 * 1024).await;
+        assert!(pd > 5_800_000 && pd <= 8 * 1024 * 1024, "dec peak={pd}");
+        let ud = bd[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(ud.len(), 1);
+        assert_eq!(ud.type_id(0), 0);
+        let md = ud.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let ed = md.value(0);
+        assert_eq!(ed.len(), 1);
+        assert_eq!(ed.column(0).as_any().downcast_ref::<ListArray>().unwrap().value(0).len(), 0);
+        let vd_elem = ed.column(1).as_any().downcast_ref::<ListArray>().unwrap().value(0);
+        assert_eq!(vd_elem.data_type(), &DataType::Decimal128(38, 0));
+        let vd_dec = vd_elem.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(vd_dec.len(), 16_384);
+        for i in 0..16_384usize {
+            assert!(!vd_dec.is_null(i));
+            assert_eq!(vd_dec.value(i), (i % 2) as i128);
+        }
+
+        // 2. Same-budget (5,800,000 B) TINYINT positive control MUST pass!
+        let sql_tiny_ctrl = "SELECT union_value(a := map([CAST([] AS BIGINT[128][])], [list_transform(range(16384), lambda i: (i % 2)::TINYINT)])) AS u";
+        let (bt, pt) = run_expect_ok("R19_TINYINT_CTRL_5800000", sql_tiny_ctrl, 5_800_000).await;
+        assert!(pt <= 5_800_000, "tiny ctrl peak={pt}");
+        let ut = bt[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(ut.type_id(0), 0);
+        let mt = ut.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let et = mt.value(0);
+        let vt_elem = et.column(1).as_any().downcast_ref::<ListArray>().unwrap().value(0);
+        let vt_i8 = vt_elem.as_any().downcast_ref::<Int8Array>().unwrap();
+        assert_eq!(vt_i8.len(), 16_384);
+        for i in 0..16_384usize {
+            assert_eq!(vt_i8.value(i), (i % 2) as i8);
+        }
+
+        // 3a. Same-budget (5,800,000 B) all-NULL DECIMAL(38,0) positive control (NULL shares type!)
+        let sql_null_dec = "SELECT union_value(a := map([CAST([] AS BIGINT[128][])], [list_transform(range(16384), lambda i: CAST(NULL AS DECIMAL(38,0)))])) AS u";
+        let (bn, pn) = run_expect_ok("R19_NULL_DEC38_5800000", sql_null_dec, 5_800_000).await;
+        assert!(pn <= 5_800_000, "null dec peak={pn}");
+        let un = bn[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(un.type_id(0), 0);
+        let mn = un.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let en = mn.value(0);
+        let vn_elem = en.column(1).as_any().downcast_ref::<ListArray>().unwrap().value(0);
+        assert_eq!(vn_elem.data_type(), &DataType::Decimal128(38, 0));
+        let vn_dec = vn_elem.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(vn_dec.len(), 16_384);
+        assert_eq!(vn_dec.null_count(), 16_384);
+
+        // 3b. Mixed 50% NULL / 50% non-NULL DECIMAL(38,0) rejects at 5,800,000 B & passes at 8 MiB!
+        let sql_mixed_dec = "SELECT union_value(a := map([CAST([] AS BIGINT[128][])], [list_transform(range(16384), lambda i: CASE WHEN i % 2 = 0 THEN CAST(NULL AS DECIMAL(38,0)) ELSE 1::DECIMAL(38,0) END)])) AS u";
+        run_expect_pre_export_reject("R19_MIXED_DEC38_5800000", sql_mixed_dec, 5_800_000).await;
+        let (bm, pm) = run_expect_ok("R19_MIXED_DEC38_8MiB", sql_mixed_dec, 8 * 1024 * 1024).await;
+        assert!(pm > 5_800_000 && pm <= 8 * 1024 * 1024, "mixed dec peak={pm}");
+        let um = bm[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        let mm = um.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let em = mm.value(0);
+        let vm_elem = em.column(1).as_any().downcast_ref::<ListArray>().unwrap().value(0);
+        let vm_dec = vm_elem.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(vm_dec.len(), 16_384);
+        assert_eq!(vm_dec.null_count(), 8_192);
+        for i in 0..16_384usize {
+            if i % 2 == 0 {
+                assert!(vm_dec.is_null(i));
+            } else {
+                assert!(!vm_dec.is_null(i) && vm_dec.value(i) == 1);
+            }
+        }
+
+        // 4. ARRAY child (`DECIMAL(38,0)[16384]` inside UNION): non-NULL rejects at 2,500,000 B,
+        //    all-NULL passes at 2,500,000 B, non-NULL verifies all 16,384 values at 8 MiB!
+        let sql_arr_dec = "SELECT union_value(a := CAST(list_transform(range(16384), lambda i: (i % 2)::DECIMAL(38,0)) AS DECIMAL(38,0)[16384])) AS u";
+        let sql_arr_null_dec = "SELECT union_value(a := CAST(list_transform(range(16384), lambda i: CAST(NULL AS DECIMAL(38,0))) AS DECIMAL(38,0)[16384])) AS u";
+        run_expect_pre_export_reject("R19_ARR_DEC38_2500000", sql_arr_dec, 2_500_000).await;
+        let (ban, pan) =
+            run_expect_ok("R19_ARR_NULL_DEC38_2500000", sql_arr_null_dec, 2_500_000).await;
+        assert!(pan <= 2_500_000, "arr null dec peak={pan}");
+        let uan = ban[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        let fan = uan.child(0).as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+        assert_eq!(fan.value_length(), 16_384);
+        assert_eq!(fan.values().null_count(), 16_384);
+        let (ba, pa) = run_expect_ok("R19_ARR_DEC38_8MiB", sql_arr_dec, 8 * 1024 * 1024).await;
+        assert!(pa > 2_500_000 && pa <= 8 * 1024 * 1024, "arr dec peak={pa}");
+        let ua = ba[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(ua.type_id(0), 0);
+        let fa = ua.child(0).as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+        assert_eq!(fa.value_length(), 16_384);
+        let fa_dec = fa.values().as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(fa_dec.data_type(), &DataType::Decimal128(38, 0));
+        for i in 0..16_384usize {
+            assert_eq!(fa_dec.value(i), (i % 2) as i128);
+        }
+
+        // 5. Narrow physical DECIMAL(9, 2) (INT32 4 B physical vs Decimal128 16 B Arrow) as BOTH
+        //    MAP key & MAP value inside UNION (proves O(1) scalar hash key + non-NULL TypeInfo!).
+        let sql_dec_map = "SELECT union_value(a := map(list_transform(range(128), lambda i: (i::DECIMAL(9,2))), list_transform(range(128), lambda i: ((i * 2)::DECIMAL(9,2))))) AS u";
+        let (bkv, _) = run_expect_ok("R19_DEC9_2_MAP_4MiB", sql_dec_map, 4 * 1024 * 1024).await;
+        let ukv = bkv[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(ukv.type_id(0), 0);
+        let mkv = ukv.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let ekv = mkv.value(0);
+        assert_eq!(ekv.len(), 128);
+        let kd = ekv.column(0).as_any().downcast_ref::<Decimal128Array>().unwrap();
+        let vd = ekv.column(1).as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(kd.data_type(), &DataType::Decimal128(9, 2));
+        assert_eq!(vd.data_type(), &DataType::Decimal128(9, 2));
+        for i in 0..128usize {
+            assert_eq!(kd.value(i), (i as i128) * 100);
+            assert_eq!(vd.value(i), (i as i128) * 200);
+        }
     }
 }

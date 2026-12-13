@@ -1044,6 +1044,11 @@ extern "C" {
         logical_type: libduckdb_sys::duckdb_logical_type,
         index: u64,
     ) -> u64;
+
+    /// Zero-copy per-`Value` `GeoTypeInfo` + CRS string byte cost for `GEOMETRY` with CRS (`0` if none).
+    fn flight_duckdb_geometry_crs_bytes(
+        logical_type: libduckdb_sys::duckdb_logical_type,
+    ) -> u64;
 }
 
 /// ABI-calibrated per-node retained native C++ + Rust memory overhead on `linux/amd64`
@@ -1076,6 +1081,21 @@ const DUCKDB_VALUE_SLOT_BYTES: usize = 64;
 /// Conservative overhead for `shared_ptr<StringValueInfo>` / `shared_ptr<NestedValueInfo>` control
 /// block + object header.
 const DUCKDB_EXTRA_VALUE_INFO_BYTES: usize = 96;
+
+/// Compile-time verified (`build.rs`) upper bounds for per-`Value` `LogicalTypeInfo` subclasses
+/// allocated by DuckDB `Vector::GetValue` (`flat_vector.cpp:397-413`, `list_vector.cpp:261-264`,
+/// `array_vector.cpp:220`, `types.cpp:1552,1587,1651,1943,2068`) with 16 B allocator-header slack:
+/// - `sizeof(DecimalTypeInfo) == 64` -> `80 B` (closes FA-P1-04 R18 §2!)
+/// - `sizeof(ListTypeInfo)    == 64` -> `80 B`
+/// - `sizeof(ArrayTypeInfo)   == 72` -> `96 B`
+/// - `sizeof(StructTypeInfo)  == 80` -> `96 B`
+const DUCKDB_DECIMAL_TYPE_INFO_BYTES: usize = 80;
+const DUCKDB_LIST_TYPE_INFO_BYTES: usize = 80;
+const DUCKDB_ARRAY_TYPE_INFO_BYTES: usize = 96;
+const DUCKDB_STRUCT_TYPE_INFO_BYTES: usize = 96;
+/// Outer `LogicalType::MAP(key_type, value_type)` allocates `ListTypeInfo` + `StructTypeInfo` + 2 entries.
+const DUCKDB_MAP_OUTER_TYPE_INFO_BYTES: usize =
+    DUCKDB_LIST_TYPE_INFO_BYTES + DUCKDB_STRUCT_TYPE_INFO_BYTES + 128;
 
 /// Conservative per-entry cost for `duckdb::value_set_t` (`std::unordered_set<Value>` node + bucket
 /// pointer + allocator header) used twice in `Value::MAP` (`value.cpp:838-888`).
@@ -1116,11 +1136,19 @@ enum ColumnExportPlan {
     FixedWidth {
         elem_bytes: usize,
     },
+    /// `DECIMAL(width, scale)`: physical vector width (`INT16`/`INT32`/`INT64`/`INT128`) can differ
+    /// from Arrow width (`Decimal32`/`64`/`128`/`256`), AND every non-NULL `Value::DECIMAL`
+    /// allocates an independent `DecimalTypeInfo` (`flat_vector.cpp:397-413`, `types.cpp:1552`).
+    Decimal {
+        phys_bytes: usize,
+        arrow_bytes: usize,
+    },
     /// `VARCHAR` / `BLOB` / `BIT` / `BIGNUM` / `GEOMETRY` (`PhysicalType::VARCHAR` / `duckdb_string_t`).
     VarBinary {
         offset_bytes: usize,
         is_view: bool,
         is_geometry: bool,
+        geometry_crs_type_info_bytes: usize,
     },
     /// `UUID` exported as `Utf8`/`LargeUtf8` (36 bytes per non-null row via `ArrowUUIDConverter`).
     UuidString {
@@ -1167,6 +1195,7 @@ impl ColumnExportPlan {
             Self::Null
             | Self::Bool { .. }
             | Self::FixedWidth { .. }
+            | Self::Decimal { .. }
             | Self::UuidString { .. }
             | Self::Enum { .. } => false,
         }
@@ -1232,14 +1261,29 @@ impl ColumnExportPlan {
                 elem_bytes: 16,
             }),
             libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_DECIMAL => {
-                let elem_bytes = match arrow_dt {
+                let internal_ty = unsafe { libduckdb_sys::duckdb_decimal_internal_type(lt) };
+                let phys_bytes = match internal_ty {
+                    libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_SMALLINT => 2,
+                    libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_INTEGER => 4,
+                    libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_BIGINT => 8,
+                    libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_HUGEINT => 16,
+                    other => {
+                        return Err(format!(
+                            "Unsupported DuckDB DECIMAL internal type {other} for bounded Arrow export"
+                        ));
+                    }
+                };
+                let arrow_bytes = match arrow_dt {
                     DataType::Decimal32(_, _) => 4,
                     DataType::Decimal64(_, _) => 8,
                     DataType::Decimal128(_, _) => 16,
                     DataType::Decimal256(_, _) => 32,
                     _ => 16,
                 };
-                Ok(Self::FixedWidth { elem_bytes })
+                Ok(Self::Decimal {
+                    phys_bytes,
+                    arrow_bytes,
+                })
             }
             libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UUID => match arrow_dt {
                 DataType::FixedSizeBinary(16) => Ok(Self::FixedWidth { elem_bytes: 16 }),
@@ -1255,21 +1299,30 @@ impl ColumnExportPlan {
             | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_BIGNUM
             | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_GEOMETRY => {
                 let is_geometry = type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_GEOMETRY;
+                let geometry_crs_type_info_bytes = if is_geometry {
+                    usize::try_from(unsafe { flight_duckdb_geometry_crs_bytes(lt) })
+                        .map_err(|_| "RESOURCE_EXHAUSTED: GEOMETRY CRS size overflow".to_string())?
+                } else {
+                    0
+                };
                 match arrow_dt {
                     DataType::Utf8View | DataType::BinaryView => Ok(Self::VarBinary {
                         offset_bytes: 4,
                         is_view: true,
                         is_geometry,
+                        geometry_crs_type_info_bytes,
                     }),
                     DataType::LargeUtf8 | DataType::LargeBinary => Ok(Self::VarBinary {
                         offset_bytes: 8,
                         is_view: false,
                         is_geometry,
+                        geometry_crs_type_info_bytes,
                     }),
                     DataType::Utf8 | DataType::Binary => Ok(Self::VarBinary {
                         offset_bytes: 4,
                         is_view: false,
                         is_geometry,
+                        geometry_crs_type_info_bytes,
                     }),
                     other => Err(format!(
                         "Unsupported Arrow target type {other:?} for variable-width DuckDB column"
@@ -1671,7 +1724,11 @@ fn duckdb_vector_init_bytes(
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB temp vector overflow".to_string())?;
             check(total)
         }
-        ColumnExportPlan::FixedWidth { elem_bytes } => {
+        ColumnExportPlan::FixedWidth { elem_bytes }
+        | ColumnExportPlan::Decimal {
+            phys_bytes: elem_bytes,
+            ..
+        } => {
             let total = capacity
                 .checked_mul(*elem_bytes)
                 .and_then(|v| v.checked_add(val_and_hdr))
@@ -1831,7 +1888,11 @@ fn duckdb_vector_flatten_estimate(
                 build_extra: 0,
             })
         }
-        ColumnExportPlan::FixedWidth { elem_bytes } => {
+        ColumnExportPlan::FixedWidth { elem_bytes }
+        | ColumnExportPlan::Decimal {
+            phys_bytes: elem_bytes,
+            ..
+        } => {
             let retained = check(
                 alloc_count
                     .checked_mul(*elem_bytes)
@@ -2047,8 +2108,10 @@ fn duckdb_vector_slice_estimate(
     }
 }
 
+/// Returns `true` iff `Vector::GetValue` allocates neither `ExtraValueInfo` nor an independent
+/// `LogicalTypeInfo` heap object per element (excludes `Decimal`, `VarBinary`, and all nested types!).
 #[inline]
-fn is_scalar_value_leaf(plan: &ColumnExportPlan) -> bool {
+fn is_fixed_value_leaf(plan: &ColumnExportPlan) -> bool {
     matches!(
         plan,
         ColumnExportPlan::Null
@@ -2057,6 +2120,57 @@ fn is_scalar_value_leaf(plan: &ColumnExportPlan) -> bool {
             | ColumnExportPlan::UuidString { .. }
             | ColumnExportPlan::Enum { .. }
     )
+}
+
+/// Returns `true` iff `Value::Hash()` builds a simple fixed-width capacity-1 `StandardVectorBuffer`
+/// with zero dynamic growth and zero nested `VectorOperations::Hash` allocations (includes `Decimal`
+/// since `Vector(*this, 1)` shares `this->type_` without allocating a new `DecimalTypeInfo`).
+#[inline]
+fn is_scalar_hash_key_leaf(plan: &ColumnExportPlan) -> bool {
+    matches!(
+        plan,
+        ColumnExportPlan::Null
+            | ColumnExportPlan::Bool { .. }
+            | ColumnExportPlan::FixedWidth { .. }
+            | ColumnExportPlan::Decimal { .. }
+            | ColumnExportPlan::UuidString { .. }
+            | ColumnExportPlan::Enum { .. }
+    )
+}
+
+/// Counts valid (non-NULL) elements in `[off..end)` of a flat DuckDB vector via word-level popcount.
+#[inline]
+fn count_valid_in_range(vec: libduckdb_sys::duckdb_vector, off: usize, end: usize) -> usize {
+    let len = end.saturating_sub(off);
+    if len == 0 {
+        return 0;
+    }
+    let validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
+    if validity.is_null() {
+        return len;
+    }
+    let mut count = 0usize;
+    let mut idx = off;
+    while idx < end && (idx & 63) != 0 {
+        let word = unsafe { *validity.add(idx >> 6) };
+        if (word & (1u64 << (idx & 63))) != 0 {
+            count += 1;
+        }
+        idx += 1;
+    }
+    while idx + 64 <= end {
+        let word = unsafe { *validity.add(idx >> 6) };
+        count += word.count_ones() as usize;
+        idx += 64;
+    }
+    while idx < end {
+        let word = unsafe { *validity.add(idx >> 6) };
+        if (word & (1u64 << (idx & 63))) != 0 {
+            count += 1;
+        }
+        idx += 1;
+    }
+    count
 }
 
 #[derive(Clone, Copy)]
@@ -2271,7 +2385,11 @@ impl DuckDbSetValueNode {
                     },
                 })
             }
-            ColumnExportPlan::FixedWidth { elem_bytes } => {
+            ColumnExportPlan::FixedWidth { elem_bytes }
+            | ColumnExportPlan::Decimal {
+                phys_bytes: elem_bytes,
+                ..
+            } => {
                 let bytes = capacity
                     .checked_mul(*elem_bytes)
                     .and_then(|v| v.checked_add(val_and_hdr))
@@ -2969,7 +3087,11 @@ fn duckdb_hash_vector_bytes(count: usize) -> Result<usize, String> {
 fn duckdb_scalar_key_hash_peak(plan: &ColumnExportPlan) -> Result<usize, String> {
     let slot_bytes = match plan {
         ColumnExportPlan::Null | ColumnExportPlan::Bool { .. } => 1,
-        ColumnExportPlan::FixedWidth { elem_bytes } => *elem_bytes,
+        ColumnExportPlan::FixedWidth { elem_bytes }
+        | ColumnExportPlan::Decimal {
+            phys_bytes: elem_bytes,
+            ..
+        } => *elem_bytes,
         ColumnExportPlan::UuidString { .. } => 16,
         ColumnExportPlan::Enum { index_bytes, .. } => *index_bytes,
         _ => return Err("Non-scalar plan passed to duckdb_scalar_key_hash_peak".to_string()),
@@ -3380,7 +3502,23 @@ fn estimate_single_row_value_tree_bytes(
                 peak_extra: 0,
             })
         }
-        ColumnExportPlan::VarBinary { .. } => {
+        ColumnExportPlan::Decimal { .. } => {
+            // Non-NULL `Value::DECIMAL` allocates a fresh `DecimalTypeInfo` per element
+            // (`flat_vector.cpp:397-413`, `value.cpp:658-663`, `types.cpp:1552`); NULLs already
+            // returned `DUCKDB_VALUE_SLOT_BYTES` above since `Value(type)` shares `type`.
+            let retained = DUCKDB_VALUE_SLOT_BYTES
+                .checked_add(DUCKDB_DECIMAL_TYPE_INFO_BYTES)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION decimal Value size overflow".to_string())?;
+            check_export_budget_ceiling(budget, base_bytes, 0, retained)?;
+            Ok(ValueTreeEstimate {
+                retained,
+                peak_extra: 0,
+            })
+        }
+        ColumnExportPlan::VarBinary {
+            geometry_crs_type_info_bytes,
+            ..
+        } => {
             let data_ptr = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
                 as *const libduckdb_sys::duckdb_string_t;
             if data_ptr.is_null() {
@@ -3390,6 +3528,7 @@ fn estimate_single_row_value_tree_bytes(
             let slen = unsafe { libduckdb_sys::duckdb_string_t_length(s) } as usize;
             let retained = DUCKDB_VALUE_SLOT_BYTES
                 .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
+                .and_then(|v| v.checked_add(*geometry_crs_type_info_bytes))
                 .and_then(|v| v.checked_add(slen))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION string Value size overflow".to_string())?;
             check_export_budget_ceiling(budget, base_bytes, 0, retained)?;
@@ -3422,14 +3561,37 @@ fn estimate_single_row_value_tree_bytes(
             let (vec_ret, vec_realloc) = value_vector_retained_and_realloc(len)?;
             let mut retained = DUCKDB_VALUE_SLOT_BYTES
                 .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
-                .and_then(|v| v.checked_add(64))
+                .and_then(|v| v.checked_add(DUCKDB_LIST_TYPE_INFO_BYTES))
                 .and_then(|v| v.checked_add(vec_ret))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION list Value retained overflow".to_string())?;
             let mut max_peak = retained
                 .checked_add(vec_realloc)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION list Value peak overflow".to_string())?;
             check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
-            if !is_scalar_value_leaf(child) {
+            if matches!(child.as_ref(), ColumnExportPlan::Decimal { .. }) {
+                if len > 0 {
+                    if child_vec.is_null() {
+                        return Err(
+                            "Null DuckDB decimal list child vector in UNION Value admission"
+                                .to_string(),
+                        );
+                    }
+                    let non_null = count_valid_in_range(child_vec, off, end);
+                    let dec_extra = non_null
+                        .checked_mul(DUCKDB_DECIMAL_TYPE_INFO_BYTES)
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION decimal list TypeInfo overflow".to_string()
+                        })?;
+                    retained = retained.checked_add(dec_extra).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION decimal list Value overflow".to_string()
+                    })?;
+                    let with_realloc = retained.checked_add(vec_realloc).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION decimal list Value peak overflow".to_string()
+                    })?;
+                    max_peak = max_peak.max(with_realloc);
+                    check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
+                }
+            } else if !is_fixed_value_leaf(child) {
                 for i in off..end {
                     let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION nested list Value overflow".to_string()
@@ -3496,7 +3658,7 @@ fn estimate_single_row_value_tree_bytes(
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION map rebuilt entries overflow".to_string())?;
             let mut retained = DUCKDB_VALUE_SLOT_BYTES
                 .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
-                .and_then(|v| v.checked_add(64))
+                .and_then(|v| v.checked_add(DUCKDB_MAP_OUTER_TYPE_INFO_BYTES))
                 .and_then(|v| v.checked_add(vec_ret))
                 .and_then(|v| v.checked_add(rebuilt_entries))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION map Value retained overflow".to_string())?;
@@ -3517,7 +3679,7 @@ fn estimate_single_row_value_tree_bytes(
                 .checked_add(map_build_extra)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION map Value peak overflow".to_string())?;
             check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
-            if !is_scalar_value_leaf(key) || !is_scalar_value_leaf(value) {
+            if !is_fixed_value_leaf(key) || !is_fixed_value_leaf(value) {
                 let key_vec =
                     unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 0) };
                 let val_vec =
@@ -3526,7 +3688,7 @@ fn estimate_single_row_value_tree_bytes(
                     let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION map Value overflow".to_string()
                     })?;
-                    let k_est = if is_scalar_value_leaf(key) {
+                    let k_est = if is_fixed_value_leaf(key) {
                         ValueTreeEstimate {
                             retained: DUCKDB_VALUE_SLOT_BYTES,
                             peak_extra: 0,
@@ -3545,7 +3707,7 @@ fn estimate_single_row_value_tree_bytes(
                     let v_base = cur_base.checked_add(k_ret_extra).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION map Value overflow".to_string()
                     })?;
-                    let v_est = if is_scalar_value_leaf(value) {
+                    let v_est = if is_fixed_value_leaf(value) {
                         ValueTreeEstimate {
                             retained: DUCKDB_VALUE_SLOT_BYTES,
                             peak_extra: 0,
@@ -3585,7 +3747,7 @@ fn estimate_single_row_value_tree_bytes(
             // non-NULL key WHILE the full `retained + map_build_extra` stays live! Take the MAX
             // single-key hash peak across keys (temporary `Vector input`/`result` drop on return).
             if len > 0 {
-                let max_key_hash_peak = if is_scalar_value_leaf(key) {
+                let max_key_hash_peak = if is_scalar_hash_key_leaf(key) {
                     duckdb_scalar_key_hash_peak(key)?
                 } else {
                     let key_vec =
@@ -3635,14 +3797,37 @@ fn estimate_single_row_value_tree_bytes(
             let (vec_ret, vec_realloc) = value_vector_retained_and_realloc(*array_size)?;
             let mut retained = DUCKDB_VALUE_SLOT_BYTES
                 .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
-                .and_then(|v| v.checked_add(64))
+                .and_then(|v| v.checked_add(DUCKDB_ARRAY_TYPE_INFO_BYTES))
                 .and_then(|v| v.checked_add(vec_ret))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION array Value retained overflow".to_string())?;
             let mut max_peak = retained
                 .checked_add(vec_realloc)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION array Value peak overflow".to_string())?;
             check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
-            if !is_scalar_value_leaf(child) {
+            if matches!(child.as_ref(), ColumnExportPlan::Decimal { .. }) {
+                if *array_size > 0 {
+                    if child_vec.is_null() {
+                        return Err(
+                            "Null DuckDB decimal array child vector in UNION Value admission"
+                                .to_string(),
+                        );
+                    }
+                    let non_null = count_valid_in_range(child_vec, off, end);
+                    let dec_extra = non_null
+                        .checked_mul(DUCKDB_DECIMAL_TYPE_INFO_BYTES)
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION decimal array TypeInfo overflow".to_string()
+                        })?;
+                    retained = retained.checked_add(dec_extra).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION decimal array Value overflow".to_string()
+                    })?;
+                    let with_realloc = retained.checked_add(vec_realloc).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION decimal array Value peak overflow".to_string()
+                    })?;
+                    max_peak = max_peak.max(with_realloc);
+                    check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
+                }
+            } else if !is_fixed_value_leaf(child) {
                 for i in off..end {
                     let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION nested array Value overflow".to_string()
@@ -3692,7 +3877,7 @@ fn estimate_single_row_value_tree_bytes(
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION struct Value peak overflow".to_string())?;
             check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
             for (idx, child_plan) in children.iter().enumerate() {
-                if is_scalar_value_leaf(child_plan) {
+                if is_fixed_value_leaf(child_plan) {
                     continue;
                 }
                 let cvec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, idx as u64) };
@@ -3905,7 +4090,11 @@ fn estimate_vector_arrow_export(
                 node_count: 1,
             })
         }
-        ColumnExportPlan::FixedWidth { elem_bytes } => {
+        ColumnExportPlan::FixedWidth { elem_bytes }
+        | ColumnExportPlan::Decimal {
+            arrow_bytes: elem_bytes,
+            ..
+        } => {
             let init_main_raw = init_cap
                 .checked_mul(*elem_bytes)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow fixed-width capacity overflow".to_string())?;
@@ -3935,6 +4124,7 @@ fn estimate_vector_arrow_export(
             offset_bytes,
             is_view,
             is_geometry,
+            ..
         } => {
             let (init_main_raw, final_main_raw, extra_buf_cap, node_overhead) = if *is_view {
                 (

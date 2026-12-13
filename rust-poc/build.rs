@@ -23,8 +23,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DEP_DUCKDB_INCLUDE");
     println!("cargo:rerun-if-env-changed=DEBUG");
     println!("cargo:rerun-if-env-changed=TARGET");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_WINDOWS");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ENV");
 
-    let target = env::var("TARGET").unwrap_or_default();
     let duckdb_include = env::var("DEP_DUCKDB_INCLUDE").expect(
         "DEP_DUCKDB_INCLUDE must be provided by direct dependency libduckdb-sys (links = \"duckdb\")",
     );
@@ -35,6 +36,7 @@ fn main() {
 #include <cstdint>
 #include <limits>
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/logical_type_info.hpp"
 #include "duckdb/common/types/string_type.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/arrow/appender/append_data.hpp"
@@ -42,6 +44,16 @@ fn main() {
 
 static_assert(sizeof(duckdb::Value) <= 64,
               "DUCKDB_VALUE_SLOT_BYTES (64) must cover sizeof(duckdb::Value)");
+static_assert(sizeof(duckdb::DecimalTypeInfo) <= 80,
+              "DUCKDB_DECIMAL_TYPE_INFO_BYTES (80) must cover sizeof(duckdb::DecimalTypeInfo)");
+static_assert(sizeof(duckdb::ListTypeInfo) <= 80,
+              "DUCKDB_LIST_TYPE_INFO_BYTES (80) must cover sizeof(duckdb::ListTypeInfo)");
+static_assert(sizeof(duckdb::ArrayTypeInfo) <= 96,
+              "DUCKDB_ARRAY_TYPE_INFO_BYTES (96) must cover sizeof(duckdb::ArrayTypeInfo)");
+static_assert(sizeof(duckdb::StructTypeInfo) <= 96,
+              "DUCKDB_STRUCT_TYPE_INFO_BYTES (96) must cover sizeof(duckdb::StructTypeInfo)");
+static_assert(sizeof(duckdb::GeoTypeInfo) <= 144,
+              "DUCKDB_GEO_TYPE_INFO_BYTES (144) must cover sizeof(duckdb::GeoTypeInfo)");
 static_assert(sizeof(duckdb::ArrowAppendData) + 3 * sizeof(duckdb::ArrowBuffer) +
                   2 * sizeof(ArrowArray) <= 768,
               "ARROW_NODE_OVERHEAD_BYTES must cover DuckDB C++ ArrowAppendData + ArrowArray");
@@ -98,6 +110,24 @@ extern "C" uint64_t flight_duckdb_struct_child_name_len(const void *logical_type
         return std::numeric_limits<uint64_t>::max();
     }
 }
+
+extern "C" uint64_t flight_duckdb_geometry_crs_bytes(const void *logical_type) {
+    if (!logical_type) {
+        return 0;
+    }
+    try {
+        const auto &lt = *static_cast<const duckdb::LogicalType *>(logical_type);
+        if (lt.id() != duckdb::LogicalTypeId::GEOMETRY || !duckdb::GeoType::HasCRS(lt)) {
+            return 0;
+        }
+        const auto &crs = duckdb::GeoType::GetCRS(lt);
+        return static_cast<uint64_t>(sizeof(duckdb::GeoTypeInfo)) + 16ULL +
+               static_cast<uint64_t>(crs.GetDefinition().size()) +
+               static_cast<uint64_t>(crs.GetIdentifier().size());
+    } catch (...) {
+        return 0;
+    }
+}
 "#;
 
     fs::write(&cpp_path, cpp_src).expect("Failed to write flight_duckdb_shim.cpp");
@@ -116,8 +146,10 @@ extern "C" uint64_t flight_duckdb_struct_child_name_len(const void *logical_type
         .warnings(false)
         .flag_if_supported("-w");
 
-    let is_windows = target.contains("windows");
-    if is_windows && cfg.get_compiler().is_like_msvc() {
+    // Match `libduckdb-sys/build.rs:22-32` (`CARGO_CFG_WINDOWS` & `CARGO_CFG_TARGET_ENV == "msvc"`).
+    let is_windows = env::var("CARGO_CFG_WINDOWS").is_ok();
+    let is_msvc = env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|v| v == "msvc");
+    if is_windows && is_msvc {
         cfg.flag("/EHsc");
     }
 

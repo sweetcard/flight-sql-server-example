@@ -122,7 +122,7 @@ impl Lookup {
     }
 }
 impl Publish {
-    pub fn validate(&self, dirs: &[String]) -> Result<()> {
+    pub fn validate(&mut self, dirs: &[String]) -> Result<()> {
         let mut cols = HashSet::new();
         if !token(&self.request_id, 128)
             || !token(&self.attempt_id, 128)
@@ -154,6 +154,11 @@ impl Publish {
             })
         {
             return Err(Failure::Invalid);
+        }
+        for dep in &mut self.immutable_deps_closure {
+            if let Some(digest) = &mut dep.definition_digest {
+                digest.make_ascii_lowercase();
+            }
         }
         if let Some(m) = &self.manifest_ref {
             if !token(&m.manifest_digest, 128) || m.allowed_manifest_uris.is_empty() {
@@ -309,5 +314,35 @@ impl Intent {
             updated_by: by.into(),
             created_at: super::now_epoch_secs().to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave2_r2_hex_closure() {
+        let mut p: Publish = serde_json::from_value(serde_json::json!({
+            "requestId":"request", "requestDigest":"digest", "attemptId":"attempt",
+            "targetViewName":"biz", "controlledSelectSql":"SELECT * FROM v",
+            "createMode":"CREATE_STRICT", "columnCommentsMap":{},
+            "expectedOldRev":0, "expectedOldPublishGen":0, "newBusinessPublishGen":1,
+            "immutableDepsClosure":[
+                {"viewName":"V", "definitionDigest":"AB".repeat(32), "manifestDigest":"AB"},
+                {"viewName":"v", "definitionDigest":"ab".repeat(32)}
+            ]
+        }))
+        .unwrap();
+        p.validate(&[]).unwrap();
+        for dep in &p.immutable_deps_closure {
+            assert_eq!(dep.definition_digest, Some("ab".repeat(32)));
+        }
+        assert_eq!(
+            p.immutable_deps_closure[0].manifest_digest.as_deref(),
+            Some("AB")
+        );
+        p.immutable_deps_closure[0].definition_digest = Some("x".repeat(64));
+        assert!(matches!(p.validate(&[]), Err(Failure::Invalid)));
     }
 }

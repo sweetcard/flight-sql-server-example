@@ -87,11 +87,11 @@ async fn ensure_order(c: &mut mysql_async::Conn, auto: bool) -> Result<(), Fligh
     ))
 }
 
-enum TxAttemptError {
+enum TxAttemptError<E = FlightSqlError> {
     /// Deterministic pre-commit contention error (transaction guaranteed rolled back -> safe to retry).
-    PreCommitRetryable(FlightSqlError),
+    PreCommitRetryable(E),
     /// Non-retryable error or ambiguous `COMMIT` ACK-loss error (NEVER blindly re-execute, P1-03).
-    Fatal(FlightSqlError),
+    Fatal(E),
 }
 
 /// Only pre-commit lock/deadlock/timeout contention errors are safe to retry automatically.
@@ -120,10 +120,10 @@ fn classify_precommit_err(context: &str, err: mysql_async::Error) -> TxAttemptEr
     }
 }
 
-async fn retry_catalog_tx<F, Fut, T>(op_name: &str, mut f: F) -> Result<T, FlightSqlError>
+async fn retry_catalog_tx<F, Fut, T, E: std::fmt::Debug>(op_name: &str, mut f: F) -> Result<T, E>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, TxAttemptError>>,
+    Fut: Future<Output = Result<T, TxAttemptError<E>>>,
 {
     let mut attempt = 0u32;
     loop {
@@ -140,7 +140,7 @@ where
                     op = op_name,
                     attempt,
                     delay_ms,
-                    error = %e,
+                    error = ?e,
                     "Pre-commit CatalogStore contention error, retrying"
                 );
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -423,7 +423,7 @@ impl MysqlCatalogStore {
 #[async_trait]
 impl CatalogStore for MysqlCatalogStore {
     async fn lookup(&self, q: &publish::Lookup) -> publish::Result<Option<publish::Receipt>> {
-        controlled::lookup(&mut self.pool.get_conn().await?, q, false).await
+        controlled::lookup(&mut self.pool.get_conn().await?, q).await
     }
     async fn controlled(
         &self,

@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
 pub struct Admin {
+    pub readonly: bool,
     pub auth: Arc<AuthConfig>,
     pub throttle: Arc<AuthThrottle>,
     pub health: HealthState,
@@ -58,7 +59,9 @@ async fn dispatch(State(a): State<Admin>, req: Request) -> std::result::Result<R
         return Ok(error("UNAUTHORIZED", 401));
     };
     a.throttle.record_success();
-    if subject != "admin" || a.auth.admin_password.is_none() {
+    let path = req.uri().path().to_owned();
+    let receipt = path == "/admin/v1/publish-receipt";
+    if subject != "admin" || a.auth.admin_password.is_none() || (a.readonly && !receipt) {
         return Err(Failure::Forbidden);
     }
     if !a.health.ready.load(std::sync::atomic::Ordering::SeqCst) {
@@ -67,8 +70,7 @@ async fn dispatch(State(a): State<Admin>, req: Request) -> std::result::Result<R
     let Some(c) = a.coordinator.get().cloned() else {
         return Ok(error("UNSUPPORTED_RUN_MODE", 412));
     };
-    let path = req.uri().path().to_owned();
-    if path.ends_with("/publish-receipt") {
+    if receipt {
         let Json(q) = req
             .extract::<Json<Lookup>, _>()
             .await
@@ -101,4 +103,61 @@ pub fn router(admin: Admin) -> Router {
         .route("/admin/v1/drop-orphan-version-view", post(dispatch))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .with_state(admin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{memory_store::MemoryCatalogStore, CatalogState};
+    use crate::engine::Engine as DuckEngine;
+    use axum::body::{to_bytes, Body};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn wave2_r2_readonly_admin_routes() {
+        let health = HealthState::new();
+        health.set_ready(true);
+        let auth = AuthConfig::new("reader".into(), "read".into(), "k".repeat(32), 60)
+            .with_admin_username(Some("operator".into()))
+            .with_admin_password("write");
+        let coordinator = CatalogCoordinator::new(
+            Arc::new(MemoryCatalogStore::new()),
+            Arc::new(DuckEngine::open(Default::default()).unwrap()),
+            Arc::new(CatalogState::new()),
+            "test".into(),
+        );
+        let app = router(Admin {
+            readonly: true,
+            auth: Arc::new(auth),
+            throttle: Arc::new(AuthThrottle::new()),
+            health,
+            coordinator: Arc::new(OnceLock::from(Arc::new(coordinator))),
+        });
+        for (path, status, expected) in [
+            ("publish-view", 403, json!({"code":"PERMISSION_DENIED"})),
+            (
+                "drop-orphan-version-view",
+                403,
+                json!({"code":"PERMISSION_DENIED"}),
+            ),
+            (
+                "publish-receipt",
+                200,
+                json!({"found":false,"receipt":null}),
+            ),
+        ] {
+            let req = Request::post(format!("/admin/v1/{path}"))
+                .header(
+                    "authorization",
+                    format!("Basic {}", STANDARD.encode("operator:write")),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"requestId":"check"}"#))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status().as_u16(), status, "{path}");
+            let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        }
+    }
 }

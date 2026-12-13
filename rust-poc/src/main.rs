@@ -166,6 +166,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         throttle: throttle.clone(),
         health: health_state.clone(),
         coordinator: slot.clone(),
+        readonly: cfg.readonly,
     });
     let mut health = health_router(health_state.clone());
     if cfg.admin_port == 0 {

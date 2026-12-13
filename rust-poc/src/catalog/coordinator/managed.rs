@@ -103,7 +103,7 @@ impl CatalogCoordinator {
         q.validate()?;
         self.store.lookup(&q).await
     }
-    pub async fn publish(self: Arc<Self>, p: Publish) -> Result<(Receipt, bool)> {
+    pub async fn publish(self: Arc<Self>, mut p: Publish) -> Result<(Receipt, bool)> {
         p.validate(&self.engine.config.allowed_directories)?;
         let _permit = self
             .ddl_queue

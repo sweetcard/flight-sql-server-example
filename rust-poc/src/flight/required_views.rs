@@ -45,10 +45,15 @@ pub fn merge(a: &[RequiredViewSpec], b: &[RequiredViewSpec]) -> Result<Specs, St
             return Err(invalid());
         }
         let k = key(&v.view_name);
-        let e = map.entry(k.clone()).or_insert_with(|| v.clone());
-        e.view_name = k;
+        let e = map.entry(k.clone()).or_insert_with(|| RequiredViewSpec {
+            view_name: k,
+            min_rev: v.min_rev,
+            definition_digest: None,
+            manifest_digest: None,
+        });
         e.min_rev = e.min_rev.max(v.min_rev);
-        stricter(&mut e.definition_digest, &v.definition_digest)?;
+        let digest = v.definition_digest.as_ref().map(|s| s.to_ascii_lowercase());
+        stricter(&mut e.definition_digest, &digest)?;
         stricter(&mut e.manifest_digest, &v.manifest_digest)?;
     }
     if map.len() > 128 {
@@ -146,6 +151,28 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wave2_r2_case_insensitive_hex_headers() {
+        let mut h = MetadataMap::new();
+        let specs = serde_json::json!([
+            {"viewName":"V", "minRev":2, "definitionDigest":"AB".repeat(32)},
+            {"viewName":"v", "minRev":3, "definitionDigest":"ab".repeat(32)}
+        ]);
+        h.insert("x-required-views", specs.to_string().parse().unwrap());
+        let binary = serde_json::json!([specs[1]]);
+        h.insert_bin(
+            "x-required-views-bin",
+            tonic::metadata::MetadataValue::from_bytes(binary.to_string().as_bytes()),
+        );
+        let merged = parse(&h).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].definition_digest, Some("ab".repeat(32)));
+        assert_eq!(merged[0].min_rev, 3);
+        let mut conflicting = merged.clone();
+        conflicting[0].definition_digest = Some("cd".repeat(32));
+        assert!(merge(&merged, &conflicting).is_err());
+    }
+
     #[test]
     fn wave2_merge_headers() {
         let mut h = MetadataMap::new();

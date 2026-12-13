@@ -284,9 +284,10 @@ pub async fn do_get_schemas(
 pub fn get_flight_info_tables(
     query: CommandGetTables,
     request: Request<FlightDescriptor>,
+    signed: Option<Vec<u8>>,
 ) -> Result<Response<FlightInfo>, Status> {
     let fd = request.into_inner();
-    let ticket = Ticket::new(query.as_any().encode_to_vec());
+    let ticket = Ticket::new(signed.unwrap_or_else(|| query.as_any().encode_to_vec()));
     let builder: GetTablesBuilder = query.into_builder();
     let schema = builder.schema();
     let info = FlightInfo::new()
@@ -297,14 +298,28 @@ pub fn get_flight_info_tables(
     Ok(Response::new(info))
 }
 
+#[cfg(test)]
 pub async fn do_get_tables(
     executor: &Executor,
     query: CommandGetTables,
+    timeout: Option<Duration>,
+) -> Result<Response<DoGetStream>, Status> {
+    do_get_tables_filtered(executor, query, timeout, false).await
+}
+pub async fn do_get_tables_filtered(
+    executor: &Executor,
+    query: CommandGetTables,
     client_timeout: Option<Duration>,
+    restricted: bool,
 ) -> Result<Response<DoGetStream>, Status> {
     let deadline = compute_deadline(executor.effective_metadata_timeout(client_timeout));
     let include_schema = query.include_schema;
     let mut sql = "SELECT table_catalog AS catalog_name, table_schema AS db_schema_name, table_name, table_type FROM information_schema.tables WHERE 1=1".to_string();
+    if restricted {
+        sql.push_str(
+            " AND table_catalog=current_database() AND table_schema='main' AND table_type='VIEW'",
+        );
+    }
     let mut params = Vec::new();
 
     if let Some(catalog) = &query.catalog {
@@ -448,6 +463,7 @@ pub async fn do_get_tables(
                             };
                             let tbl = t_arr.value(row_idx);
                             let ttype = tt_arr.value(row_idx);
+                            if restricted && !engine.managed_views.identity(tbl).is_some_and(|id|id.catalog==cat){continue;}
                             let row_bytes = cat
                                 .len()
                                 .saturating_add(sch.len())
@@ -469,6 +485,11 @@ pub async fn do_get_tables(
                         // own MemoryReservation for the full lifetime of this GetTables snapshot!
                         let snapshot_cache = ReadOnlySnapshotCache::new_lazy(memory_budget.clone());
 
+                        if table_rows.len()>=64{
+                            work_res.reserve_more(table_rows.len().saturating_mul(32)).map_err(Status::resource_exhausted)?;
+                            let names:Vec<_>=table_rows.iter().filter(|(_,s,_,t)|s=="main"&&t=="VIEW").map(|(_,_,n,_)|n.as_str()).collect();
+                            snapshot_cache.prefetch_main_views(&raw,&names).map_err(|e|crate::engine::executor::resource_error(&e).unwrap_or_else(||Status::internal(sanitize_error_message(&e))))?;
+                        }
                         for (cat, sch, tbl, ttype) in table_rows {
                             cancel_ctx.check_abort(deadline)?;
                             let (raw_tbl_schema, _raw_schema_res) = match introspect_table_schema_cached(

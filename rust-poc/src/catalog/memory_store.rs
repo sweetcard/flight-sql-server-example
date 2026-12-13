@@ -12,6 +12,7 @@ use crate::error::FlightSqlError;
 #[allow(dead_code)]
 struct Inner {
     rev: i64,
+    receipts: HashMap<String, super::publish::Receipt>,
     views: HashMap<String, ViewRecord>,
 }
 
@@ -36,6 +37,7 @@ impl MemoryCatalogStore {
         Self {
             inner: Mutex::new(Inner {
                 rev: 0,
+                receipts: HashMap::new(),
                 views: HashMap::new(),
             }),
         }
@@ -53,6 +55,46 @@ impl MemoryCatalogStore {
 
 #[async_trait]
 impl CatalogStore for MemoryCatalogStore {
+    async fn lookup(
+        &self,
+        q: &super::publish::Lookup,
+    ) -> super::publish::Result<Option<super::publish::Receipt>> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(g.receipts
+            .values()
+            .filter(|r| {
+                q.request_id.as_ref().is_none_or(|id| id == &r.request_id)
+                    && q.target_view_name.as_ref().is_none_or(|n| {
+                        n.eq_ignore_ascii_case(&r.target_view_name)
+                            && q.request_digest.as_ref() == Some(&r.request_digest)
+                    })
+            })
+            .max_by_key(|r| r.committed_rev)
+            .cloned())
+    }
+    async fn controlled(
+        &self,
+        i: &super::publish::Intent,
+        by: &str,
+    ) -> super::publish::Result<(super::publish::Receipt, bool)> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = g.receipts.get(&i.request_id) {
+            return Ok((i.replay(r.clone())?, true));
+        }
+        let attempt = g
+            .receipts
+            .values()
+            .find(|r| r.committed_rev == i.expected && r.status == "COMMITTED")
+            .map(|r| r.attempt_id.as_str());
+        let prev = i.check(&g.views, attempt)?;
+        g.rev += 1;
+        let mut rec = i.record.clone();
+        rec.revision = g.rev;
+        let r = i.receipt(prev, g.rev, by);
+        g.views.insert(canonical_view_key(&rec.view_name), rec);
+        g.receipts.insert(i.request_id.clone(), r.clone());
+        Ok((r, false))
+    }
     async fn ensure_schema(&self) -> Result<(), FlightSqlError> {
         Ok(())
     }
@@ -156,6 +198,10 @@ impl CatalogStore for MemoryCatalogStore {
                     staged.insert(
                         vkey,
                         ViewRecord {
+                            publish_gen: 0,
+                            definition_digest: None,
+                            manifest_digest: None,
+                            allowed_manifest_uris: None,
                             view_name: view_name.clone(),
                             view_sql: view_sql.clone(),
                             view_comment: view_comment.clone(),
@@ -254,6 +300,10 @@ impl CatalogStore for MemoryCatalogStore {
                     staged.insert(
                         vkey,
                         ViewRecord {
+                            publish_gen: 0,
+                            definition_digest: None,
+                            manifest_digest: None,
+                            allowed_manifest_uris: None,
                             view_name: view_name.clone(),
                             view_sql: String::new(),
                             view_comment: None,
@@ -310,6 +360,10 @@ impl CatalogStore for MemoryCatalogStore {
                     staged.insert(
                         new_key.clone(),
                         ViewRecord {
+                            publish_gen: 0,
+                            definition_digest: None,
+                            manifest_digest: None,
+                            allowed_manifest_uris: None,
                             view_name: new_name.clone(),
                             view_sql: new_view_sql.clone(),
                             view_comment: src.view_comment,
@@ -330,6 +384,10 @@ impl CatalogStore for MemoryCatalogStore {
                         staged.insert(
                             old_key,
                             ViewRecord {
+                                publish_gen: 0,
+                                definition_digest: None,
+                                manifest_digest: None,
+                                allowed_manifest_uris: None,
                                 view_name: src.view_name.clone(),
                                 view_sql: String::new(),
                                 view_comment: None,

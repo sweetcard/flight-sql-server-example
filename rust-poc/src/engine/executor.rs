@@ -18,7 +18,7 @@ use crate::engine::classify::{check_policy, classify_sql, SqlClassification, Sta
 use crate::engine::params::{count_param_rows, estimate_expanded_param_bytes, extract_param_row};
 use crate::engine::pool::ExecSlot;
 use crate::engine::readonly_exec::{
-    execute_raw_query_streaming, is_sql_proven_side_effect_free, prepare_and_verify_readonly,
+    execute_raw_query_streaming, is_sql_proven_side_effect_free, prepare_proven,
     reject_native_transaction_control, RawPreparedStmt, ReadOnlyTxnRollbackGuard,
 };
 use crate::engine::schema::introspect_prepared_schemas;
@@ -578,7 +578,10 @@ impl Drop for InterruptibleBatchStream {
 }
 
 /// Unified query/DML/DDL execution pipeline shared across all Flight SQL RPC endpoints.
+pub type ViewProof = Arc<std::collections::HashMap<String, crate::catalog::AppliedViewMeta>>;
+#[derive(Clone)]
 pub struct Executor {
+    pub proof: ViewProof,
     pub engine: Arc<Engine>,
     pub query_gate: Arc<QueryGate>,
     /// Independent concurrency limiter for Prepare and Metadata (`GetTables`) calls (FA-P1-07).
@@ -601,6 +604,7 @@ impl Executor {
         Self {
             engine,
             query_gate,
+            proof: Default::default(),
             prepare_semaphore: Arc::new(tokio::sync::Semaphore::new(prep_permits)),
             audit: Arc::new(ExecAuditCounters {
                 binder_prepare_starts: metrics.binder_prepare_starts.clone(),
@@ -906,7 +910,8 @@ impl Executor {
             tracing::info!("[Prepare] {}", redact_sql(sql));
         }
 
-        let enforce_readonly_native = self.engine.config.readonly
+        let enforce_readonly_native = !self.proof.is_empty()
+            || self.engine.config.readonly
             || (self.engine.config.has_admin_password && role != "admin");
         let prepare_deadline = compute_deadline(self.effective_prepare_timeout(&cls, client_timeout));
 
@@ -1216,6 +1221,7 @@ impl Executor {
             .await?
             .map_err(|_| Status::unavailable("Server prepare semaphore closed"))?;
 
+            let proof = self.proof.clone();
             let res: Result<crate::engine::schema::IntrospectedSchema, Result<String, Status>> =
                 match &target {
                     ConnTarget::Txn(txn_lease) => {
@@ -1284,12 +1290,13 @@ impl Executor {
                                     return Err(Err(st));
                                 }
                                 let out = (|| {
-                                    let verified = prepare_and_verify_readonly(
+                                    let verified = prepare_proven(
                                         &guard.raw,
                                         &sql_owned,
                                         &cls_clone,
                                         Some(audit.binder_prepare_starts.inner()),
                                         &budget_tx,
+                                        proof,
                                     )?;
                                     verified.introspect_schemas(&budget_tx)
                                 })()
@@ -1337,12 +1344,13 @@ impl Executor {
                                 let (raw, _active) = cancel_ctx.open_guarded(&engine).map_err(Err)?;
                                 let out = (|| {
                                     let _ro_txn = ReadOnlyTxnRollbackGuard::begin(&raw)?;
-                                    let verified = prepare_and_verify_readonly(
+                                    let verified = prepare_proven(
                                         &raw,
                                         &sql_owned,
                                         &cls_clone,
                                         Some(audit.binder_prepare_starts.inner()),
                                         &engine.memory_budget,
+                                        proof,
                                     )?;
                                     verified.introspect_schemas(&engine.memory_budget)
                                 })()
@@ -1389,6 +1397,9 @@ impl Executor {
                             .await?;
                         }
                         continue;
+                    }
+                    if err_msg.starts_with("CATALOG_VIEW_PROOF_MISMATCH:") {
+                        return Err(Status::failed_precondition(err_msg));
                     }
                     if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
                         return Err(Status::permission_denied(sanitize_error_message(msg.trim())));
@@ -1540,7 +1551,8 @@ impl Executor {
         // P0-01 + FA-P1-14: Restricted (readonly / non-admin) OR replayable-ticket (`force_readonly_exec`)
         // execution ALWAYS runs on ONE connection inside `BEGIN TRANSACTION READ ONLY`, verifying +
         // executing the EXACT SAME `duckdb_prepared_statement` handle!
-        let enforce_readonly_native = force_readonly_exec
+        let enforce_readonly_native = !self.proof.is_empty()
+            || force_readonly_exec
             || self.engine.config.readonly
             || (self.engine.config.has_admin_password && role != "admin");
 
@@ -1657,6 +1669,7 @@ impl Executor {
         ),
         Status,
     > {
+        let proof = self.proof.clone();
         let deadline = compute_deadline(timeout);
 
         let permit = await_with_deadline(
@@ -1793,15 +1806,18 @@ impl Executor {
                         }
                     };
 
-                let verified = prepare_and_verify_readonly(
+                let verified = prepare_proven(
                     raw,
                     &sql_owned,
                     &cls_clone,
                     Some(audit.binder_prepare_starts.inner()),
                     &memory_budget,
+                    proof,
                 )
                 .map_err(|err_msg| {
-                    if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
+                    if err_msg.starts_with("CATALOG_VIEW_PROOF_MISMATCH:") {
+                        Status::failed_precondition(err_msg)
+                    } else if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
                         Status::permission_denied(sanitize_error_message(msg.trim()))
                     } else if let Some(status) = resource_error(&err_msg) {
                         status
@@ -3817,6 +3833,10 @@ mod tests {
 
         // Stage a view containing `nextval('retry_seq')` ONLY in the authoritative store (not yet synced locally)
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_late_side_effect".into(),
             view_sql: "CREATE VIEW v_late_side_effect AS SELECT nextval('retry_seq') AS n".into(),
             view_comment: None,
@@ -3853,6 +3873,10 @@ mod tests {
 
         // Positive post-sync retry: a safe view added in the store syncs, re-verifies, and executes cleanly!
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_late_safe".into(),
             view_sql: "CREATE VIEW v_late_safe AS SELECT 99 AS val".into(),
             view_comment: None,

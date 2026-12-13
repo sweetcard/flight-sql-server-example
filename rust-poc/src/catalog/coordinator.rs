@@ -1,3 +1,4 @@
+mod managed;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -756,6 +757,8 @@ async fn execute_catalog_ddl_locked(
                     && e.to_string().contains("STALE_BASE_REV") =>
             {
                 check_precommit_abort("stale_retry_refresh")?;
+                let jitter = 2 + u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 14);
+                tokio::time::sleep(std::time::Duration::from_millis(jitter)).await;
                 tracing::debug!(
                     op_id = %op_id,
                     attempt = attempt + 1,
@@ -811,6 +814,26 @@ async fn execute_catalog_ddl_locked(
             let mut max_rev = 0i64;
             for res in &assigned {
                 if res.applied {
+                    let k = canonical_view_key(&res.view_name);
+                    let previous = state.applied_view_meta.remove(&k);
+                    if let Some(id) = engine.managed_views.advance_identity(&k, res.revision) {
+                        let digest: String = id.hash.iter().map(|b| format!("{b:02x}")).collect();
+                        let publish_gen = previous
+                            .filter(|(_, m)| {
+                                m.definition_digest == digest
+                                    && m.manifest_digest == id.manifest_digest
+                            })
+                            .map_or(0, |(_, m)| m.publish_gen);
+                        state.applied_view_meta.insert(
+                            k,
+                            super::AppliedViewMeta {
+                                revision: res.revision,
+                                publish_gen,
+                                definition_digest: digest,
+                                manifest_digest: id.manifest_digest,
+                            },
+                        );
+                    }
                     state.confirm_applied(&res.view_name, res.revision);
                     if res.revision > max_rev {
                         max_rev = res.revision;
@@ -1999,6 +2022,10 @@ mod tests {
             conn.execute_batch("CREATE VIEW v_quar AS SELECT 1 AS val").unwrap();
         }
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_quar".into(),
             view_sql: "CREATE VIEW v_quar AS SELECT val FROM missing_dep_tbl".into(),
             view_comment: None,

@@ -24,7 +24,7 @@ use flight::ticket::TicketSigner;
 use flight::DuckDBFlightSqlServer;
 use middleware::auth::{AuthConfig, AuthLayer, AuthThrottle};
 use middleware::correlation::CorrelationLayer;
-use middleware::health::{serve_health, HealthState};
+use middleware::health::{health_router, listen, HealthState};
 use middleware::metrics::MetricsState;
 use middleware::metrics_layer::MetricsLayer;
 use middleware::query_gate::QueryGate;
@@ -122,6 +122,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         max_exec_memory_bytes: cfg.max_exec_memory_bytes,
         print_queries: cfg.print_queries,
         run_mode,
+        admin_restrict_to_managed_actions: cfg.admin_restrict_to_managed_actions,
         has_admin_password: !cfg.admin_password.is_empty(),
     };
 
@@ -146,16 +147,38 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .pool_size
         .set(cfg.connection_pool_size as i64);
 
-    // Spawn HTTP health & metrics server early so /healthz=200 & /ready=503 during startup sync
-    {
-        let health_port = cfg.health_port;
-        let hs = health_state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = serve_health(health_port, hs).await {
-                tracing::error!("Health server error: {e}");
-            }
-        });
+    let auth_config = Arc::new(
+        AuthConfig::new(
+            cfg.username.clone(),
+            cfg.password.clone(),
+            cfg.effective_secret(),
+            cfg.jwt_ttl_secs,
+        )
+        .with_admin_username(cfg.admin_username.clone())
+        .with_admin_password(&cfg.admin_password)
+        .with_previous_secret(&cfg.secret_key_previous)
+        .with_previous_secret_expiry(cfg.secret_key_previous_expires_at),
+    );
+    let throttle = Arc::new(AuthThrottle::new());
+    let slot = Arc::new(std::sync::OnceLock::new());
+    let admin = middleware::admin_api::router(middleware::admin_api::Admin {
+        auth: auth_config.clone(),
+        throttle: throttle.clone(),
+        health: health_state.clone(),
+        coordinator: slot.clone(),
+    });
+    let mut health = health_router(health_state.clone());
+    if cfg.admin_port == 0 {
+        health = health.merge(admin);
+    } else {
+        let ip = if cfg.admin_hostname.is_empty() {
+            cfg.listen_addr()?.ip()
+        } else {
+            cfg.admin_hostname.parse()?
+        };
+        listen(std::net::SocketAddr::new(ip, cfg.admin_port), admin).await?;
     }
+    listen(([0, 0, 0, 0], cfg.health_port).into(), health).await?;
 
     // Graceful shutdown (marks /ready=false immediately on SIGTERM, waits preStop, then drains)
     let shutdown = shutdown_token(
@@ -215,24 +238,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             shutdown.clone(),
         ));
 
+        let _ = slot.set(coord.clone());
         (Some(coord), Some(syncer))
     } else {
         (None, None)
     };
 
     // Auth + TicketSigner (with bounded rotation expiry for previous secret, FA-P1-13)
-    let auth_config = Arc::new(
-        AuthConfig::new(
-            cfg.username.clone(),
-            cfg.password.clone(),
-            cfg.effective_secret(),
-            cfg.jwt_ttl_secs,
-        )
-        .with_admin_username(cfg.admin_username.clone())
-        .with_admin_password(&cfg.admin_password)
-        .with_previous_secret(&cfg.secret_key_previous)
-        .with_previous_secret_expiry(cfg.secret_key_previous_expires_at),
-    );
     let signer = TicketSigner::new(
         auth_config.keys.ticket_hmac_key.clone(),
         auth_config
@@ -301,12 +313,13 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .max_encoding_message_size(max_message);
     let auth_layer = AuthLayer {
         config: auth_config,
-        throttle: Arc::new(AuthThrottle::new()),
+        throttle,
         metrics: metrics_state.metrics.clone(),
     };
     let metrics_layer = MetricsLayer::new(metrics_state.metrics.clone());
 
     let mut builder = Server::builder()
+        .http2_max_header_list_size(192 * 1024u32)
         .max_concurrent_streams(64)
         .initial_stream_window_size(1024 * 1024)
         .initial_connection_window_size(8 * 1024 * 1024)

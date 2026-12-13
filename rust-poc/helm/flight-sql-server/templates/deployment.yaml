@@ -30,6 +30,11 @@ spec:
             - containerPort: {{ .Values.service.healthPort }}
               name: health
               protocol: TCP
+            {{- if gt (int .Values.config.adminPort) 0 }}
+            - containerPort: {{ .Values.config.adminPort }}
+              name: admin
+              protocol: TCP
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ .Release.Name }}-config

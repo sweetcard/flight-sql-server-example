@@ -245,6 +245,7 @@ pub struct EngineConfig {
     pub max_exec_memory_bytes: usize,
     pub print_queries: bool,
     pub run_mode: RunMode,
+    pub admin_restrict_to_managed_actions: bool,
     pub has_admin_password: bool,
 }
 
@@ -304,6 +305,7 @@ impl Default for EngineConfig {
             print_queries: false,
             run_mode: RunMode::SingleNode,
             has_admin_password: false,
+            admin_restrict_to_managed_actions: false,
         }
     }
 }

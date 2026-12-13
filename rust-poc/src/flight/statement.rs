@@ -1,3 +1,4 @@
+use super::required_views as rv;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -152,6 +153,7 @@ fn estimate_prepared_meta_bytes(sql: &str, schema: &Schema) -> Result<usize, Sta
 }
 
 pub struct PreparedEntry {
+    required_views: rv::Specs,
     pub sql: String,
     pub dataset_schema: Arc<Schema>,
     pub has_params: bool,
@@ -1326,7 +1328,8 @@ async fn determine_query_is_write(
     if cls.is_write || cls.kind != StatementKind::Query {
         return true;
     }
-    let enforce_readonly_native = executor.engine.config.readonly
+    let enforce_readonly_native = !executor.proof.is_empty()
+        || executor.engine.config.readonly
         || (executor.engine.config.has_admin_password && role != "admin");
     if enforce_readonly_native {
         // Restricted callers unconditionally execute inside `BEGIN TRANSACTION READ ONLY` + AST verification.
@@ -1422,7 +1425,8 @@ async fn ensure_prepared_entry_coalesced(
                         .prepare_statement(&sql, target, req_sub, req_role, client_timeout)
                         .await?;
                     let final_meta_bytes =
-                        estimate_prepared_meta_bytes(&sql, &prep.dataset_schema)?;
+                        estimate_prepared_meta_bytes(&sql, &prep.dataset_schema)?
+                            + rv::cost(&payload.required_views);
                     if final_meta_bytes > meta_reservation.bytes() {
                         meta_reservation
                             .reserve_more(final_meta_bytes - meta_reservation.bytes())
@@ -1435,6 +1439,7 @@ async fn ensure_prepared_entry_coalesced(
                     prepared_store.insert_reserved(
                         payload.id,
                         PreparedEntry {
+                            required_views: payload.required_views.clone(),
                             sql,
                             dataset_schema: prep.dataset_schema,
                             has_params,
@@ -1492,6 +1497,9 @@ pub async fn get_flight_info_statement(
     validate_inline_sql(&query.query)?;
     let (sub, role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
+    let required = rv::parse(request.metadata())?;
+    let (scoped, client_timeout) = executor.proven(&required, client_timeout).await?;
+    let executor = &scoped;
     let txn_id = query.transaction_id.as_ref().map(|b| b.to_vec());
     let target = resolve_target(txns, txn_id.as_deref(), &sub, &role)?;
 
@@ -1526,6 +1534,7 @@ pub async fn get_flight_info_statement(
             &sub,
             &role,
             3600,
+            &required,
         )
         .map_err(Status::from)?;
 
@@ -1564,11 +1573,21 @@ pub async fn do_get_statement(
 ) -> Result<Response<DoGetStream>, Status> {
     let (req_sub, req_role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
-    let payload = signer
+    let mut payload = signer
         .verify_handle(&ticket.statement_handle)
         .map_err(Status::from)?;
 
     authorize_handle(&payload, &req_sub, &req_role, HandleKind::Statement)?;
+    payload.required_views = rv::merge(&payload.required_views, &rv::parse(request.metadata())?)?;
+    if !payload.required_views.is_empty() && payload.spool_key.is_some() {
+        return Err(Status::failed_precondition(
+            "CATALOG_VIEW_PROOF_MISMATCH: unproven spool",
+        ));
+    }
+    let (scoped, client_timeout) = executor
+        .proven(&payload.required_views, client_timeout)
+        .await?;
+    let executor = &scoped;
 
     let sql = payload
         .decode_sql()
@@ -1648,6 +1667,11 @@ pub async fn do_put_statement_update(
     request: Request<PeekableFlightDataStream>,
 ) -> Result<i64, Status> {
     let (sub, role) = extract_auth(&request);
+    if !rv::parse(request.metadata())?.is_empty() {
+        return Err(Status::failed_precondition(
+            "View proofs require the query RPC",
+        ));
+    }
     let client_timeout = parse_grpc_timeout(request.metadata());
     do_put_statement_update_inner(executor, txns, ticket, &sub, &role, client_timeout).await
 }
@@ -1690,6 +1714,9 @@ pub async fn do_action_create_prepared_statement(
 
     let (sub, role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
+    let required = rv::parse(request.metadata())?;
+    let (scoped, client_timeout) = executor.proven(&required, client_timeout).await?;
+    let executor = &scoped;
     let txn_id = query.transaction_id.as_ref().map(|b| b.to_vec());
     let target = resolve_target(txns, txn_id.as_deref(), &sub, &role)?;
 
@@ -1698,7 +1725,8 @@ pub async fn do_action_create_prepared_statement(
         .prepare_statement(&query.query, target, &sub, &role, client_timeout)
         .await?;
 
-    let final_meta_bytes = estimate_prepared_meta_bytes(&query.query, &prep.dataset_schema)?;
+    let final_meta_bytes =
+        estimate_prepared_meta_bytes(&query.query, &prep.dataset_schema)? + rv::cost(&required);
     if final_meta_bytes > meta_reservation.bytes() {
         meta_reservation
             .reserve_more(final_meta_bytes - meta_reservation.bytes())
@@ -1726,6 +1754,7 @@ pub async fn do_action_create_prepared_statement(
             &sub,
             &role,
             handle_max_lifetime,
+            &required,
         )
         .map_err(Status::from)?;
 
@@ -1742,6 +1771,7 @@ pub async fn do_action_create_prepared_statement(
     prepared_store.insert_reserved(
         id,
         PreparedEntry {
+            required_views: required,
             sql: query.query,
             dataset_schema: prep.dataset_schema,
             has_params,
@@ -1816,11 +1846,24 @@ pub async fn do_put_prepared_statement_query(
         .and_then(|v| v.to_str().ok())
         .map(|ua| ua.contains("grpc-java"))
         .unwrap_or(false);
-    let payload = signer
+    let mut payload = signer
         .verify_handle(&query.prepared_statement_handle)
         .map_err(Status::from)?;
 
     authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
+    payload.required_views = rv::merge(&payload.required_views, &rv::parse(request.metadata())?)?;
+    if let Some(e) = prepared_store.get_mut(&payload.id) {
+        payload.required_views = rv::merge(&payload.required_views, &e.required_views)?;
+    }
+    if !payload.required_views.is_empty() && payload.spool_key.is_some() {
+        return Err(Status::failed_precondition(
+            "CATALOG_VIEW_PROOF_MISMATCH: unproven spool",
+        ));
+    }
+    let (scoped, client_timeout) = executor
+        .proven(&payload.required_views, client_timeout)
+        .await?;
+    let executor = &scoped;
     if payload.is_doget_ticket {
         return Err(Status::invalid_argument(
             "DoGet query ticket cannot be used for parameter binding",
@@ -1912,6 +1955,15 @@ async fn do_put_prepared_statement_query_inner(
         }
         // FA-P1-04: Bind `Arc<ReservedBatches>` atomically; any in-flight worker still holds its own
         // `Arc` clone so its `MemoryReservation` stays active until the worker finishes!
+        let merged = rv::merge(&entry.required_views, &payload.required_views)?;
+        let extra = rv::cost(&merged).saturating_sub(rv::cost(&entry.required_views));
+        if extra > 0 {
+            entry
+                .meta_reservation
+                .reserve_more(extra)
+                .map_err(Status::resource_exhausted)?;
+        }
+        entry.required_views = merged;
         entry.bound_params = Some(param_bundle);
         entry.has_params = true;
         entry.bind_id = Some(new_bind_id);
@@ -1952,6 +2004,7 @@ async fn do_put_prepared_statement_query_inner(
             req_sub,
             req_role,
             handle_max_lifetime,
+            &payload.required_views,
         )
         .map_err(Status::from)?;
     Ok(DoPutPreparedStatementResult {
@@ -1970,11 +2023,24 @@ pub async fn get_flight_info_prepared_statement(
 ) -> Result<Response<FlightInfo>, Status> {
     let (req_sub, req_role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
-    let payload = signer
+    let mut payload = signer
         .verify_handle(&query.prepared_statement_handle)
         .map_err(Status::from)?;
 
     authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
+    payload.required_views = rv::merge(&payload.required_views, &rv::parse(request.metadata())?)?;
+    if let Some(e) = prepared_store.get_mut(&payload.id) {
+        payload.required_views = rv::merge(&payload.required_views, &e.required_views)?;
+    }
+    if !payload.required_views.is_empty() && payload.spool_key.is_some() {
+        return Err(Status::failed_precondition(
+            "CATALOG_VIEW_PROOF_MISMATCH: unproven spool",
+        ));
+    }
+    let (scoped, client_timeout) = executor
+        .proven(&payload.required_views, client_timeout)
+        .await?;
+    let executor = &scoped;
     if payload.is_doget_ticket {
         return Err(Status::invalid_argument(
             "DoGet query ticket cannot be passed to GetFlightInfoPreparedStatement",
@@ -2035,6 +2101,12 @@ pub async fn get_flight_info_prepared_statement(
         .await?;
     };
 
+    if !payload.required_views.is_empty() {
+        let target = resolve_target(txns, txn_for_ticket.as_deref(), &req_sub, &req_role)?;
+        executor
+            .prepare_statement(&sql_for_ticket, target, &req_sub, &req_role, client_timeout)
+            .await?;
+    }
     // FA-P1-14: Re-verify side-effect freedom when issuing a new GetFlightInfo ticket (covers
     // views altered between CreatePreparedStatement and GetFlightInfo to call `nextval()`!).
     let is_write = is_write
@@ -2074,6 +2146,7 @@ pub async fn get_flight_info_prepared_statement(
             &req_sub,
             &req_role,
             ticket_ttl,
+            &payload.required_views,
         )
         .map_err(Status::from)?;
 
@@ -2113,11 +2186,24 @@ pub async fn do_get_prepared_statement(
 ) -> Result<Response<DoGetStream>, Status> {
     let (req_sub, req_role) = extract_auth(&request);
     let client_timeout = parse_grpc_timeout(request.metadata());
-    let payload = signer
+    let mut payload = signer
         .verify_handle(&query.prepared_statement_handle)
         .map_err(Status::from)?;
 
     authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
+    payload.required_views = rv::merge(&payload.required_views, &rv::parse(request.metadata())?)?;
+    if let Some(e) = prepared_store.get_mut(&payload.id) {
+        payload.required_views = rv::merge(&payload.required_views, &e.required_views)?;
+    }
+    if !payload.required_views.is_empty() && payload.spool_key.is_some() {
+        return Err(Status::failed_precondition(
+            "CATALOG_VIEW_PROOF_MISMATCH: unproven spool",
+        ));
+    }
+    let (scoped, client_timeout) = executor
+        .proven(&payload.required_views, client_timeout)
+        .await?;
+    let executor = &scoped;
 
     // FA-P1-02: Require a dedicated DoGet ticket minted by `GetFlightInfoPreparedStatement` on ALL
     // `DoGetPreparedStatement` calls (both read and write) so raw `H0` handles can never bypass
@@ -2274,12 +2360,26 @@ pub async fn do_put_prepared_statement_update(
     request: Request<PeekableFlightDataStream>,
 ) -> Result<i64, Status> {
     let (req_sub, req_role) = extract_auth(&request);
+    if !rv::parse(request.metadata())?.is_empty() {
+        return Err(Status::failed_precondition(
+            "View proofs require the query RPC",
+        ));
+    }
     let client_timeout = parse_grpc_timeout(request.metadata());
     let payload = signer
         .verify_handle(&query.prepared_statement_handle)
         .map_err(Status::from)?;
 
     authorize_handle(&payload, &req_sub, &req_role, HandleKind::Prepared)?;
+    if !payload.required_views.is_empty()
+        || prepared_store
+            .get_mut(&payload.id)
+            .is_some_and(|e| !e.required_views.is_empty())
+    {
+        return Err(Status::failed_precondition(
+            "View proofs require the query RPC",
+        ));
+    }
     if payload.is_doget_ticket {
         return Err(Status::invalid_argument(
             "DoGet query ticket cannot be used for DoPutPreparedStatementUpdate",
@@ -3860,6 +3960,7 @@ mod tests {
                 "admin",
                 "admin",
                 300,
+                &[],
             )
             .unwrap();
         let mut dg_sp = Request::new(Ticket::default());

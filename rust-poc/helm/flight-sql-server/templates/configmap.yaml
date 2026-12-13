@@ -12,6 +12,11 @@ data:
   RUN_MODE: {{ .Values.config.runMode | quote }}
   DATABASE_FILENAME: {{ .Values.config.databasePath | quote }}
   DEFAULT_CATALOG: {{ .Values.config.defaultCatalog | quote }}
+  {{- if and (gt (int .Values.config.adminPort) 0) (or (eq (int .Values.config.adminPort) (int .Values.service.grpcPort)) (eq (int .Values.config.adminPort) (int .Values.service.healthPort))) }}
+  {{- fail "ADMIN_PORT conflicts with Flight or health port" }}
+  {{- end }}
+  ADMIN_PORT: {{ .Values.config.adminPort | quote }}
+  ADMIN_HOSTNAME: {{ .Values.config.adminHostname | quote }}
   ADMIN_RESTRICT_TO_MANAGED_ACTIONS: {{ .Values.config.adminRestrictToManagedActions | quote }}
   DUCKDB_SANDBOX: {{ .Values.config.duckdbSandbox | quote }}
   SANDBOX_ALLOWED_DIRECTORIES: {{ .Values.config.sandboxAllowedDirectories | quote }}

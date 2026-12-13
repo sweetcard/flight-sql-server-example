@@ -47,6 +47,10 @@ config:
   databasePath: ""
   defaultCatalog: ""
   adminUsername: ""
+  # 独立 HTTP 管理面，0 复用健康端口。留空绑定地址跟随 Flight。
+  adminPort: 0
+  adminHostname: ""
+  # true 限制管理员只能调用受控发布接口。
   adminRestrictToManagedActions: false
   duckdbSandbox: true
   sandboxAllowedDirectories: "s3://"

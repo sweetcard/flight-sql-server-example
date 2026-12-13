@@ -1,6 +1,7 @@
 pub mod coordinator;
 pub mod memory_store;
 pub mod mysql_store;
+pub mod publish;
 pub mod reconciler;
 pub mod syncer;
 
@@ -20,6 +21,10 @@ pub type CatalogFingerprint = (i64, String);
 /// Canonical persisted metadata for a single DuckDB view in the shared CatalogStore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewRecord {
+    pub publish_gen: i64,
+    pub definition_digest: Option<String>,
+    pub manifest_digest: Option<String>,
+    pub allowed_manifest_uris: Option<Vec<String>>,
     pub view_name: String,
     pub view_sql: String,
     pub view_comment: Option<String>,
@@ -120,8 +125,21 @@ impl CatalogMutation {
 /// Default production implementation: `MysqlCatalogStore` (OceanBase MySQL mode / MySQL 8.0).
 #[async_trait]
 pub trait CatalogStore: Send + Sync {
+    async fn lookup(&self, _q: &publish::Lookup) -> publish::Result<Option<publish::Receipt>> {
+        Err(publish::Failure::Unavailable)
+    }
+    async fn controlled(
+        &self,
+        _intent: &publish::Intent,
+        _by: &str,
+    ) -> publish::Result<(publish::Receipt, bool)> {
+        Err(publish::Failure::Unavailable)
+    }
     /// Ensure required tables / seed rows exist (idempotent).
     async fn ensure_schema(&self) -> Result<(), FlightSqlError>;
+    async fn backfill(&self, _rows: Vec<(String, i64, String)>) -> Result<(), FlightSqlError> {
+        Ok(())
+    }
 
     /// Full consistent snapshot load for cold start (active views + tombstones, P1-23 + P2-07).
     /// Pure read — never pre-acknowledges local application state.
@@ -243,7 +261,26 @@ pub fn canonical_view_key(name: &str) -> String {
 }
 
 /// Only a matching catalog and exact installed definition grant access.
-type ViewIdentities = HashMap<String, (String, [u8; 32])>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedViewMeta {
+    pub revision: i64,
+    pub publish_gen: i64,
+    pub definition_digest: String,
+    pub manifest_digest: Option<String>,
+}
+#[derive(Clone, Default)]
+pub struct ViewIdentity {
+    pub catalog: String,
+    pub hash: [u8; 32],
+    pub manifest_digest: Option<String>,
+    pub uris: Option<Arc<Vec<String>>>,
+    pub revision: i64,
+}
+pub fn sha256(sql: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(sql.as_bytes()))
+}
+type ViewIdentities = HashMap<String, ViewIdentity>;
 
 #[derive(Clone, Default)]
 pub struct ManagedViews(Arc<std::sync::RwLock<ViewIdentities>>);
@@ -261,8 +298,17 @@ impl ManagedViews {
                AND translate(view_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')=?",
             [canonical_view_key(name)], |r| Ok((r.get(0)?, r.get(1)?))
         ).map_err(|_| "Cannot verify installed main view definition".to_string())?;
-        self.0.write().map_err(|_| "View registry unavailable")?
-            .insert(canonical_view_key(name), (db, Sha256::digest(sql.as_bytes()).into()));
+        self.0
+            .write()
+            .map_err(|_| "View registry unavailable")?
+            .insert(
+                canonical_view_key(name),
+                ViewIdentity {
+                    catalog: db,
+                    hash: Sha256::digest(sql.as_bytes()).into(),
+                    ..Default::default()
+                },
+            );
         Ok(())
     }
 
@@ -270,9 +316,19 @@ impl ManagedViews {
     /// then publish it in one step, including when the last view was dropped.
     pub(crate) fn replace_local(&self, rows: impl IntoIterator<Item = (String, String, String)>) -> Result<(), String> {
         use sha2::{Digest, Sha256};
-        let snapshot = rows.into_iter().map(|(db, name, sql)| {
-            (canonical_view_key(&name), (db, Sha256::digest(sql.as_bytes()).into()))
-        }).collect();
+        let snapshot = rows
+            .into_iter()
+            .map(|(db, name, sql)| {
+                (
+                    canonical_view_key(&name),
+                    ViewIdentity {
+                        catalog: db,
+                        hash: Sha256::digest(sql.as_bytes()).into(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
         *self.0.write().map_err(|_| "View registry unavailable")? = snapshot;
         Ok(())
     }
@@ -283,17 +339,78 @@ impl ManagedViews {
         }
     }
 
+    pub fn identity(&self, name: &str) -> Option<ViewIdentity> {
+        self.0.read().ok()?.get(&canonical_view_key(name)).cloned()
+    }
+    pub fn install(
+        &self,
+        db: String,
+        sql: &str,
+        rec: &ViewRecord,
+    ) -> Result<AppliedViewMeta, String> {
+        use sha2::{Digest, Sha256};
+        let digest = sha256(sql);
+        if rec
+            .definition_digest
+            .as_ref()
+            .is_some_and(|expected| expected != &digest)
+        {
+            return Err("Installed definition digest mismatch".into());
+        }
+        if rec.manifest_digest.is_some() != rec.allowed_manifest_uris.is_some()
+            || rec
+                .allowed_manifest_uris
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+        {
+            return Err("Invalid manifest metadata".into());
+        }
+        self.0
+            .write()
+            .map_err(|_| "View registry unavailable")?
+            .insert(
+                canonical_view_key(&rec.view_name),
+                ViewIdentity {
+                    catalog: db,
+                    hash: Sha256::digest(sql.as_bytes()).into(),
+                    revision: rec.revision,
+                    manifest_digest: rec.manifest_digest.clone(),
+                    uris: rec.allowed_manifest_uris.clone().map(Arc::new),
+                },
+            );
+        Ok(AppliedViewMeta {
+            revision: rec.revision,
+            publish_gen: rec.publish_gen,
+            definition_digest: digest,
+            manifest_digest: rec.manifest_digest.clone(),
+        })
+    }
+
+    // The legacy DDL writer already refreshed the installed SQL after commit.
+    // A comment-only mutation advances the revision without losing its manifest.
+    pub fn advance_identity(&self, name: &str, revision: i64) -> Option<ViewIdentity> {
+        let mut views = self.0.write().ok()?;
+        let id = views.get_mut(&canonical_view_key(name))?;
+        id.revision = revision;
+        Some(id.clone())
+    }
+
     pub fn matches(&self, db: &str, name: &str, sql: &str) -> bool {
         use sha2::{Digest, Sha256};
         let key = canonical_view_key(name);
         let digest = Sha256::digest(sql.as_bytes());
-        self.0.read().is_ok_and(|views| views.get(&key)
-            .is_some_and(|(catalog, hash)| catalog == db && hash[..] == digest[..]))
+        self.0.read().is_ok_and(|views| {
+            views
+                .get(&key)
+                .is_some_and(|v| v.catalog == db && v.hash[..] == digest[..])
+        })
     }
 }
 
 /// Runtime observability, local confirmation watermarks, and quarantine state for catalog sync.
 pub struct CatalogState {
+    pub applied_view_meta: DashMap<String, AppliedViewMeta>,
+    pub catalog_digest: Mutex<Option<String>>,
     pub managed_views: ManagedViews,
     pub applied_revision: AtomicI64,
     pub initial_sync_done: AtomicBool,
@@ -321,6 +438,8 @@ pub struct CatalogState {
 impl CatalogState {
     pub fn new() -> Self {
         Self {
+            applied_view_meta: DashMap::new(),
+            catalog_digest: Mutex::new(None),
             managed_views: ManagedViews::default(),
             applied_revision: AtomicI64::new(0),
             initial_sync_done: AtomicBool::new(false),

@@ -1,4 +1,6 @@
 pub mod metadata;
+pub mod required_views;
+use prost::Message;
 pub mod statement;
 pub mod ticket;
 pub mod transaction;
@@ -44,6 +46,18 @@ pub struct DuckDBFlightSqlServer {
 }
 
 impl DuckDBFlightSqlServer {
+    fn data_access<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        if self
+            .executor
+            .engine
+            .config
+            .admin_restrict_to_managed_actions
+            && statement::extract_auth(req).1 == "admin"
+        {
+            return Err(Status::permission_denied("Admin restricted to PublishView, GetPublishReceipt and DropOrphanVersionView on the HTTP management listener"));
+        }
+        Ok(())
+    }
     pub fn new(
         executor: Arc<Executor>,
         signer: TicketSigner,
@@ -185,7 +199,42 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: CommandGetTables,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        metadata::get_flight_info_tables(query, request)
+        let specs = required_views::parse(request.metadata())?;
+        self.executor
+            .proven(&specs, parse_grpc_timeout(request.metadata()))
+            .await?;
+        let signed = if specs.is_empty() {
+            None
+        } else {
+            let (sub, role) = statement::extract_auth(&request);
+            let handle = self
+                .signer
+                .sign_handle_full(
+                    *uuid::Uuid::new_v4().as_bytes(),
+                    ticket::HandleKind::MetadataTables,
+                    None,
+                    Some(query.encode_to_vec()),
+                    None,
+                    false,
+                    None,
+                    false,
+                    true,
+                    None,
+                    &sub,
+                    &role,
+                    3600,
+                    &specs,
+                )
+                .map_err(Status::from)?;
+            Some(
+                arrow_flight::sql::Any {
+                    type_url: "flight_sql/MetadataTables".into(),
+                    value: handle.into(),
+                }
+                .encode_to_vec(),
+            )
+        };
+        metadata::get_flight_info_tables(query, request, signed)
     }
 
     async fn do_get_tables(
@@ -194,7 +243,45 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         let client_timeout = parse_grpc_timeout(request.metadata());
-        metadata::do_get_tables(&self.executor, query, client_timeout).await
+        let mut specs = required_views::parse(request.metadata())?;
+        if let Some(signed) = request.extensions().get::<required_views::Specs>() {
+            specs = required_views::merge(&specs, signed)?;
+        }
+        let (_, remaining) = self.executor.proven(&specs, client_timeout).await?;
+        let cfg = &self.executor.engine.config;
+        let restricted = cfg.readonly
+            || (cfg.has_admin_password && statement::extract_auth(&request).1 != "admin");
+        metadata::do_get_tables_filtered(&self.executor, query, remaining, restricted).await
+    }
+    async fn do_get_fallback(
+        &self,
+        mut request: Request<Ticket>,
+        message: arrow_flight::sql::Any,
+    ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        if message.type_url != "flight_sql/MetadataTables" {
+            return Err(Status::unimplemented("Unknown ticket"));
+        }
+        let payload = self
+            .signer
+            .verify_handle(&message.value)
+            .map_err(Status::from)?;
+        let (sub, role) = statement::extract_auth(&request);
+        if payload.kind != ticket::HandleKind::MetadataTables
+            || payload.sub != sub
+            || payload.role != role
+            || !payload.is_doget_ticket
+        {
+            return Err(Status::permission_denied("Invalid metadata ticket owner"));
+        }
+        let query = CommandGetTables::decode(
+            payload
+                .spool_key
+                .as_deref()
+                .ok_or_else(|| Status::invalid_argument("Missing table command"))?,
+        )
+        .map_err(|_| Status::invalid_argument("Malformed table command"))?;
+        request.extensions_mut().insert(payload.required_views);
+        self.do_get_tables(query, request).await
     }
 
     async fn get_flight_info_table_types(
@@ -286,6 +373,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        self.data_access(&request)?;
         statement::get_flight_info_statement(
             &self.executor,
             &self.txns,
@@ -302,6 +390,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         ticket: TicketStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        self.data_access(&request)?;
         statement::do_get_statement(
             &self.executor,
             &self.txns,
@@ -318,6 +407,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         ticket: CommandStatementUpdate,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        self.data_access(&request)?;
         statement::do_put_statement_update(&self.executor, &self.txns, ticket, request).await
     }
 
@@ -328,6 +418,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: ActionCreatePreparedStatementRequest,
         request: Request<Action>,
     ) -> Result<ActionCreatePreparedStatementResult, Status> {
+        self.data_access(&request)?;
         statement::do_action_create_prepared_statement(
             &self.executor,
             &self.txns,
@@ -344,6 +435,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: ActionClosePreparedStatementRequest,
         request: Request<Action>,
     ) -> Result<(), Status> {
+        self.data_access(&request)?;
         statement::do_action_close_prepared_statement(
             &self.executor,
             &self.prepared,
@@ -359,6 +451,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: CommandPreparedStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        self.data_access(&request)?;
         statement::get_flight_info_prepared_statement(
             &self.executor,
             &self.txns,
@@ -376,6 +469,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: CommandPreparedStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
+        self.data_access(&request)?;
         statement::do_get_prepared_statement(
             &self.executor,
             &self.txns,
@@ -393,6 +487,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: CommandPreparedStatementQuery,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<DoPutPreparedStatementResult, Status> {
+        self.data_access(&request)?;
         statement::do_put_prepared_statement_query(
             &self.executor,
             &self.txns,
@@ -409,6 +504,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: CommandPreparedStatementUpdate,
         request: Request<PeekableFlightDataStream>,
     ) -> Result<i64, Status> {
+        self.data_access(&request)?;
         statement::do_put_prepared_statement_update(
             &self.executor,
             &self.txns,
@@ -427,6 +523,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         _query: ActionBeginTransactionRequest,
         request: Request<Action>,
     ) -> Result<ActionBeginTransactionResult, Status> {
+        self.data_access(&request)?;
         let (sub, role) = statement::extract_auth(&request);
         let txn_id = self
             .txns
@@ -442,6 +539,7 @@ impl FlightSqlService for DuckDBFlightSqlServer {
         query: ActionEndTransactionRequest,
         request: Request<Action>,
     ) -> Result<(), Status> {
+        self.data_access(&request)?;
         let (sub, role) = statement::extract_auth(&request);
         let action = EndTransaction::try_from(query.action).unwrap_or(EndTransaction::Unspecified);
         let commit = match action {

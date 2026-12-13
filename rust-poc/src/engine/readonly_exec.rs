@@ -578,6 +578,7 @@ pub fn query_scalar_string_raw(raw: &RawConn, sql: &str) -> Result<String, Strin
 /// - Owns its `MemoryReservation` directly for the full lifetime of the snapshot so concurrent
 ///   queries and `GetTables(include_schema=true)` share ONE unified global memory cap.
 pub struct ReadOnlySnapshotCache {
+    proof: super::executor::ViewProof,
     budget: Arc<MemoryBudget>,
     reservation: Mutex<MemoryReservation>,
     forbidden_fns: OnceLock<HashSet<String>>,
@@ -596,6 +597,7 @@ impl ReadOnlySnapshotCache {
         let reservation = MemoryReservation::empty(budget.clone());
         Self {
             budget,
+            proof: Default::default(),
             reservation: Mutex::new(reservation),
             forbidden_fns: OnceLock::new(),
             views: OnceLock::new(),
@@ -676,6 +678,42 @@ impl ReadOnlySnapshotCache {
     /// Fetch a single referenced view's SQL definition ON DEMAND, strictly pre-reserving its exact
     /// `octet_length` (plus Arrow export peak overhead) BEFORE DuckDB exports or converts a single
     /// byte of the SQL string (closes FA-P1-04 first-chunk unbudgeted peak!).
+    pub(crate) fn prefetch_main_views(&self, raw: &RawConn, names: &[&str]) -> Result<(), String> {
+        // Ordered metadata already supplies the requested names. Budget each
+        // batch before exporting SQL from this same read-only transaction.
+        for group in names.chunks(128) {
+            let filter=format!(" FROM duckdb_views() WHERE database_name=current_database() AND schema_name='main' AND NOT internal AND NOT temporary AND view_name IN ({})",vec!["?";group.len()].join(","));
+            let params: Vec<_> = group
+                .iter()
+                .map(|s| DuckValue::Text((*s).to_string()))
+                .collect();
+            let (_,bytes)=query_i64_pair_raw(raw,&format!("SELECT count(*)::BIGINT,COALESCE(sum(strlen(database_name)+strlen(view_name)+strlen(sql)+256),0)::BIGINT{filter}"),&params)?;
+            let bytes = usize::try_from(bytes).map_err(|_| "Invalid catalog size")?;
+            let Ok(_temp) = self.try_temp_reserve(bytes.saturating_mul(3).max(512)) else {
+                continue;
+            };
+            if self.reserve_bytes(bytes).is_err() {
+                continue;
+            }
+            let rows = query_string_rows_raw(
+                raw,
+                &format!("SELECT database_name,schema_name,view_name,sql{filter}"),
+                &params,
+            )?;
+            let mut cache = self
+                .view_sql_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for mut row in rows {
+                let sql = row.pop().flatten();
+                if let [Some(db), Some(schema), Some(name)] = row.as_slice() {
+                    cache.insert((db.clone(), schema.clone(), name.clone()), sql);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn get_or_fetch_view_sql(
         &self,
         raw: &RawConn,
@@ -1043,6 +1081,63 @@ impl Iterator for VerifiedArrowStream {
 ///    `duckdb_prepared_statement_type` is strictly read-only.
 /// 5. Returns `VerifiedPreparedStmt` holding THAT EXACT prepared handle for direct zero-TOCTOU
 ///    schema introspection or streaming execution.
+pub fn prepare_proven<'a>(
+    raw: &'a RawConn,
+    sql: &str,
+    cls: &SqlClassification,
+    counter: Option<&AtomicU64>,
+    budget: &Arc<MemoryBudget>,
+    proof: super::executor::ViewProof,
+) -> Result<VerifiedPreparedStmt<'a>, String> {
+    let mut cache = ReadOnlySnapshotCache::new_lazy(budget.clone());
+    cache.proof = proof;
+    prepare_and_verify_readonly_with_cache(raw, sql, cls, counter, &cache)
+}
+
+pub fn verify_publish(
+    engine: &super::Engine,
+    sql: &str,
+    uris: &[String],
+) -> Result<(), crate::catalog::publish::Failure> {
+    use crate::catalog::publish::Failure;
+    if !matches!(
+        leading_keywords(sql, 1).first().map(String::as_str),
+        Some("SELECT" | "WITH" | "VALUES")
+    ) {
+        return Err(Failure::Invalid);
+    }
+    let raw = engine
+        .open_raw_connection()
+        .map_err(|_| Failure::Internal)?;
+    let _txn = ReadOnlyTxnRollbackGuard::begin(&raw).map_err(|_| Failure::Internal)?;
+    let c = CString::new(sql).map_err(|_| Failure::Invalid)?;
+    let mut ptr = ptr::null_mut();
+    let count =
+        unsafe { libduckdb_sys::duckdb_extract_statements(raw.as_ptr(), c.as_ptr(), &mut ptr) };
+    let _guard = ExtractedGuard(ptr);
+    if count != 1 {
+        return Err(Failure::Invalid);
+    }
+    let cache = ReadOnlySnapshotCache::new_lazy(engine.memory_budget.clone());
+    inspect_select_sql_recursive(
+        &raw,
+        sql,
+        &cache,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+        SourceProvenance::ManagedCatalogLeafView,
+        0,
+        Some(uris),
+    )
+    .map_err(|e| {
+        if e.contains("Catalog view not registered") {
+            Failure::Dependency
+        } else {
+            Failure::Forbidden
+        }
+    })
+}
+
 pub fn prepare_and_verify_readonly<'a>(
     raw: &'a RawConn,
     sql: &str,
@@ -1516,6 +1611,7 @@ fn verify_ast_no_side_effects(
         &mut visited_macros,
         SourceProvenance::UserInput,
         0,
+        None,
     )
 }
 
@@ -1583,6 +1679,7 @@ fn inspect_select_sql_recursive(
     visited_macros: &mut HashSet<String>,
     source: SourceProvenance,
     depth: usize,
+    manifest: Option<&[String]>,
 ) -> Result<(), String> {
     if depth > MAX_AST_EXPANSION_DEPTH {
         return Err(
@@ -1612,7 +1709,10 @@ fn inspect_select_sql_recursive(
     walk_ast_value(
         raw,
         &parsed,
-        sql, source, depth,
+        sql,
+        source,
+        depth,
+        manifest,
         &empty_ctes,
         snap,
         &mut referenced_tables,
@@ -1644,6 +1744,7 @@ fn inspect_select_sql_recursive(
                         visited_macros,
                         SourceProvenance::UserMacro,
                         depth + 1,
+                        None,
                     )?;
                 }
             }
@@ -1731,9 +1832,38 @@ fn verify_referenced_views_recursive(
                         v.database_name, v.schema_name, v.view_name
                     )
                 })?;
-                if !raw.managed_views.matches(&v.database_name, &v.view_name, view_sql)
-                    || !v.database_name.eq_ignore_ascii_case(&query_scalar_string_raw(raw, "SELECT current_database()")?) {
-                    return Err("PERMISSION_DENIED: View is not registered in the active catalog".into());
+                let identity = raw.managed_views.identity(&v.view_name);
+                if !snap.proof.is_empty() {
+                    let proved =
+                        snap.proof
+                            .get(&tbl_lc)
+                            .zip(identity.as_ref())
+                            .is_some_and(|(m, id)| {
+                                id.revision == m.revision
+                                    && id.manifest_digest == m.manifest_digest
+                                    && m.definition_digest == crate::catalog::sha256(view_sql)
+                            });
+                    if !proved {
+                        return Err(
+                            "CATALOG_VIEW_PROOF_MISMATCH: bound view missing or changed".into()
+                        );
+                    }
+                }
+                let identity = identity
+                    .ok_or("PERMISSION_DENIED: View is not registered in the active catalog")?;
+                use sha2::{Digest, Sha256};
+                if identity.catalog != v.database_name
+                    || identity.hash[..] != Sha256::digest(view_sql.as_bytes())[..]
+                    || !v
+                        .database_name
+                        .eq_ignore_ascii_case(&query_scalar_string_raw(
+                            raw,
+                            "SELECT current_database()",
+                        )?)
+                {
+                    return Err(
+                        "PERMISSION_DENIED: View is not registered in the active catalog".into(),
+                    );
                 }
                 let body = extract_view_select_body(view_sql).ok_or_else(|| {
                     format!(
@@ -1749,6 +1879,7 @@ fn verify_referenced_views_recursive(
                     visited_macros,
                     source,
                     depth + 1,
+                    identity.uris.as_deref().map(Vec::as_slice),
                 )?;
             }
         }
@@ -1793,7 +1924,7 @@ fn valid_table_slice(sql: &str, loc: u64, len: u64) -> bool {
     while i < bytes.len() {
         match bytes[i] {
             b'"' => quoted = !quoted,
-            b'\'' | b'$' if !quoted => return false,
+            b'\'' | b'$' | b'`' if !quoted => return false,
             b'-' if !quoted && bytes.get(i + 1) == Some(&b'-') => {
                 while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                     i += 1;
@@ -1829,6 +1960,7 @@ fn walk_ast_value(
     sql: &str,
     source: SourceProvenance,
     depth: usize,
+    manifest: Option<&[String]>,
     active_ctes: &HashSet<String>,
     snap: &ReadOnlySnapshotCache,
     referenced_tables: &mut Vec<(String, String, String)>,
@@ -1843,7 +1975,10 @@ fn walk_ast_value(
                 walk_ast_value(
                     raw,
                     item,
-                    sql, source, depth,
+                    sql,
+                    source,
+                    depth,
+                    manifest,
                     active_ctes,
                     snap,
                     referenced_tables,
@@ -1858,7 +1993,7 @@ fn walk_ast_value(
                 (SourceProvenance::UserSubquery, depth + 1)
             } else { (source, depth) };
             if map.get("type").and_then(|v| v.as_str()) == Some("TABLE_FUNCTION") {
-                verify_table_function_node(raw, map, snap, source)?;
+                verify_table_function_node(raw, map, snap, source, manifest)?;
             }
 
             // Check function calls (scalar, aggregate, window, table functions)
@@ -1923,7 +2058,10 @@ fn walk_ast_value(
                         walk_ast_value(
                             raw,
                             entry,
-                            sql, SourceProvenance::UserCte, depth + 1,
+                            sql,
+                            SourceProvenance::UserCte,
+                            depth + 1,
+                            manifest,
                             &extended,
                             snap,
                             referenced_tables,
@@ -1939,13 +2077,26 @@ fn walk_ast_value(
             let child_ctes = next_ctes_owned.as_ref().unwrap_or(active_ctes);
 
             for (k, v) in map {
+                let mut recursive;
+                let child_ctes = if k == "right" && val["type"] == "RECURSIVE_CTE_NODE" {
+                    recursive = child_ctes.clone();
+                    if let Some(n) = val["ctename"].as_str().or_else(|| val["cte_name"].as_str()) {
+                        recursive.insert(n.to_ascii_lowercase());
+                    }
+                    &recursive
+                } else {
+                    child_ctes
+                };
                 if k == "cte_map" {
                     continue;
                 }
                 walk_ast_value(
                     raw,
                     v,
-                    sql, source, depth,
+                    sql,
+                    source,
+                    depth,
+                    manifest,
                     child_ctes,
                     snap,
                     referenced_tables,
@@ -1964,6 +2115,7 @@ fn verify_table_function_node(
     tf_map: &serde_json::Map<String, serde_json::Value>,
     snap: &ReadOnlySnapshotCache,
     source: SourceProvenance,
+    manifest: Option<&[String]>,
 ) -> Result<(), String> {
     let denied = || "PERMISSION_DENIED: Table function or path not approved for this source".to_owned();
     let func = tf_map.get("function").and_then(|v| v.as_object()).ok_or_else(denied)?;
@@ -1997,8 +2149,13 @@ fn verify_table_function_node(
         }
         let validate = |e: &serde_json::Value| -> Result<(), String> {
             let uri = extract_constant_string_literal(e).ok_or_else(denied)?;
-            if !crate::config::valid_resource_path(&uri, false)
-                || !raw.allowed_directories.iter().any(|p| uri.starts_with(p) && uri.len() > p.len()) {
+            if manifest.is_some_and(|list| !list.contains(&uri) || uri.contains(['*', '[', ']']))
+                || !crate::config::valid_resource_path(&uri, false)
+                || !raw
+                    .allowed_directories
+                    .iter()
+                    .any(|p| uri.starts_with(p) && uri.len() > p.len())
+            {
                 return Err(denied());
             }
             Ok(())
@@ -3241,10 +3398,18 @@ fn wave1_managed_paths_and_source_boundaries() {
     let mut raw = engine.open_raw_connection().unwrap();
     raw.allowed_directories = vec!["s3://example/allowed/".into()].into();
     let cache = ReadOnlySnapshotCache::new_lazy(engine.memory_budget.clone());
-    let check = |sql: &str| inspect_select_sql_recursive(
-        &raw, sql, &cache, &mut HashSet::new(), &mut HashSet::new(),
-        SourceProvenance::ManagedCatalogLeafView, 1,
-    );
+    let check = |sql: &str| {
+        inspect_select_sql_recursive(
+            &raw,
+            sql,
+            &cache,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+            SourceProvenance::ManagedCatalogLeafView,
+            1,
+            None,
+        )
+    };
     check("SELECT * FROM read_parquet(['s3://example/allowed/a', 's3://example/allowed/b'], union_by_name=true)").unwrap();
     for sql in [
         "SELECT * FROM read_parquet(['s3://example/allowed/a', 's3://example/elsewhere/b'])",
@@ -3310,4 +3475,10 @@ fn wave1_closed_node_sets() {
     ] {
         assert!(verify_node_kind(node.as_object().unwrap()).is_err());
     }
+}
+
+#[test]
+fn wave2_backticks() {
+    assert!(!valid_table_slice("a`b", 0, 3));
+    assert!(valid_table_slice("\"a`b\"", 0, 5));
 }

@@ -65,6 +65,10 @@ pub struct ServerConfig {
 
     #[arg(long, env = "HEALTH_PORT", default_value = "8080")]
     pub health_port: u16,
+    #[arg(long, env = "ADMIN_PORT", default_value_t = 0)]
+    pub admin_port: u16,
+    #[arg(long, env = "ADMIN_HOSTNAME", default_value = "")]
+    pub admin_hostname: String,
 
     #[arg(long, env = "GRACEFUL_SHUTDOWN_TIMEOUT", default_value = "25")]
     pub graceful_shutdown_timeout: u64,
@@ -178,7 +182,7 @@ pub struct ServerConfig {
     #[arg(long, env = "S3_REGION", default_value = "us-east-1")]
     pub s3_region: String,
 
-    #[arg(long, env = "S3_USE_SSL", action = clap::ArgAction::Set, num_args=0..=1, default_missing_value="true", default_value = "false")]
+    #[arg(long, env = "S3_USE_SSL", action = clap::ArgAction::Set, num_args=0..=1, default_missing_value="true", default_value = "true")]
     pub s3_use_ssl: bool,
 
     #[arg(long, env = "S3_URL_STYLE", default_value = "path")]
@@ -193,7 +197,7 @@ pub struct ServerConfig {
     #[arg(long, env = "ADMIN_USERNAME", hide_env_values = true)]
     pub admin_username: Option<String>,
 
-    /// Reserved for managed actions in wave 2. Does not change authorization yet.
+    /// Limit authenticated administrators to the controlled HTTP actions.
     #[arg(long, env = "ADMIN_RESTRICT_TO_MANAGED_ACTIONS", default_value_t = false, action = clap::ArgAction::Set)]
     pub admin_restrict_to_managed_actions: bool,
 
@@ -2577,6 +2581,14 @@ impl ServerConfig {
             }
         }
 
+        if self.admin_port != 0 && [self.port, self.health_port].contains(&self.admin_port) {
+            errors.push("ADMIN_PORT conflicts with FLIGHT_PORT or HEALTH_PORT".into());
+        }
+        if !self.admin_hostname.is_empty()
+            && self.admin_hostname.parse::<std::net::IpAddr>().is_err()
+        {
+            errors.push("ADMIN_HOSTNAME must be a bind IP address".into());
+        }
         if self.port == self.health_port {
             errors.push(format!(
                 "gRPC port ({}) and health port ({}) must not conflict",
@@ -2731,6 +2743,8 @@ mod tests {
             connection_pool_size: 8,
             query_concurrency_limit: 8,
             health_port: 8080,
+            admin_port: 0,
+            admin_hostname: String::new(),
             graceful_shutdown_timeout: 25,
             prestop_grace_secs: 2,
             max_instance_lifetime: 0,
@@ -3584,4 +3598,18 @@ fn execution_budget_units() {
     assert_eq!(parse_execution_bytes("256MB").unwrap(), 268435456);
     assert_eq!(parse_execution_bytes("268435456").unwrap(), 268435456);
     assert!(parse_execution_bytes(&format!("{}MB", usize::MAX)).is_err());
+}
+
+#[test]
+fn wave2_ports_and_https() {
+    let mut cfg = ServerConfig::try_parse_from(["app"]).unwrap();
+    assert!(cfg.s3_use_ssl);
+    for port in [cfg.health_port, cfg.port] {
+        cfg.admin_port = port;
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("ADMIN_PORT")));
+    }
 }

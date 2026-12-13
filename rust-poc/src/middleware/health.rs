@@ -86,15 +86,13 @@ pub fn health_router(state: HealthState) -> Router {
         .with_state(state)
 }
 
-pub async fn serve_health(
-    port: u16,
-    state: HealthState,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let app = health_router(state);
-    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+pub async fn listen(addr: std::net::SocketAddr, app: Router) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("Health check server listening on {}", addr);
-    axum::serve(listener, app).await?;
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!("HTTP listener stopped: {e}");
+        }
+    });
     Ok(())
 }
 

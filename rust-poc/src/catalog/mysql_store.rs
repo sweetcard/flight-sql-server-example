@@ -1,3 +1,5 @@
+mod controlled;
+use super::publish;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -34,6 +36,55 @@ pub struct MysqlCatalogStore {
     verify_only: bool,
     /// Last revision threshold at which background `rev_alloc` pruning was scheduled (P2-01).
     last_pruned_rev: AtomicI64,
+}
+
+type ViewRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    i8,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+fn schema_err(e: mysql_async::Error) -> FlightSqlError {
+    FlightSqlError::CatalogStore(format!("Catalog schema failed: {e}"))
+}
+async fn ensure_order(c: &mut mysql_async::Conn, auto: bool) -> Result<(), FlightSqlError> {
+    let version: String = c
+        .query_first("SELECT CONCAT(VERSION(),@@version_comment)")
+        .await
+        .map_err(schema_err)?
+        .ok_or_else(|| FlightSqlError::CatalogStore("No DB version".into()))?;
+    if !version.to_ascii_lowercase().contains("oceanbase") {
+        return Ok(());
+    }
+    for pass in 0..2 {
+        let row: Option<(String, String)> = c
+            .query_first("SHOW CREATE TABLE engine_catalog_rev_alloc")
+            .await
+            .map_err(schema_err)?;
+        if row.is_some_and(|(_, sql)| {
+            sql.to_ascii_uppercase()
+                .split_whitespace()
+                .collect::<String>()
+                .contains("AUTO_INCREMENT_MODE='ORDER'")
+        }) {
+            return Ok(());
+        }
+        if !auto || pass == 1 {
+            break;
+        }
+        c.query_drop("ALTER TABLE engine_catalog_rev_alloc AUTO_INCREMENT_MODE = 'ORDER'")
+            .await
+            .map_err(schema_err)?;
+    }
+    Err(FlightSqlError::CatalogStore(
+        "OceanBase requires AUTO_INCREMENT_MODE = 'ORDER'".into(),
+    ))
 }
 
 enum TxAttemptError {
@@ -119,13 +170,14 @@ impl MysqlCatalogStore {
         let fail = |msg: String| FlightSqlError::CatalogStore(format!("verify-only: {msg}"));
         const ALLOC: &str = "engine_catalog_rev_alloc";
         const VIEWS: &str = "engine_catalog_views";
+        const RECEIPTS: &str = "engine_catalog_publish_receipts";
         const COMMENTS: &str = "engine_catalog_column_comments";
         let tables: Vec<(String, String)> = conn.query(
             "SELECT TABLE_NAME, TABLE_COLLATION FROM information_schema.TABLES
              WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'
-             AND TABLE_NAME IN ('engine_catalog_rev_alloc','engine_catalog_views','engine_catalog_column_comments')"
+             AND TABLE_NAME IN ('engine_catalog_rev_alloc','engine_catalog_views','engine_catalog_column_comments','engine_catalog_publish_receipts')"
         ).await.map_err(|e| fail(e.to_string()))?;
-        for table in [ALLOC, VIEWS, COMMENTS] {
+        for table in [ALLOC, VIEWS, COMMENTS, RECEIPTS] {
             if !tables.iter().any(|(t,c)| t == table && (table == ALLOC || c == "utf8mb4_bin")) {
                 return Err(fail(format!("missing table or incorrect collation: {table}")));
             }
@@ -134,9 +186,27 @@ impl MysqlCatalogStore {
         let columns: Vec<Column> = conn.query(
             "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLLATION_NAME, COLUMN_TYPE, EXTRA
              FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
-             AND TABLE_NAME IN ('engine_catalog_rev_alloc','engine_catalog_views','engine_catalog_column_comments')"
+             AND TABLE_NAME IN ('engine_catalog_rev_alloc','engine_catalog_views','engine_catalog_column_comments','engine_catalog_publish_receipts')"
         ).await.map_err(|e| fail(e.to_string()))?;
         for (table, name, ty, nullable) in [
+            (VIEWS, "publish_gen", "bigint", false),
+            (VIEWS, "definition_digest", "varchar(64)", true),
+            (VIEWS, "manifest_digest", "varchar(128)", true),
+            (VIEWS, "allowed_manifest_uris", "mediumtext", true),
+            (RECEIPTS, "request_id", "varchar(128)", false),
+            (RECEIPTS, "attempt_id", "varchar(128)", false),
+            (RECEIPTS, "target_view_name", "varchar(255)", false),
+            (RECEIPTS, "canonical_key", "varchar(255)", false),
+            (RECEIPTS, "request_digest", "varchar(128)", false),
+            (RECEIPTS, "status", "varchar(32)", false),
+            (RECEIPTS, "committed_rev", "bigint", false),
+            (RECEIPTS, "previous_rev", "bigint", false),
+            (RECEIPTS, "previous_publish_gen", "bigint", false),
+            (RECEIPTS, "new_publish_gen", "bigint", false),
+            (RECEIPTS, "definition_digest", "varchar(64)", true),
+            (RECEIPTS, "manifest_digest", "varchar(128)", true),
+            (RECEIPTS, "updated_by", "varchar(64)", false),
+            (RECEIPTS, "created_at", "timestamp", false),
             (ALLOC, "rev", "bigint", false),
             (VIEWS, "view_name", "varchar(255)", false),
             (VIEWS, "canonical_key", "varchar(255)", true),
@@ -157,7 +227,8 @@ impl MysqlCatalogStore {
                 let actual = if dt == "varchar" {ct} else {dt};
                 t == table && n == name && actual == ty && !ct.contains("unsigned")
                     && (null == "YES") == nullable
-                    && (!matches!(dt.as_str(), "varchar" | "text" | "longtext") || coll.as_deref() == Some("utf8mb4_bin"))
+                    && (!matches!(dt.as_str(), "varchar" | "text" | "longtext" | "mediumtext")
+                        || coll.as_deref() == Some("utf8mb4_bin"))
                     && (table != ALLOC || extra.contains("auto_increment"))
             });
             if !valid { return Err(fail(format!("missing or incompatible column {table}.{name}"))); }
@@ -165,11 +236,24 @@ impl MysqlCatalogStore {
         let indexes: Vec<(String, String, i64, String, Option<i64>)> = conn.query(
             "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART
              FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE()
-             AND TABLE_NAME IN ('engine_catalog_rev_alloc','engine_catalog_views','engine_catalog_column_comments')
+             AND TABLE_NAME IN ('engine_catalog_rev_alloc','engine_catalog_views','engine_catalog_column_comments','engine_catalog_publish_receipts')
              ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
         ).await.map_err(|e| fail(e.to_string()))?;
         for (table, index, non_unique, expected) in [
             (ALLOC, "PRIMARY", 0, &["rev"][..]),
+            (RECEIPTS, "PRIMARY", 0, &["request_id"]),
+            (
+                RECEIPTS,
+                "idx_publish_receipts_target_digest",
+                1,
+                &["canonical_key", "request_digest"],
+            ),
+            (
+                RECEIPTS,
+                "idx_publish_receipts_created_at",
+                1,
+                &["created_at"],
+            ),
             (VIEWS, "PRIMARY", 0, &["view_name"]),
             (VIEWS, "uk_views_canonical_key", 0, &["canonical_key"]),
             (VIEWS, "idx_views_revision", 1, &["revision"]),
@@ -198,6 +282,11 @@ impl MysqlCatalogStore {
         if !watermarks.is_some_and(|(allocated, required)| allocated >= required) {
             return Err(fail("engine_catalog_rev_alloc behind view revisions".into()));
         }
+        let missing:Option<u64>=conn.query_first("SELECT COUNT(*) FROM engine_catalog_views WHERE deleted=0 AND definition_digest IS NULL").await.map_err(schema_err)?;
+        if missing != Some(0) {
+            return Err(fail("active views with NULL definition_digest".into()));
+        }
+        ensure_order(conn, false).await?;
         tracing::info!("verify-only catalog schema verified");
         Ok(())
     }
@@ -304,12 +393,12 @@ impl MysqlCatalogStore {
     async fn fetch_views_by_names_tx(
         tx: &mut mysql_async::Transaction<'_>,
         view_names: &[String],
-    ) -> Result<Vec<(String, String, Option<String>, String, i8, i64)>, FlightSqlError> {
+    ) -> Result<Vec<ViewRow>, FlightSqlError> {
         let mut out = Vec::new();
         for chunk in view_names.chunks(200) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT view_name, view_sql, view_comment, depends_on_json, deleted, revision \
+                "SELECT view_name, view_sql, view_comment, depends_on_json, deleted, revision, publish_gen, definition_digest, manifest_digest, allowed_manifest_uris \
                  FROM engine_catalog_views \
                  WHERE view_name IN ({placeholders}) \
                  ORDER BY revision ASC"
@@ -318,7 +407,7 @@ impl MysqlCatalogStore {
                 .iter()
                 .map(|s| mysql_async::Value::from(s.as_str()))
                 .collect();
-            let mut rows: Vec<(String, String, Option<String>, String, i8, i64)> = tx
+            let mut rows: Vec<ViewRow> = tx
                 .exec(&sql, mysql_async::Params::Positional(params))
                 .await
                 .map_err(|e| {
@@ -333,6 +422,16 @@ impl MysqlCatalogStore {
 
 #[async_trait]
 impl CatalogStore for MysqlCatalogStore {
+    async fn lookup(&self, q: &publish::Lookup) -> publish::Result<Option<publish::Receipt>> {
+        controlled::lookup(&mut self.pool.get_conn().await?, q, false).await
+    }
+    async fn controlled(
+        &self,
+        i: &publish::Intent,
+        by: &str,
+    ) -> publish::Result<(publish::Receipt, bool)> {
+        controlled::commit(self, i, by).await
+    }
     async fn ensure_schema(&self) -> Result<(), FlightSqlError> {
         let mut conn = self
             .pool
@@ -370,6 +469,18 @@ impl CatalogStore for MysqlCatalogStore {
                 })?;
             }
 
+            let present:Vec<String>=conn.query("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='engine_catalog_views'").await.map_err(schema_err)?;
+            for spec in [
+                "publish_gen BIGINT NOT NULL DEFAULT 0",
+                "definition_digest VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL",
+                "manifest_digest VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL",
+                "allowed_manifest_uris MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL",
+            ] {
+                if !present.iter().any(|k|Some(k.as_str())==spec.split_whitespace().next()){
+                    conn.query_drop(format!("ALTER TABLE engine_catalog_views ADD COLUMN {spec}")).await.map_err(schema_err)?;
+                }
+            }
+            ensure_order(&mut conn,true).await?;
             // Inspect existing columns & FULL-LENGTH index compositions strictly (FA-P1-10: SUB_PART must be NULL!)
             let existing_stats: Vec<(String, i64, String, Option<i64>)> = conn
                 .query(
@@ -616,6 +727,40 @@ impl CatalogStore for MysqlCatalogStore {
         init_res
     }
 
+    async fn backfill(&self, rows: Vec<(String, i64, String)>) -> Result<(), FlightSqlError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if self.verify_only {
+            return Err(FlightSqlError::CatalogStore(
+                "Missing definition_digest".into(),
+            ));
+        }
+        let mut conn = self.pool.get_conn().await.map_err(schema_err)?;
+        if conn
+            .query_first::<i64, _>("SELECT GET_LOCK('flight_catalog_schema_migrate',120)")
+            .await
+            .map_err(schema_err)?
+            != Some(1)
+        {
+            return Err(FlightSqlError::CatalogStore("Backfill lock failed".into()));
+        }
+        let res=async {
+            let mut tx=conn.start_transaction(TxOpts::default()).await.map_err(schema_err)?;
+            for (name,rev,digest) in rows {
+                tx.exec_drop("UPDATE engine_catalog_views SET definition_digest=?,updated_at=updated_at WHERE view_name=? AND revision=? AND deleted=0 AND definition_digest IS NULL",(&digest,&name,rev)).await.map_err(schema_err)?;
+                if tx.affected_rows()!=1 && tx.exec_first::<String,_,_>("SELECT definition_digest FROM engine_catalog_views WHERE view_name=? AND revision=? AND deleted=0 FOR UPDATE",(&name,rev)).await.map_err(schema_err)?.as_ref()!=Some(&digest){
+                    return Err(FlightSqlError::CatalogStore("Revision or digest changed during backfill".into()));
+                }
+            }
+            tx.commit().await.map_err(schema_err)
+        }.await;
+        conn.query_drop("SELECT RELEASE_LOCK('flight_catalog_schema_migrate')")
+            .await
+            .map_err(schema_err)?;
+        res
+    }
+
     async fn load_all(&self) -> Result<CatalogDelta, FlightSqlError> {
         // Single consistent snapshot read (P2-07): fingerprint, view defs, tombstones & col comments
         // all come from the exact same MVCC read view!
@@ -632,9 +777,9 @@ impl CatalogStore for MysqlCatalogStore {
             })?;
 
         let fp = Self::read_fingerprint_tx(&mut tx).await?;
-        let rows: Vec<(String, String, Option<String>, String, i8, i64)> = tx
+        let rows: Vec<ViewRow> = tx
             .query(
-                "SELECT view_name, view_sql, view_comment, depends_on_json, deleted, revision \
+                "SELECT view_name, view_sql, view_comment, depends_on_json, deleted, revision, publish_gen, definition_digest, manifest_digest, allowed_manifest_uris \
                  FROM engine_catalog_views \
                  ORDER BY revision ASC",
             )
@@ -654,7 +799,19 @@ impl CatalogStore for MysqlCatalogStore {
 
         let mut records = Vec::with_capacity(rows.len());
         let mut highest = fp.0;
-        for (view_name, view_sql, view_comment, deps_json, deleted, revision) in rows {
+        for (
+            view_name,
+            view_sql,
+            view_comment,
+            deps_json,
+            deleted,
+            revision,
+            publish_gen,
+            definition_digest,
+            manifest_digest,
+            uris,
+        ) in rows
+        {
             if revision > highest {
                 highest = revision;
             }
@@ -670,6 +827,13 @@ impl CatalogStore for MysqlCatalogStore {
                 col_map.remove(&view_name).unwrap_or_default()
             };
             records.push(ViewRecord {
+                publish_gen,
+                definition_digest,
+                manifest_digest,
+                allowed_manifest_uris: uris
+                    .map(|j| serde_json::from_str(&j))
+                    .transpose()
+                    .map_err(|_| FlightSqlError::CatalogStore("Malformed manifest".into()))?,
                 view_name,
                 view_sql,
                 view_comment,
@@ -787,7 +951,19 @@ impl CatalogStore for MysqlCatalogStore {
 
         let mut records = Vec::with_capacity(unseen_rows.len());
         let mut highest = fp.0;
-        for (view_name, view_sql, view_comment, deps_json, deleted, revision) in unseen_rows {
+        for (
+            view_name,
+            view_sql,
+            view_comment,
+            deps_json,
+            deleted,
+            revision,
+            publish_gen,
+            definition_digest,
+            manifest_digest,
+            uris,
+        ) in unseen_rows
+        {
             if revision > highest {
                 highest = revision;
             }
@@ -803,6 +979,13 @@ impl CatalogStore for MysqlCatalogStore {
                 col_map.remove(&view_name).unwrap_or_default()
             };
             records.push(ViewRecord {
+                publish_gen,
+                definition_digest,
+                manifest_digest,
+                allowed_manifest_uris: uris
+                    .map(|j| serde_json::from_str(&j))
+                    .transpose()
+                    .map_err(|_| FlightSqlError::CatalogStore("Malformed manifest".into()))?,
                 view_name,
                 view_sql,
                 view_comment,
@@ -1688,6 +1871,16 @@ impl CatalogStore for MysqlCatalogStore {
                 }
             }
 
+            for m in mutations {
+                let (name,sql)=match m {
+                    CatalogMutation::UpsertView{view_name,view_sql,..}=>(view_name,view_sql),
+                    CatalogMutation::RenameView{new_name,new_view_sql,..}=>(new_name,new_view_sql),
+                    _=>continue,
+                };
+                if out.iter().any(|r| r.applied && r.view_name.eq_ignore_ascii_case(name)){
+                    tx.exec_drop("UPDATE engine_catalog_views SET definition_digest=?, publish_gen=0, manifest_digest=NULL, allowed_manifest_uris=NULL WHERE canonical_key=? AND deleted=0",(super::sha256(sql),super::canonical_view_key(name))).await.map_err(|e|classify_precommit_err("Update definition digest",e))?;
+                }
+            }
             // P1-03: Commit failures are NEVER blindly retried because DB commit state is ambiguous
             tx.commit().await.map_err(|e| {
                 TxAttemptError::Fatal(FlightSqlError::CatalogStore(format!(

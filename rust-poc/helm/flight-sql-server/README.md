@@ -23,3 +23,11 @@ FROM engine_catalog_rev_alloc;
 ```
 
 确认 `missing_keys = 0` 且 `allocated >= required_rev` 后再启用 `verify-only` 并检查 `/ready`。该模式只校验，不执行修复。
+
+## Wave 2 发布与回退
+
+停写并备份后，在隔离副本演练迁移。按 migrations/catalog_v2_schema.sql 增补四列和 engine_catalog_publish_receipts，OceanBase 4.2.5 必须执行 `ALTER TABLE engine_catalog_rev_alloc AUTO_INCREMENT_MODE = 'ORDER'`。MySQL 8 跳过这句。用一个 auto 实例回填活跃视图的规范定义摘要，确认空摘要为零，再分批切换 verify-only。回执至少保留 90 天，服务不自动清理。
+
+ADMIN_PORT 默认 0，三个 /admin/v1/ 接口复用健康端口。独立端口不可与健康或 Flight 端口重合。ADMIN_HOSTNAME 默认空，独立监听时跟随 FLIGHT_HOSTNAME。仅向受信网络开放，入口启用 TLS，探针路径无需鉴权。ADMIN_RESTRICT_TO_MANAGED_ACTIONS 默认 false。开启后管理员可握手和调用发布、查回执、摘除孤儿接口，禁止走 Flight SQL 写入或查询。管理写入须使用多实例模式。对象存储默认 HTTPS，服务端须要求 TLS 1.2 以上，隔离 HTTP 评估环境显式设 S3_USE_SSL=false。
+
+通过 config.adminPort、config.adminHostname、config.adminRestrictToManagedActions 传值。用 helm template 核对后 helm upgrade，失败用 helm rollback 恢复原版本。独立端口只在 Pod 声明，按需另设内网 Service 和访问策略。 以 /ready 为准切流。FSQ6 与旧票据不互通，先排空旧连接，客户端重建预编译句柄。回退保留新增列和回执，暂停受控发布，旧版本期间禁止改写受管定义，重新升级前核验摘要。

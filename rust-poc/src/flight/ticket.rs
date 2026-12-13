@@ -12,19 +12,21 @@ use crate::error::FlightSqlError;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MAX_INLINE_SQL_BYTES: usize = 512 * 1024;
-/// Wire format v5 (FA-P1-02 / FA-P1-14): carries 128-bit `bind_id`, `origin_pod_id`, `is_write`,
+/// Wire format v6 (FA-P1-02 / FA-P1-14): carries 128-bit `bind_id`, `origin_pod_id`, `is_write`,
 /// `is_doget_ticket`, and `exec_id` for single-shot write replay prevention & JDBC H0 generation pinning.
-const MAGIC_V5: &[u8; 4] = b"FSQ5";
+const MAGIC_V6: &[u8; 4] = b"FSQ6";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum HandleKind {
     Statement = 1,
     Prepared = 2,
+    MetadataTables = 3,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SignedHandlePayload {
+    pub required_views: super::required_views::Specs,
     pub id: [u8; 16],
     pub kind: HandleKind,
     /// Optional gzip-compressed SQL for stateless cross-pod fallback (<= 64KB raw SQL).
@@ -122,8 +124,20 @@ impl TicketSigner {
         ttl_secs: u64,
     ) -> Result<Vec<u8>, FlightSqlError> {
         self.sign_handle_full(
-            id, kind, sql, spool_key, txn_id, has_params, bind_id, false, false, None, sub, role,
+            id,
+            kind,
+            sql,
+            spool_key,
+            txn_id,
+            has_params,
+            bind_id,
+            false,
+            false,
+            None,
+            sub,
+            role,
             ttl_secs,
+            &[],
         )
     }
 
@@ -143,6 +157,7 @@ impl TicketSigner {
         sub: &str,
         role: &str,
         ttl_secs: u64,
+        required: &[super::required_views::RequiredViewSpec],
     ) -> Result<Vec<u8>, FlightSqlError> {
         let sql_gz = match sql {
             Some(s) if s.len() > MAX_INLINE_SQL_BYTES => {
@@ -165,6 +180,7 @@ impl TicketSigner {
         };
 
         let payload = SignedHandlePayload {
+            required_views: required.to_vec(),
             id,
             kind,
             sql_gz,
@@ -186,7 +202,7 @@ impl TicketSigner {
         let sig = hmac_sign(&payload_bytes, &self.current_key);
 
         let mut out = Vec::with_capacity(4 + 4 + payload_bytes.len() + 32);
-        out.extend_from_slice(MAGIC_V5);
+        out.extend_from_slice(MAGIC_V6);
         out.extend_from_slice(&(payload_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&payload_bytes);
         out.extend_from_slice(&sig);
@@ -199,10 +215,10 @@ impl TicketSigner {
                 "Malformed or unsigned handle".to_string(),
             ));
         }
-        if &bytes[..4] != MAGIC_V5 {
-            if &bytes[..4] == b"FSQ3" || &bytes[..4] == b"FSQ4" {
+        if &bytes[..4] != MAGIC_V6 {
+            if &bytes[..4] == b"FSQ3" || &bytes[..4] == b"FSQ4" || &bytes[..4] == b"FSQ5" {
                 return Err(FlightSqlError::TicketInvalid(
-                    "Handle uses legacy FSQ3/FSQ4 wire layout (server requires FSQ5); please re-prepare statement"
+                    "Handle uses legacy FSQ3/FSQ4/FSQ5 wire layout (server requires FSQ6); please re-prepare statement"
                         .to_string(),
                 ));
             }
@@ -303,7 +319,7 @@ mod tests {
             .unwrap();
 
         let s2 = TicketSigner::new(key2.clone(), Some(key1.clone()));
-        assert_eq!(&raw[..4], b"FSQ5");
+        assert_eq!(&raw[..4], b"FSQ6");
         let p = s2.verify_handle(&raw).unwrap();
         assert_eq!(p.id, id);
         // FA-P1-13: Expired previous key immediately revokes old handles
@@ -313,7 +329,7 @@ mod tests {
         let mut legacy = raw.clone();
         legacy[..4].copy_from_slice(b"FSQ4");
         let legacy_err = s2.verify_handle(&legacy).unwrap_err().to_string();
-        assert!(legacy_err.contains("FSQ4") && legacy_err.contains("FSQ5"));
+        assert!(legacy_err.contains("FSQ4") && legacy_err.contains("FSQ6"));
         assert_eq!(
             p.decode_sql().unwrap().as_deref(),
             Some("SELECT '四川' WHERE ? = 1")

@@ -22,6 +22,7 @@ pub struct ReconcileReport {
     pub dropped_views: usize,
     pub failed_drops: usize,
     pub broken_views: usize,
+    pub digest_mismatch: bool,
 }
 
 /// Read all user views and their view/column comments from the active DuckDB database.
@@ -197,7 +198,7 @@ pub fn extract_view_dependencies(
     known_views: &HashSet<String>,
 ) -> Vec<String> {
     let mut deps: HashSet<String> = HashSet::new();
-    let mut cte_names: HashSet<String> = HashSet::new();
+
     let query_body = extract_view_query_body(view_sql).unwrap_or(view_sql);
 
     let mut serialized_ok = false;
@@ -216,8 +217,7 @@ pub fn extract_view_dependencies(
                     "json_serialize_sql returned error for view query body; falling back"
                 );
             } else {
-                collect_cte_names(&val, &mut cte_names);
-                collect_table_refs(&val, &mut deps);
+                collect_table_refs(&val, &HashSet::new(), &mut deps);
                 serialized_ok = true;
             }
         }
@@ -241,7 +241,7 @@ pub fn extract_view_dependencies(
         .into_iter()
         .filter_map(|d| {
             let dl = canonical_view_key(&d);
-            if dl == self_lower || cte_names.contains(&dl) {
+            if dl == self_lower {
                 None
             } else {
                 lower_map.get(&dl).cloned()
@@ -253,54 +253,52 @@ pub fn extract_view_dependencies(
     resolved
 }
 
-fn collect_cte_names(val: &serde_json::Value, out: &mut HashSet<String>) {
+fn collect_table_refs(
+    val: &serde_json::Value,
+    active: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    use serde_json::Value;
     match val {
-        serde_json::Value::Object(map) => {
-            if let Some(serde_json::Value::Object(cte_map)) = map.get("cte_map") {
-                if let Some(serde_json::Value::Array(entries)) = cte_map.get("map") {
-                    for entry in entries {
-                        if let Some(k) = entry.get("key").and_then(|v| v.as_str()) {
-                            out.insert(canonical_view_key(k));
-                        }
+        Value::Object(map) => {
+            let mut scope = active.clone();
+            if let Some(entries) = val.pointer("/cte_map/map").and_then(Value::as_array) {
+                for entry in entries {
+                    collect_table_refs(entry, &scope, out);
+                    if let Some(name) = entry["key"].as_str() {
+                        scope.insert(canonical_view_key(name));
                     }
                 }
             }
-            for v in map.values() {
-                collect_cte_names(v, out);
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                collect_cte_names(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_table_refs(val: &serde_json::Value, out: &mut HashSet<String>) {
-    match val {
-        serde_json::Value::Object(map) => {
-            // Only collect actual BASE_TABLE relation nodes (avoid matching column refs/aliases)
-            let is_base_table = map
-                .get("type")
-                .and_then(|v| v.as_str())
-                .map(|t| t == "BASE_TABLE")
-                .unwrap_or(false);
-            if is_base_table {
-                if let Some(serde_json::Value::String(tname)) = map.get("table_name") {
-                    if !tname.is_empty() {
-                        out.insert(tname.clone());
+            if val["type"] == "BASE_TABLE" {
+                if let Some(name) = val["table_name"].as_str() {
+                    let qualified = ["schema_name", "catalog_name"]
+                        .iter()
+                        .any(|k| val[*k].as_str().is_some_and(|v| !v.is_empty()));
+                    if qualified || !scope.contains(&canonical_view_key(name)) {
+                        out.insert(name.into());
                     }
                 }
             }
-            for v in map.values() {
-                collect_table_refs(v, out);
+            for (k, v) in map {
+                if k == "cte_map" {
+                    continue;
+                }
+                if val["type"] == "RECURSIVE_CTE_NODE" && k == "right" {
+                    let mut recursive = scope.clone();
+                    if let Some(name) = val["ctename"].as_str().or_else(|| val["cte_name"].as_str())
+                    {
+                        recursive.insert(canonical_view_key(name));
+                    }
+                    collect_table_refs(v, &recursive, out);
+                } else {
+                    collect_table_refs(v, &scope, out);
+                }
             }
         }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                collect_table_refs(item, out);
+        Value::Array(arr) => {
+            for v in arr {
+                collect_table_refs(v, active, out);
             }
         }
         _ => {}
@@ -442,8 +440,17 @@ pub fn reconcile_records(
 
         for rec in pending {
             state.managed_views.revoke(&rec.view_name);
-            match apply_single_view(conn, &rec).and_then(|_| state.managed_views.refresh(conn, &rec.view_name)) {
-                Ok(()) => {
+            state
+                .applied_view_meta
+                .remove(&canonical_view_key(&rec.view_name));
+            match apply_single_view(conn, &rec).and_then(|_| {
+                let (db,sql):(String,String)=conn.query_row(
+                    "SELECT database_name,sql FROM duckdb_views() WHERE database_name=current_database() AND schema_name='main' AND NOT internal AND NOT temporary AND translate(view_name,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=?",
+                    [canonical_view_key(&rec.view_name)],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|"Cannot verify installed view".to_string())?;
+                state.managed_views.install(db,&sql,&rec)
+            }) {
+                Ok(meta) => {
+                    state.applied_view_meta.insert(canonical_view_key(&rec.view_name),meta);
                     state.confirm_applied(&rec.view_name, rec.revision);
                     last_errors.remove(&rec.view_name);
                     report.applied_views += 1;
@@ -469,6 +476,7 @@ pub fn reconcile_records(
         let raw_err = last_errors
             .remove(&rec.view_name)
             .unwrap_or_else(|| "Unknown view replay error".to_string());
+        report.digest_mismatch |= raw_err.contains("definition digest mismatch");
         let err = crate::config::sanitize_error_message(&raw_err);
         let drop_stale_sql = format!("DROP VIEW IF EXISTS main.{}", quote_ident(&rec.view_name));
         match conn.execute_batch(&drop_stale_sql) {
@@ -501,6 +509,9 @@ pub fn reconcile_records(
     // 2. Drop deleted views in reverse order; only confirm in applied_view_revs on Ok (P0-04)
     deleted.reverse();
     for rec in deleted {
+        state
+            .applied_view_meta
+            .remove(&canonical_view_key(&rec.view_name));
         state.managed_views.revoke(&rec.view_name);
         let drop_sql = format!("DROP VIEW IF EXISTS {}", quote_ident(&rec.view_name));
         match conn.execute_batch(&drop_sql) {
@@ -598,6 +609,10 @@ mod tests {
         // must STILL succeed in a single reconcile via progress-driven multi-pass loop (P1-04)!
         let chain = vec![
             ViewRecord {
+                publish_gen: 0,
+                definition_digest: None,
+                manifest_digest: None,
+                allowed_manifest_uris: None,
                 view_name: "v5".into(),
                 view_sql: "CREATE VIEW v5 AS SELECT * FROM v4".into(),
                 view_comment: None,
@@ -607,6 +622,10 @@ mod tests {
                 revision: 1,
             },
             ViewRecord {
+                publish_gen: 0,
+                definition_digest: None,
+                manifest_digest: None,
+                allowed_manifest_uris: None,
                 view_name: "v4".into(),
                 view_sql: "CREATE VIEW v4 AS SELECT * FROM v3".into(),
                 view_comment: None,
@@ -616,6 +635,10 @@ mod tests {
                 revision: 2,
             },
             ViewRecord {
+                publish_gen: 0,
+                definition_digest: None,
+                manifest_digest: None,
+                allowed_manifest_uris: None,
                 view_name: "v3".into(),
                 view_sql: "CREATE VIEW v3 AS SELECT * FROM v2".into(),
                 view_comment: None,
@@ -625,6 +648,10 @@ mod tests {
                 revision: 3,
             },
             ViewRecord {
+                publish_gen: 0,
+                definition_digest: None,
+                manifest_digest: None,
+                allowed_manifest_uris: None,
                 view_name: "v2".into(),
                 view_sql: "CREATE VIEW v2 AS SELECT * FROM v1".into(),
                 view_comment: None,
@@ -634,6 +661,10 @@ mod tests {
                 revision: 4,
             },
             ViewRecord {
+                publish_gen: 0,
+                definition_digest: None,
+                manifest_digest: None,
+                allowed_manifest_uris: None,
                 view_name: "v1".into(),
                 view_sql: "CREATE VIEW v1 AS SELECT 42 AS answer".into(),
                 view_comment: None,
@@ -657,6 +688,10 @@ mod tests {
     #[test]
     fn test_topological_sort_business_after_technical_view() {
         let biz = ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "保单汇总视图".into(),
             view_sql: "CREATE VIEW \"保单汇总视图\" AS SELECT * FROM ds_tech_view".into(),
             view_comment: Some("业务视图".into()),
@@ -666,6 +701,10 @@ mod tests {
             revision: 1,
         };
         let tech = ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "ds_tech_view".into(),
             view_sql: "CREATE VIEW ds_tech_view AS SELECT 1 AS id".into(),
             view_comment: None,
@@ -675,6 +714,10 @@ mod tests {
             revision: 2,
         };
         let poison = ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "broken_view".into(),
             view_sql: "CREATE VIEW broken_view AS SELECT * FROM nonexistent_table_xyz".into(),
             view_comment: None,
@@ -721,6 +764,10 @@ mod tests {
         let conn = engine.open_dedicated_connection().unwrap();
         let state = CatalogState::new();
         let record = ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "FaLiveCase".into(),
             view_sql: "CREATE VIEW falivecase AS SELECT 2 AS v".into(),
             view_comment: None,
@@ -753,6 +800,10 @@ mod tests {
         state.confirm_applied("falivecase", 2);
 
         let stale_delta = vec![ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "FaLiveCase".into(),
             view_sql: "CREATE VIEW FaLiveCase AS SELECT 1 AS v".into(),
             view_comment: None,
@@ -771,4 +822,56 @@ mod tests {
             .unwrap();
         assert_eq!(v, 2, "Stale mixed-case delta regressed local view from rev 2 to rev 1!");
     }
+}
+
+#[test]
+fn wave2_cte_scopes() {
+    let c = Connection::open_in_memory().unwrap();
+    let names = HashSet::from(["v_base".to_string()]);
+    for sql in [
+        "WITH v_base AS (SELECT * FROM v_base) SELECT * FROM v_base",
+        "WITH v_base AS (SELECT 1) SELECT * FROM main.v_base",
+        "SELECT * FROM (WITH v_base AS (SELECT 1) SELECT * FROM v_base) UNION ALL SELECT * FROM v_base"
+    ] {
+        assert_eq!(extract_view_dependencies(&c, "v2", sql, &names), ["v_base"], "{sql}");
+    }
+    assert!(extract_view_dependencies(&c, "v2", "WITH RECURSIVE v_base(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM v_base WHERE i<3) SELECT * FROM v_base",&names).is_empty());
+}
+
+#[test]
+fn wave2_reverse_revision_cte_replays_in_topological_order() {
+    let conn = Connection::open_in_memory().unwrap();
+    let base = ViewRecord {
+        view_name: "v_base".into(),
+        view_sql: "CREATE VIEW v_base AS SELECT 9 AS i".into(),
+        view_comment: None,
+        column_comments: BTreeMap::new(),
+        depends_on: vec![],
+        deleted: false,
+        revision: 2,
+        publish_gen: 1,
+        definition_digest: None,
+        manifest_digest: None,
+        allowed_manifest_uris: None,
+    };
+    let mut top = base.clone();
+    top.revision = 1;
+    top.view_name = "v_top".into();
+    top.view_sql =
+        "CREATE VIEW v_top AS WITH v_base AS (SELECT * FROM v_base) SELECT * FROM v_base".into();
+    top.depends_on = extract_view_dependencies(
+        &conn,
+        &top.view_name,
+        &top.view_sql,
+        &HashSet::from([base.view_name.clone()]),
+    );
+    let records = [top, base];
+    assert_eq!(topological_sort_views(&records)[0].view_name, "v_base");
+    let state = CatalogState::new();
+    assert_eq!(reconcile_records(&conn, &records, &state).applied_views, 2);
+    assert_eq!(
+        conn.query_row("SELECT i FROM v_top", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        9
+    );
 }

@@ -27,7 +27,7 @@ struct SyncFlightState {
 pub struct CatalogSyncer {
     store: Arc<dyn CatalogStore>,
     engine: Arc<Engine>,
-    state: Arc<CatalogState>,
+    pub(crate) state: Arc<CatalogState>,
     metrics: ServerMetrics,
     /// Optional list of critical view names that MUST be present and non-broken before `/ready=true` (FA-P1-08).
     critical_views: Vec<String>,
@@ -67,6 +67,12 @@ impl CatalogSyncer {
         let mut flight = self.sync_lock.lock().await;
         flight.last_started = Some(Instant::now());
         let start = Instant::now();
+        self.state.initial_sync_done.store(false, Ordering::SeqCst);
+        *self
+            .state
+            .catalog_digest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
 
         self.store.ensure_schema().await?;
         let delta = self.store.load_all().await?;
@@ -76,7 +82,7 @@ impl CatalogSyncer {
         let records = delta.records;
         let active_total = records.iter().filter(|r| !r.deleted).count();
         let critical_views = self.critical_views.clone();
-        let (report, missing_critical) = {
+        let (report, missing_critical, backfill, digest) = {
             let _ddl_guard = engine.ddl_mutex.lock().await;
             let engine_c = engine.clone();
             let state_c = state.clone();
@@ -146,6 +152,11 @@ impl CatalogSyncer {
                     }
                 }
 
+                // A repeated cold start dropped every physical view, so no previous
+                // per-object acknowledgement is still valid.
+                state_c.applied_view_revs.clear();
+                state_c.applied_view_meta.clear();
+                state_c.managed_views.replace_local(std::iter::empty())?;
                 let mut rep = reconcile_records(&conn, &records, &state_c);
                 rep.dropped_views += pre_dropped;
                 rep.failed_drops += pre_failed_drops;
@@ -181,7 +192,27 @@ impl CatalogSyncer {
                         }
                     }
                 }
-                Ok((rep, missing_crit))
+                if rep.digest_mismatch{return Err("Catalog definition digest mismatch".into());}
+                let db:String=conn.query_row("SELECT current_database()",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+                let mut installed=HashMap::new();
+                let mut stmt=conn.prepare("SELECT view_name,sql FROM duckdb_views() WHERE database_name=current_database() AND schema_name='main' AND NOT temporary AND NOT internal").map_err(|e|e.to_string())?;
+                for row in stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(|e|e.to_string())? {
+                    let (name,sql)=row.map_err(|e|e.to_string())?;
+                    installed.insert(super::canonical_view_key(&name),sql);
+                }
+                let mut entries=std::collections::BTreeMap::new();
+                let mut backfill=Vec::new();
+                for rec in records.iter().filter(|r|!r.deleted){
+                    let k=super::canonical_view_key(&rec.view_name);
+                    if state_c.is_broken(&k) {continue;}
+                    let sql=installed.get(&k).ok_or("Missing installed definition")?;
+                    let digest=super::sha256(sql);
+                    if !state_c.managed_views.matches(&db,&k,sql) || rec.definition_digest.as_ref().is_some_and(|d| d!=&digest) {return Err(format!("Catalog digest mismatch for {k}"));}
+                    if rec.definition_digest.is_none(){backfill.push((rec.view_name.clone(),rec.revision,digest.clone()));}
+                    entries.insert(k,(rec.revision,rec.publish_gen,digest));
+                }
+                let hash=super::sha256(&serde_json::to_string(&entries).map_err(|e|e.to_string())?);
+                Ok((rep, missing_crit,backfill,hash))
             })
             .await
             .map_err(|e| FlightSqlError::Internal(format!("Initial sync join error: {e}")))?
@@ -214,6 +245,13 @@ impl CatalogSyncer {
             return Err(FlightSqlError::Internal(err_msg));
         }
 
+        self.store.backfill(backfill).await?;
+        *self
+            .state
+            .catalog_digest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(digest.clone());
+        tracing::info!(catalog_digest=%digest,"Verified cold catalog");
         self.state.set_applied_fingerprint(Some(delta.fingerprint));
         self.state.advance_revision(delta.head_rev);
         self.state.initial_sync_done.store(true, Ordering::SeqCst);
@@ -257,6 +295,20 @@ impl CatalogSyncer {
     /// replay is still in flight (closes R4-P0-01 & P1-06).
     pub async fn sync_now(&self) -> Result<usize, FlightSqlError> {
         self.spawn_detached_sync(false, Some(Instant::now())).await
+    }
+
+    pub async fn sync_now_for_views(
+        &self,
+        required: &crate::flight::required_views::Specs,
+        deadline: Instant,
+    ) -> Result<(), FlightSqlError> {
+        tracing::info!(required = required.len(), "sync_now_for_views");
+        tokio::time::timeout_at(deadline.into(), self.spawn_detached_sync(true, None))
+            .await
+            .map_err(|_| {
+                FlightSqlError::DeadlineExceeded("View synchronization deadline".into())
+            })??;
+        Ok(())
     }
 
     async fn spawn_detached_sync(
@@ -464,6 +516,10 @@ mod tests {
 
         // Step 1: Replica syncs B=101
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_b".into(),
             view_sql: "CREATE VIEW v_b AS SELECT 101 AS v".into(),
             view_comment: None,
@@ -477,6 +533,10 @@ mod tests {
 
         // Step 2: Late-committing A=100 AND new C=102 become visible in the SAME poll!
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_a".into(),
             view_sql: "CREATE VIEW v_a AS SELECT 100 AS v".into(),
             view_comment: None,
@@ -486,6 +546,10 @@ mod tests {
             revision: 100,
         });
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_c".into(),
             view_sql: "CREATE VIEW v_c AS SELECT 102 AS v".into(),
             view_comment: None,
@@ -515,6 +579,10 @@ mod tests {
         // Broken view referencing not-yet-created `v_dep` is quarantined at rev=1;
         // because 100% of active views failed, initial_sync refuses readiness (FA-P1-08) while quarantining `v_child`.
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_child".into(),
             view_sql: "CREATE VIEW v_child AS SELECT * FROM v_dep".into(),
             view_comment: None,
@@ -532,6 +600,10 @@ mod tests {
 
         // Later, `v_dep` is created (without touching `v_child`'s rev=1!)
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_dep".into(),
             view_sql: "CREATE VIEW v_dep AS SELECT 777 AS x".into(),
             view_comment: None,
@@ -599,6 +671,10 @@ mod tests {
             release_delta: release.clone(),
         });
         store.inner.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_sync_race".into(),
             view_sql: "CREATE VIEW v_sync_race AS SELECT 1 AS ver".into(),
             view_comment: None,
@@ -629,6 +705,10 @@ mod tests {
         drop(_g);
 
         store.inner.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_sync_race".into(),
             view_sql: "CREATE VIEW v_sync_race AS SELECT 2 AS ver".into(),
             view_comment: None,
@@ -667,6 +747,10 @@ mod tests {
 
         // Authoritative store has healthy `v_ok`, broken D2 for `v_stale`, and a view whose column comment fails
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_ok".into(),
             view_sql: "CREATE VIEW v_ok AS SELECT 10 AS a".into(),
             view_comment: None,
@@ -676,6 +760,10 @@ mod tests {
             revision: 1,
         });
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_stale".into(),
             view_sql: "CREATE VIEW v_stale AS SELECT x FROM missing_upstream_tbl".into(),
             view_comment: None,
@@ -687,6 +775,10 @@ mod tests {
         let mut bad_col_comments = BTreeMap::new();
         bad_col_comments.insert("nonexistent_col".to_string(), "should_rollback".to_string());
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_half_comment".into(),
             view_sql: "CREATE VIEW v_half_comment AS SELECT 7 AS a".into(),
             view_comment: Some("v_comment".into()),
@@ -766,6 +858,10 @@ mod tests {
 
         // Reconcile older rev 2 record -> MUST be skipped cleanly without reviving local view!
         let stale_r2 = ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_q".into(),
             view_sql: "CREATE VIEW v_q AS SELECT 2 AS stale".into(),
             view_comment: None,
@@ -802,6 +898,10 @@ mod tests {
         // Authoritative store does NOT have `init_only_stale`, only `crit_downstream` referencing a missing view
         // Wait: `crit_downstream` fails to create because `init_only_stale` was dropped BEFORE reconcile!
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "crit_downstream".into(),
             view_sql: "CREATE VIEW crit_downstream AS SELECT * FROM init_only_stale".into(),
             view_comment: None,
@@ -853,6 +953,10 @@ mod tests {
         }
         // Authoritative store marks `v_stuck` as deleted at rev=2
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_stuck".into(),
             view_sql: "CREATE VIEW v_stuck AS SELECT 1 AS x".into(),
             view_comment: None,
@@ -871,6 +975,10 @@ mod tests {
         // Step 2: Unrelated healthy view `v_other` commits at rev=3 -> sync applies `v_other`
         //         AND retries `v_stuck` (which still fails!), so `/ready` MUST REMAIN 503!
         store.insert_raw_record(ViewRecord {
+            publish_gen: 0,
+            definition_digest: None,
+            manifest_digest: None,
+            allowed_manifest_uris: None,
             view_name: "v_other".into(),
             view_sql: "CREATE VIEW v_other AS SELECT 42 AS val".into(),
             view_comment: None,

@@ -315,9 +315,9 @@ pub fn expand_env_vars(input: &str) -> String {
 ///    `SECRET` / `PASSWORD`, standalone query secrets, and `Bearer`/`Basic` tokens are scrubbed.
 pub fn sanitize_error_message(msg: &str) -> String {
     let stripped = strip_duckdb_sql_context_lines(msg);
-    let step0 = redact_create_secret_body(&stripped);
+    let step0 = redact_create_secret_body_sql(&stripped, true);
     let step1 = redact_uris_in_error_text(&step0);
-    let step2 = redact_kv_patterns(&step1);
+    let step2 = redact_sql_tokens(&step1, false, true);
     let step3 = redact_standalone_query_params(&step2);
     redact_auth_headers(&step3)
 }
@@ -544,27 +544,52 @@ fn redact_unquoted_uris(input: &str) -> String {
     out
 }
 
-/// SQL-aware URI scrubber for `redact_sql` (FA-P1-12):
-/// Follows DuckDB's SQL tokenizer (`base_tokenizer.cpp`) across:
-/// - Line comments (`-- ...`) and nested block comments (`/* ... */`)
-/// - Double-quoted identifiers (`"..."` with `""` escape)
-/// - Dollar-quoted strings (`$$...$$` and `$tag$...$tag$`)
-/// - Standard single-quoted strings (`'...'` where `\` is literal and ONLY `''` escapes)
-/// - Extended escape strings (`E'...'` / `e'...'` where `\'`, `\\`, and `''` escape)
-/// - Unquoted SQL text outside literals/comments.
-fn redact_uris_in_sql_source(sql: &str) -> String {
+/// Lossless DuckDB 2.0.1 SQL token kinds mirroring `duckdb/src/parser/peg/tokenizer/base_tokenizer.cpp`
+/// so URI scrubbing, KV scrubbing, and `CREATE SECRET` body scrubbing all share exact lexical
+/// boundaries (line comments ending on `\r`/`\n`, nested `/* ... */` comments, `"..."` quoted
+/// identifiers, `$tag$...$tag$` dollar strings only in STANDARD state, `'...'`/`E'...'`/`N'...'`/
+/// `B'...'`/`X'...'`/`U&'...'` string literals, and `$`-containing identifiers such as `col$$a$b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SqlTokenKind {
+    Whitespace,
+    LineComment,
+    BlockComment,
+    QuotedIdent { closed: bool },
+    DollarString { tag_len: usize, closed: bool },
+    StringLiteral { prefix_len: usize, closed: bool },
+    Ident,
+    Punct,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SqlToken<'a> {
+    kind: SqlTokenKind,
+    text: &'a str,
+}
+
+fn tokenize_duckdb_sql(sql: &str, is_error_mode: bool) -> Vec<SqlToken<'_>> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut plain_start = 0usize;
+    let mut tokens = Vec::new();
     let mut i = 0usize;
 
     while i < len {
-        // 1. Line comment `-- ... (\r | \n)` (matches DuckDB base_tokenizer.cpp:591-599)
-        if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            if i > plain_start {
-                out.push_str(&redact_unquoted_uris(&sql[plain_start..i]));
+        let b = bytes[i];
+        // 1. ASCII whitespace
+        if b.is_ascii_whitespace() {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
             }
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::Whitespace,
+                text: &sql[start..i],
+            });
+            continue;
+        }
+        // 2. Line comment `-- ... (\r | \n | \r\n)` (`base_tokenizer.cpp:591-599`)
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             let start = i;
             i += 2;
             while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
@@ -577,15 +602,14 @@ fn redact_uris_in_sql_source(sql: &str) -> String {
                     i += 1;
                 }
             }
-            out.push_str(&redact_unquoted_uris(&sql[start..i]));
-            plain_start = i;
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::LineComment,
+                text: &sql[start..i],
+            });
             continue;
         }
-        // 2. Nested block comment `/* ... */`
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            if i > plain_start {
-                out.push_str(&redact_unquoted_uris(&sql[plain_start..i]));
-            }
+        // 3. Nested block comment `/* ... */` (`base_tokenizer.cpp:577-589`)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
             i += 2;
             let mut depth = 1usize;
@@ -601,16 +625,15 @@ fn redact_uris_in_sql_source(sql: &str) -> String {
                     i += ch_len;
                 }
             }
-            out.push_str(&redact_unquoted_uris(&sql[start..i]));
-            plain_start = i;
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::BlockComment,
+                text: &sql[start..i],
+            });
             continue;
         }
-        // 3. Double-quoted identifier `"..."`
-        if bytes[i] == b'"' {
-            if i > plain_start {
-                out.push_str(&redact_unquoted_uris(&sql[plain_start..i]));
-            }
-            let content_start = i + 1;
+        // 4. Double-quoted identifier `"..."` with `""` escape (`base_tokenizer.cpp:414-418`)
+        if b == b'"' {
+            let start = i;
             i += 1;
             let mut closed = false;
             while i < len {
@@ -620,74 +643,76 @@ fn redact_uris_in_sql_source(sql: &str) -> String {
                         continue;
                     }
                     closed = true;
+                    i += 1;
                     break;
                 }
                 let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
                 i += ch_len;
             }
-            let content = &sql[content_start..i];
-            out.push('"');
-            if content.contains("://") {
-                out.push_str(&redact_uri_segment_in_place(content));
-            } else {
-                out.push_str(content);
-            }
-            if closed {
-                out.push('"');
-                i += 1;
-            }
-            plain_start = i;
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::QuotedIdent { closed },
+                text: &sql[start..i],
+            });
             continue;
         }
-        // 4. Dollar-quoted string `$$...$$` or `$tag$...$tag$` (never mid-identifier `col$a$b`,
-        //    matching DuckDB base_tokenizer.cpp:545-555)
-        if bytes[i] == b'$' {
-            let prev_is_ident = i > 0
-                && (bytes[i - 1].is_ascii_alphanumeric()
-                    || bytes[i - 1] == b'_'
-                    || bytes[i - 1] >= 0x80);
-            if !prev_is_ident {
-                if let Some(tag) = parse_dollar_quote_tag(sql, i) {
-                    if i > plain_start {
-                        out.push_str(&redact_unquoted_uris(&sql[plain_start..i]));
-                    }
-                    let content_start = i + tag.len();
-                    let (content, closed, next_i) =
-                        if let Some(close_rel) = sql[content_start..].find(tag) {
-                            let content_end = content_start + close_rel;
-                            (&sql[content_start..content_end], true, content_end + tag.len())
-                        } else {
-                            (&sql[content_start..], false, len)
-                        };
-                    out.push_str(tag);
-                    if content.contains("://") {
-                        out.push_str(&redact_uri_segment_in_place(content));
+        // 5. Dollar-quoted string `$$...$$` or `$tag$...$tag$` (ONLY in STANDARD state —
+        //    identifiers containing `$` or `$$` like `col$a$b` / `col$$a$b` are consumed as a
+        //    single `Ident` token in step 7, matching `base_tokenizer.cpp:238-255,545-555`!)
+        if b == b'$' {
+            if let Some(tag) = parse_dollar_quote_tag(sql, i) {
+                let start = i;
+                let tag_len = tag.len();
+                let content_start = i + tag_len;
+                let (closed, end_idx) =
+                    if let Some(close_rel) = sql[content_start..].find(tag) {
+                        (true, content_start + close_rel + tag_len)
                     } else {
-                        out.push_str(content);
-                    }
-                    if closed {
-                        out.push_str(tag);
-                    }
-                    i = next_i;
-                    plain_start = i;
-                    continue;
-                }
+                        (false, len)
+                    };
+                i = end_idx;
+                tokens.push(SqlToken {
+                    kind: SqlTokenKind::DollarString { tag_len, closed },
+                    text: &sql[start..i],
+                });
+                continue;
             }
         }
-        // 5. Standard SQL single-quoted string `'...'` or escape string `E'...'` / `e'...'`
-        if bytes[i] == b'\'' {
-            let is_escape_str = i > 0
-                && matches!(bytes[i - 1], b'E' | b'e')
-                && (i == 1
-                    || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
-            if i > plain_start {
-                out.push_str(&redact_unquoted_uris(&sql[plain_start..i]));
+        // 6. Single-quoted string literal (standard `'...'`, escape `E'...'`/`e'...'`, national/bit/hex
+        //    `N'...'`/`B'...'`/`X'...'`, or Unicode `U&'...'`, matching `base_tokenizer.cpp:91-105,457-467`).
+        let str_prefix: Option<(usize, bool)> = if matches!(b, b'U' | b'u')
+            && i + 2 < len
+            && bytes[i + 1] == b'&'
+            && bytes[i + 2] == b'\''
+        {
+            Some((2, false))
+        } else if matches!(b, b'E' | b'e') && i + 1 < len && bytes[i + 1] == b'\'' {
+            Some((1, true))
+        } else if matches!(b, b'N' | b'n' | b'B' | b'b' | b'X' | b'x')
+            && i + 1 < len
+            && bytes[i + 1] == b'\''
+        {
+            Some((1, false))
+        } else if b == b'\'' {
+            // In error-prose mode, do not treat English contractions (`User's`, `can't`) as unclosed strings
+            let is_contraction = is_error_mode
+                && i > 0
+                && bytes[i - 1].is_ascii_alphabetic()
+                && i + 1 < len
+                && bytes[i + 1].is_ascii_alphabetic();
+            if is_contraction {
+                None
+            } else {
+                Some((0, false))
             }
-            let content_start = i + 1;
-            i += 1;
+        } else {
+            None
+        };
+        if let Some((prefix_len, escape_backslash)) = str_prefix {
+            let start = i;
+            i += prefix_len + 1;
             let mut closed = false;
             while i < len {
-                if is_escape_str && bytes[i] == b'\\' {
+                if escape_backslash && bytes[i] == b'\\' {
                     i += 1;
                     if i < len {
                         let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
@@ -701,56 +726,479 @@ fn redact_uris_in_sql_source(sql: &str) -> String {
                         continue;
                     }
                     closed = true;
+                    i += 1;
                     break;
                 }
                 let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
                 i += ch_len;
             }
-            let content = &sql[content_start..i];
-            out.push('\'');
-            if content.contains("://") {
-                out.push_str(&redact_uri_segment_in_place(content));
-            } else {
-                out.push_str(content);
-            }
-            if closed {
-                out.push('\'');
-                i += 1;
-            }
-            plain_start = i;
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::StringLiteral { prefix_len, closed },
+                text: &sql[start..i],
+            });
             continue;
         }
+        // 7. Unquoted identifier (`[A-Za-z_\x80-\xff][A-Za-z0-9_$\x80-\xff]*`)
+        if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
+            let start = i;
+            let first_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+            i += first_len;
+            while i < len {
+                let nb = bytes[i];
+                if nb.is_ascii_alphanumeric() || nb == b'_' || nb == b'$' {
+                    i += 1;
+                } else if nb >= 0x80 {
+                    let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                } else {
+                    break;
+                }
+            }
+            tokens.push(SqlToken {
+                kind: SqlTokenKind::Ident,
+                text: &sql[start..i],
+            });
+            continue;
+        }
+        // 8. Punctuation / digits / other single UTF-8 character
+        let start = i;
         let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
+        tokens.push(SqlToken {
+            kind: SqlTokenKind::Punct,
+            text: &sql[start..i],
+        });
     }
-    if plain_start < len {
-        out.push_str(&redact_unquoted_uris(&sql[plain_start..]));
+    tokens
+}
+
+const SENSITIVE_KV_KEYWORDS: &[&str] = &[
+    "SECRET",
+    "PASSWORD",
+    "TOKEN",
+    "KEY_ID",
+    "ACCESS_KEY",
+    "CREDENTIAL",
+    "KEY",
+];
+
+fn is_sensitive_kv_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SENSITIVE_KV_KEYWORDS.iter().any(|kw| upper.contains(kw))
+}
+
+fn is_sensitive_ident_token(tok: &SqlToken<'_>) -> bool {
+    match tok.kind {
+        SqlTokenKind::Ident => is_sensitive_kv_name(tok.text),
+        SqlTokenKind::QuotedIdent { closed } => {
+            let inner = if closed && tok.text.len() >= 2 {
+                &tok.text[1..tok.text.len() - 1]
+            } else if !tok.text.is_empty() {
+                &tok.text[1..]
+            } else {
+                ""
+            };
+            let unquoted = inner.replace("\"\"", "\"");
+            is_sensitive_kv_name(&unquoted)
+        }
+        _ => false,
     }
+}
+
+fn next_significant_token(tokens: &[SqlToken<'_>], mut idx: usize) -> Option<usize> {
+    while idx < tokens.len() {
+        if !matches!(
+            tokens[idx].kind,
+            SqlTokenKind::Whitespace | SqlTokenKind::LineComment | SqlTokenKind::BlockComment
+        ) {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn prev_significant_token(tokens: &[SqlToken<'_>], mut idx: usize) -> Option<usize> {
+    while idx > 0 {
+        idx -= 1;
+        if !matches!(
+            tokens[idx].kind,
+            SqlTokenKind::Whitespace | SqlTokenKind::LineComment | SqlTokenKind::BlockComment
+        ) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn redact_quoted_value_token(tok: &SqlToken<'_>) -> Option<String> {
+    match tok.kind {
+        SqlTokenKind::StringLiteral { prefix_len, .. } => {
+            Some(format!("{}'***REDACTED***'", &tok.text[..prefix_len]))
+        }
+        SqlTokenKind::DollarString { tag_len, .. } => {
+            let tag = &tok.text[..tag_len];
+            Some(format!("{tag}***REDACTED***{tag}"))
+        }
+        SqlTokenKind::QuotedIdent { .. } => Some("\"***REDACTED***\"".to_string()),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_unquoted_kv_delimiter(tok: &SqlToken<'_>) -> bool {
+    match tok.kind {
+        SqlTokenKind::Whitespace
+        | SqlTokenKind::LineComment
+        | SqlTokenKind::BlockComment
+        | SqlTokenKind::StringLiteral { .. }
+        | SqlTokenKind::DollarString { .. }
+        | SqlTokenKind::QuotedIdent { .. } => true,
+        SqlTokenKind::Punct => matches!(
+            tok.text,
+            ";" | "," | ")" | "(" | "'" | "\"" | "&" | "#" | "="
+        ),
+        SqlTokenKind::Ident => false,
+    }
+}
+
+fn redact_comment_body(raw: &str, kind: SqlTokenKind, redact_uris: bool) -> String {
+    let uri_scrubbed = if redact_uris {
+        redact_unquoted_uris(raw)
+    } else {
+        raw.to_string()
+    };
+    match kind {
+        SqlTokenKind::LineComment => {
+            if let Some(rest) = uri_scrubbed.strip_prefix("--") {
+                let mut out = String::with_capacity(uri_scrubbed.len());
+                out.push_str("--");
+                out.push_str(&redact_sql_tokens_inner(rest, false, true, false));
+                out
+            } else {
+                uri_scrubbed
+            }
+        }
+        SqlTokenKind::BlockComment => {
+            if let Some(after_open) = uri_scrubbed.strip_prefix("/*") {
+                if let Some(inner) = after_open.strip_suffix("*/") {
+                    let mut out = String::with_capacity(uri_scrubbed.len());
+                    out.push_str("/*");
+                    out.push_str(&redact_sql_tokens_inner(inner, false, true, false));
+                    out.push_str("*/");
+                    return out;
+                }
+            }
+            uri_scrubbed
+        }
+        _ => uri_scrubbed,
+    }
+}
+
+/// Unified lossless DuckDB SQL token redactor (closes FA-P1-12):
+/// Scrubs BOTH URIs (when `redact_uris == true`) and sensitive KV assignments across:
+/// - Arbitrary comments/whitespace around `=` or `TO` (e.g. `password=/*label*/E'CANARY_U'`),
+/// - Double-quoted sensitive identifiers (e.g. `"password"=E'CANARY_U'`),
+/// - ALL DuckDB string literal prefixes (`'...'`, `E'...'`, `e'...'`, `N'...'`, `B'...'`, `X'...'`, `U&'...'`)
+///   and dollar-quoted strings (`$$...$$`, `$tag$...$tag$`),
+/// - Reversed comparisons (`E'CANARY' = password`),
+/// - Unquoted values, and sensitive KV/URI fragments inside comments!
+fn redact_sql_tokens(sql: &str, redact_uris: bool, is_error_mode: bool) -> String {
+    redact_sql_tokens_inner(sql, redact_uris, is_error_mode, true)
+}
+
+fn redact_sql_tokens_inner(
+    sql: &str,
+    redact_uris: bool,
+    is_error_mode: bool,
+    scrub_comments: bool,
+) -> String {
+    let tokens = tokenize_duckdb_sql(sql, is_error_mode);
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let mut overrides: Vec<Option<String>> = vec![None; tokens.len()];
+    let mut skip: Vec<bool> = vec![false; tokens.len()];
+
+    for idx in 0..tokens.len() {
+        if !is_sensitive_ident_token(&tokens[idx]) {
+            continue;
+        }
+        if let Some(next_idx) = next_significant_token(&tokens, idx + 1) {
+            let is_eq_or_to = (tokens[next_idx].kind == SqlTokenKind::Punct
+                && tokens[next_idx].text == "=")
+                || (tokens[next_idx].kind == SqlTokenKind::Ident
+                    && tokens[next_idx].text.eq_ignore_ascii_case("TO"));
+            let is_in_list = if tokens[next_idx].kind == SqlTokenKind::Ident
+                && tokens[next_idx].text.eq_ignore_ascii_case("IN")
+            {
+                Some(next_idx)
+            } else if tokens[next_idx].kind == SqlTokenKind::Ident
+                && tokens[next_idx].text.eq_ignore_ascii_case("NOT")
+            {
+                next_significant_token(&tokens, next_idx + 1).filter(|&p| {
+                    tokens[p].kind == SqlTokenKind::Ident
+                        && tokens[p].text.eq_ignore_ascii_case("IN")
+                })
+            } else {
+                None
+            };
+            if is_eq_or_to {
+                if let Some(val_idx) = next_significant_token(&tokens, next_idx + 1) {
+                    if let Some(repl) = redact_quoted_value_token(&tokens[val_idx]) {
+                        overrides[val_idx] = Some(repl);
+                        // Also redact ANSI SQL adjacent continued string literals (`'a'\n'b'`)
+                        if matches!(tokens[val_idx].kind, SqlTokenKind::StringLiteral { .. }) {
+                            let mut cur = val_idx;
+                            while let Some(cont) = next_significant_token(&tokens, cur + 1) {
+                                if matches!(tokens[cont].kind, SqlTokenKind::StringLiteral { .. }) {
+                                    overrides[cont] = redact_quoted_value_token(&tokens[cont]);
+                                    cur = cont;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if tokens[val_idx].kind == SqlTokenKind::Punct
+                        && tokens[val_idx].text == "("
+                    {
+                        // Parenthesized literal value: `password = (E'CANARY')`
+                        if let Some(inner_idx) = next_significant_token(&tokens, val_idx + 1) {
+                            if matches!(
+                                tokens[inner_idx].kind,
+                                SqlTokenKind::StringLiteral { .. }
+                                    | SqlTokenKind::DollarString { .. }
+                            ) {
+                                let mut cur = inner_idx;
+                                let mut lit_indices = vec![inner_idx];
+                                while let Some(cont) = next_significant_token(&tokens, cur + 1) {
+                                    if matches!(
+                                        tokens[cont].kind,
+                                        SqlTokenKind::StringLiteral { .. }
+                                    ) {
+                                        lit_indices.push(cont);
+                                        cur = cont;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if next_significant_token(&tokens, cur + 1).map_or(false, |rp| {
+                                    tokens[rp].kind == SqlTokenKind::Punct && tokens[rp].text == ")"
+                                }) {
+                                    for li in lit_indices {
+                                        overrides[li] = redact_quoted_value_token(&tokens[li]);
+                                    }
+                                }
+                            }
+                        }
+                    } else if !is_unquoted_kv_delimiter(&tokens[val_idx]) {
+                        let mut end = val_idx + 1;
+                        while end < tokens.len() && !is_unquoted_kv_delimiter(&tokens[end]) {
+                            end += 1;
+                        }
+                        overrides[val_idx] = Some("***REDACTED***".to_string());
+                        for s in &mut skip[(val_idx + 1)..end] {
+                            *s = true;
+                        }
+                    }
+                }
+            } else if let Some(in_idx) = is_in_list {
+                // `password [NOT] IN ('CANARY_1', E'CANARY_2', $$CANARY_3$$)`
+                if let Some(lp) = next_significant_token(&tokens, in_idx + 1) {
+                    if tokens[lp].kind == SqlTokenKind::Punct && tokens[lp].text == "(" {
+                        let mut depth = 1usize;
+                        let mut scan = lp + 1;
+                        while scan < tokens.len() && depth > 0 {
+                            if tokens[scan].kind == SqlTokenKind::Punct {
+                                if tokens[scan].text == "(" {
+                                    depth += 1;
+                                } else if tokens[scan].text == ")" {
+                                    depth -= 1;
+                                }
+                            } else if depth == 1
+                                && matches!(
+                                    tokens[scan].kind,
+                                    SqlTokenKind::StringLiteral { .. }
+                                        | SqlTokenKind::DollarString { .. }
+                                )
+                            {
+                                overrides[scan] = redact_quoted_value_token(&tokens[scan]);
+                            }
+                            scan += 1;
+                        }
+                    }
+                }
+            } else if matches!(
+                tokens[next_idx].kind,
+                SqlTokenKind::StringLiteral { .. } | SqlTokenKind::DollarString { .. }
+            ) {
+                if let Some(repl) = redact_quoted_value_token(&tokens[next_idx]) {
+                    overrides[next_idx] = Some(repl);
+                    if matches!(tokens[next_idx].kind, SqlTokenKind::StringLiteral { .. }) {
+                        let mut cur = next_idx;
+                        while let Some(cont) = next_significant_token(&tokens, cur + 1) {
+                            if matches!(tokens[cont].kind, SqlTokenKind::StringLiteral { .. }) {
+                                overrides[cont] = redact_quoted_value_token(&tokens[cont]);
+                                cur = cont;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Reversed equality (`'CANARY' = password`, `E'CANARY' = /* c */ "password"`)
+        if let Some(prev_op) = prev_significant_token(&tokens, idx) {
+            if tokens[prev_op].kind == SqlTokenKind::Punct && tokens[prev_op].text == "=" {
+                if let Some(lhs_idx) = prev_significant_token(&tokens, prev_op) {
+                    if matches!(
+                        tokens[lhs_idx].kind,
+                        SqlTokenKind::StringLiteral { .. } | SqlTokenKind::DollarString { .. }
+                    ) {
+                        if let Some(repl) = redact_quoted_value_token(&tokens[lhs_idx]) {
+                            overrides[lhs_idx] = Some(repl);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(sql.len());
+    let mut plain_buf = String::new();
+    let flush_plain = |out: &mut String, plain_buf: &mut String| {
+        if !plain_buf.is_empty() {
+            if redact_uris && plain_buf.contains("://") {
+                out.push_str(&redact_unquoted_uris(plain_buf));
+            } else {
+                out.push_str(plain_buf);
+            }
+            plain_buf.clear();
+        }
+    };
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if skip[idx] {
+            continue;
+        }
+        if let Some(ref ov) = overrides[idx] {
+            flush_plain(&mut out, &mut plain_buf);
+            out.push_str(ov);
+            continue;
+        }
+        match tok.kind {
+            SqlTokenKind::LineComment | SqlTokenKind::BlockComment => {
+                flush_plain(&mut out, &mut plain_buf);
+                if scrub_comments {
+                    out.push_str(&redact_comment_body(tok.text, tok.kind, redact_uris));
+                } else {
+                    out.push_str(tok.text);
+                }
+            }
+            SqlTokenKind::StringLiteral { prefix_len, closed } => {
+                flush_plain(&mut out, &mut plain_buf);
+                if redact_uris {
+                    let open_end = prefix_len + 1;
+                    let body_end = if closed { tok.text.len() - 1 } else { tok.text.len() };
+                    let content = &tok.text[open_end..body_end];
+                    out.push_str(&tok.text[..open_end]);
+                    if content.contains("://") {
+                        out.push_str(&redact_uri_segment_in_place(content));
+                    } else {
+                        out.push_str(content);
+                    }
+                    if closed {
+                        out.push('\'');
+                    }
+                } else {
+                    out.push_str(tok.text);
+                }
+            }
+            SqlTokenKind::DollarString { tag_len, closed } => {
+                flush_plain(&mut out, &mut plain_buf);
+                if redact_uris {
+                    let tag = &tok.text[..tag_len];
+                    let body_end = if closed {
+                        tok.text.len() - tag_len
+                    } else {
+                        tok.text.len()
+                    };
+                    let content = &tok.text[tag_len..body_end];
+                    out.push_str(tag);
+                    if content.contains("://") {
+                        out.push_str(&redact_uri_segment_in_place(content));
+                    } else {
+                        out.push_str(content);
+                    }
+                    if closed {
+                        out.push_str(tag);
+                    }
+                } else {
+                    out.push_str(tok.text);
+                }
+            }
+            SqlTokenKind::QuotedIdent { closed } => {
+                flush_plain(&mut out, &mut plain_buf);
+                if redact_uris {
+                    let body_end = if closed { tok.text.len() - 1 } else { tok.text.len() };
+                    let content = &tok.text[1..body_end];
+                    out.push('"');
+                    if content.contains("://") {
+                        out.push_str(&redact_uri_segment_in_place(content));
+                    } else {
+                        out.push_str(content);
+                    }
+                    if closed {
+                        out.push('"');
+                    }
+                } else {
+                    out.push_str(tok.text);
+                }
+            }
+            SqlTokenKind::Whitespace | SqlTokenKind::Ident | SqlTokenKind::Punct => {
+                plain_buf.push_str(tok.text);
+            }
+        }
+    }
+    flush_plain(&mut out, &mut plain_buf);
     out
 }
 
 /// Determine whether the text immediately following a candidate closing quote in an evaluated
-/// error message is genuine non-secret error prose (e.g. `""`, `" to INT32"`, `": 404"`, `")"`)
-/// rather than a truncated URI tail containing `,`/`&`/`=`/`@`/`?`/`;` or embedded quotes
-/// (e.g. `" ,x&custom=CANARY_T"` or `"Brien"`).
+/// error message is genuine non-secret error prose (e.g. `""`, `" to INT32"`, `": 404"`, `")"`
+/// or `" to INT32\nDetail: invalid integer"`) rather than a truncated or multi-line URI tail
+/// containing `,`/`&`/`=`/`@`/`?`/`;`/quotes OR a bare newline followed by more lines
+/// (e.g. `"\n&custom=CANARY_L"` or `"\nCANARY_L2"` — closes FA-P1-12!).
 fn is_clean_error_tail(after: &str) -> bool {
-    let first_line = after.split('\n').next().unwrap_or("");
-    if first_line.is_empty() {
+    if after.trim().is_empty() {
         return true;
     }
     let has_secret_or_quote_punct = |s: &str| {
         s.bytes()
             .any(|b| matches!(b, b',' | b'&' | b'=' | b'@' | b'?' | b';' | b'\'' | b'"'))
     };
-    if matches!(first_line.as_bytes()[0], b')' | b':' | b'.' | b'\r') {
-        return !has_secret_or_quote_punct(first_line);
+    // Reject if ANY line anywhere in `after` contains query/delimiter/quote punctuation!
+    if has_secret_or_quote_punct(after) {
+        return false;
     }
-    if matches!(first_line.as_bytes()[0], b' ' | b'\t') {
+    // Same-line suffix immediately after the candidate closing quote MUST carry genuine prose
+    // or closing punctuation (never a bare newline / whitespace-only line followed by more text,
+    // which is indistinguishable from an embedded apostrophe at line break inside a multi-line value!).
+    let first_line = after.split(['\n', '\r']).next().unwrap_or("");
+    if first_line.is_empty() {
+        return false;
+    }
+    let first_b = first_line.as_bytes()[0];
+    if matches!(first_b, b')' | b':' | b'.') {
+        return true;
+    }
+    if matches!(first_b, b' ' | b'\t') {
         let trimmed = first_line.trim_start_matches([' ', '\t']);
-        if trimmed.is_empty() || trimmed == "\r" {
-            return true;
+        if trimmed.is_empty() {
+            return false;
         }
-        return trimmed.as_bytes()[0].is_ascii_alphabetic() && !has_secret_or_quote_punct(trimmed);
+        return trimmed.as_bytes()[0].is_ascii_alphabetic();
     }
     false
 }
@@ -832,18 +1280,15 @@ fn redact_uris_in_error_text(input: &str) -> String {
                 if i > plain_start {
                     out.push_str(&redact_unquoted_uris(&input[plain_start..i]));
                 }
-                // Try current line's last quote first so a later line's separate quote does not get
-                // swallowed when line 1 has a clean closing tail; otherwise fall back to full `rest`
-                // (for multi-line evaluated string values) and fail closed to `rest.len()` if unconfirmed.
-                let line_end = rest.find('\n').unwrap_or(rest.len());
-                let line_confirmed = rest[..line_end].rfind(q).filter(|&pos| {
-                    is_clean_error_tail(&rest[pos + q.len_utf8()..line_end])
-                });
+                // Search the ENTIRE remaining error text (`rest.rfind(q)`) rather than preferring
+                // a line-local quote, so multi-line evaluated values containing an apostrophe
+                // immediately before `\n` (e.g. `'https://h/p?q=O'\n&custom=CANARY_L' to INT32`)
+                // NEVER stop early on line 1, and fail closed to `rest.len()` whenever unconfirmed!
                 let full_confirmed = rest
                     .rfind(q)
                     .filter(|&pos| is_clean_error_tail(&rest[pos + q.len_utf8()..]));
 
-                let (content_end, closed) = match line_confirmed.or(full_confirmed) {
+                let (content_end, closed) = match full_confirmed {
                     Some(pos) => (pos, true),
                     None => (rest.len(), false),
                 };
@@ -973,211 +1418,97 @@ fn redact_auth_headers(input: &str) -> String {
     out
 }
 
-fn redact_create_secret_body(sql: &str) -> String {
+/// Token-aware redactor for DuckDB `CREATE [OR REPLACE] [TEMPORARY|TEMP|PERSISTENT] SECRET ... (...)`
+/// bodies: uses `tokenize_duckdb_sql` so `)` inside `'...'`, `E'...'`, `$$...$$`, `"..."`, or
+/// comments can NEVER prematurely close the secret body (closes FA-P1-12).
+fn redact_create_secret_body_sql(sql: &str, is_error_mode: bool) -> String {
     let upper = sql.to_ascii_uppercase();
     if !(upper.contains("SECRET") && upper.contains("CREATE")) {
         return sql.to_string();
     }
+    let tokens = tokenize_duckdb_sql(sql, is_error_mode);
     let mut out = String::with_capacity(sql.len());
-    let mut depth = 0usize;
-    let mut in_single = false;
-    let mut chars = sql.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            if in_single && chars.peek() == Some(&'\'') {
-                chars.next();
-                if depth == 0 {
-                    out.push('\'');
-                    out.push('\'');
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].kind == SqlTokenKind::Ident && tokens[i].text.eq_ignore_ascii_case("CREATE") {
+            let mut probe = next_significant_token(&tokens, i + 1);
+            let mut is_create_secret = false;
+            while let Some(p) = probe {
+                if tokens[p].kind == SqlTokenKind::Ident {
+                    if tokens[p].text.eq_ignore_ascii_case("SECRET") {
+                        is_create_secret = true;
+                        probe = next_significant_token(&tokens, p + 1);
+                        break;
+                    }
+                    if matches!(
+                        tokens[p].text.to_ascii_uppercase().as_str(),
+                        "OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "PERSISTENT"
+                    ) {
+                        probe = next_significant_token(&tokens, p + 1);
+                        continue;
+                    }
                 }
-                continue;
+                break;
             }
-            in_single = !in_single;
-            if depth == 0 {
-                out.push(c);
+            if is_create_secret {
+                // Advance to the opening `(` of this CREATE SECRET statement (stop at `;`)
+                let mut open_idx = None;
+                let mut scan = probe.unwrap_or(tokens.len());
+                while scan < tokens.len() {
+                    if tokens[scan].kind == SqlTokenKind::Punct && tokens[scan].text == ";" {
+                        break;
+                    }
+                    if tokens[scan].kind == SqlTokenKind::Punct && tokens[scan].text == "(" {
+                        open_idx = Some(scan);
+                        break;
+                    }
+                    scan += 1;
+                }
+                if let Some(lparen) = open_idx {
+                    for tok in &tokens[i..lparen] {
+                        out.push_str(tok.text);
+                    }
+                    let mut depth = 1usize;
+                    let mut j = lparen + 1;
+                    while j < tokens.len() && depth > 0 {
+                        if tokens[j].kind == SqlTokenKind::Punct {
+                            if tokens[j].text == "(" {
+                                depth += 1;
+                            } else if tokens[j].text == ")" {
+                                depth -= 1;
+                            }
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        out.push_str("(***REDACTED***)");
+                    } else {
+                        out.push_str("(***REDACTED***");
+                    }
+                    i = j;
+                    continue;
+                }
             }
-        } else if !in_single && c == '(' {
-            if depth == 0 {
-                out.push_str("(***REDACTED***)");
-            }
-            depth += 1;
-        } else if !in_single && c == ')' && depth > 0 {
-            depth -= 1;
-        } else if depth == 0 {
-            out.push(c);
         }
+        out.push_str(tokens[i].text);
+        i += 1;
     }
     out
 }
 
 /// Redact sensitive credentials from raw SQL source for safe logging (`PRINT_QUERIES`).
 /// Handles:
-/// 1. DuckDB `CREATE [OR REPLACE] [TEMPORARY|PERSISTENT] SECRET ... (...)` statements (redacts entire body)
-/// 2. `SET ... SECRET/PASSWORD/TOKEN/KEY/CREDENTIAL = ...` assignments
-/// 3. Inline `KEY_ID '...'`, `SECRET '...'`, `PASSWORD '...'`, `SESSION_TOKEN '...'`
-/// 4. SQL-lexed string literal URIs (distinguishing standard `'...'` where `\` is literal from
-///    `E'...'` escape strings!) + unquoted URIs + standalone query params + `Bearer`/`Basic` tokens (FA-P1-12)
+/// 1. DuckDB `CREATE [OR REPLACE] [TEMPORARY|PERSISTENT] SECRET ... (...)` statements (token-aware)
+/// 2. Unified DuckDB SQL tokenizer pass covering ALL URI literals/comments/unquoted URIs AND ALL
+///    sensitive KV forms (`=`/`TO`/space-separated, comments between key/`=`/value, double-quoted
+///    identifiers `"password"`, all prefixes `E'`/`e'`/`N'`/`B'`/`X'`/`U&'` and dollar strings,
+///    reversed equality, and `$`-containing identifiers such as `col$$a$b`)
+/// 3. Standalone query params + `Bearer`/`Basic` tokens (FA-P1-12)
 pub fn redact_sql(sql: &str) -> String {
-    let step0 = redact_create_secret_body(sql);
-    let step1 = redact_uris_in_sql_source(&step0);
-    let step2 = redact_kv_patterns(&step1);
-    let step3 = redact_standalone_query_params(&step2);
-    redact_auth_headers(&step3)
-}
-
-fn redact_kv_patterns(sql: &str) -> String {
-    let mut redacted = sql.to_string();
-    // P1-20: Use ASCII-only uppercase (`to_ascii_uppercase`) so UTF-8 byte offsets are guaranteed 1:1 identical!
-    for keyword in &["SECRET", "PASSWORD", "TOKEN", "KEY_ID", "ACCESS_KEY", "CREDENTIAL", "KEY"] {
-        let mut search_from = 0;
-        while search_from < redacted.len() {
-            let upper = redacted[search_from..].to_ascii_uppercase();
-            let Some(rel_pos) = upper.find(keyword) else {
-                break;
-            };
-            let abs_pos = search_from + rel_pos;
-            let after_kw = abs_pos + keyword.len();
-            let rest = &redacted[after_kw..];
-            // Check if followed by optional identifier chars (like _KEY, _ACCESS_KEY), whitespace, then '=' or single-quoted string
-            let mut idx = 0;
-            let bytes = rest.as_bytes();
-            while idx < bytes.len() && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
-                idx += 1;
-            }
-            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            }
-            if idx < bytes.len() && bytes[idx] == b'=' {
-                idx += 1;
-                while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-                    idx += 1;
-                }
-                let val_start = after_kw + idx;
-                let val_slice = &redacted[val_start..];
-                let val_end = find_sql_value_end(val_slice) + val_start;
-                if val_end > val_start {
-                    // FA-P1-12: Preserve quote style on quoted values (`'...'`, `"..."`, `E'...'`,
-                    // `e'...'`, `$$...$$`, `$tag$...$tag$`) so repeated calls to `redact_sql` remain
-                    // strictly idempotent and never leak `E'CANARY'` or swallow trailing SQL clauses!
-                    let repl_owned: String;
-                    let replacement: &str = if val_slice.starts_with("E'") {
-                        "E'***REDACTED***'"
-                    } else if val_slice.starts_with("e'") {
-                        "e'***REDACTED***'"
-                    } else if val_slice.starts_with('\'') {
-                        "'***REDACTED***'"
-                    } else if val_slice.starts_with('"') {
-                        "\"***REDACTED***\""
-                    } else if let Some(tag) = parse_dollar_quote_tag(val_slice, 0) {
-                        repl_owned = format!("{tag}***REDACTED***{tag}");
-                        &repl_owned
-                    } else {
-                        "***REDACTED***"
-                    };
-                    if &redacted[val_start..val_end] != replacement {
-                        redacted.replace_range(val_start..val_end, replacement);
-                    }
-                    search_from = val_start + replacement.len();
-                    continue;
-                }
-            } else if idx < bytes.len() {
-                let val_start = after_kw + idx;
-                let val_slice = &redacted[val_start..];
-                let repl_owned: String;
-                let quoted_repl: Option<&str> = if val_slice.starts_with("E'") {
-                    Some("E'***REDACTED***'")
-                } else if val_slice.starts_with("e'") {
-                    Some("e'***REDACTED***'")
-                } else if val_slice.starts_with('\'') {
-                    Some("'***REDACTED***'")
-                } else if let Some(tag) = parse_dollar_quote_tag(val_slice, 0) {
-                    repl_owned = format!("{tag}***REDACTED***{tag}");
-                    Some(&repl_owned)
-                } else {
-                    None
-                };
-                if let Some(replacement) = quoted_repl {
-                    let val_end = find_sql_value_end(val_slice) + val_start;
-                    if val_end > val_start {
-                        if &redacted[val_start..val_end] != replacement {
-                            redacted.replace_range(val_start..val_end, replacement);
-                        }
-                        search_from = val_start + replacement.len();
-                        continue;
-                    }
-                }
-            }
-            search_from = after_kw;
-        }
-    }
-    redacted
-}
-
-fn find_sql_value_end(s: &str) -> usize {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return 0;
-    }
-    // Extended escape string literal `E'...'` or `e'...'` (backslash + doubled-quote escapes)
-    if bytes.len() >= 2 && matches!(bytes[0], b'E' | b'e') && bytes[1] == b'\'' {
-        let mut i = 2;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' {
-                i += 1;
-                if i < bytes.len() {
-                    let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
-                    i += ch_len;
-                }
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                return i + 1;
-            }
-            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
-            i += ch_len;
-        }
-        return bytes.len();
-    }
-    if bytes[0] == b'\'' || bytes[0] == b'"' {
-        let q = bytes[0];
-        let mut i = 1;
-        while i < bytes.len() {
-            if bytes[i] == q {
-                if i + 1 < bytes.len() && bytes[i + 1] == q {
-                    i += 2;
-                    continue;
-                }
-                return i + 1;
-            }
-            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
-            i += ch_len;
-        }
-        return bytes.len();
-    }
-    if bytes[0] == b'$' {
-        if let Some(tag) = parse_dollar_quote_tag(s, 0) {
-            let content_start = tag.len();
-            return if let Some(close_rel) = s[content_start..].find(tag) {
-                content_start + close_rel + tag.len()
-            } else {
-                bytes.len()
-            };
-        }
-    }
-    // Unquoted value: terminate at whitespace or SQL delimiters so trailing SQL clauses
-    // (such as `AS ok FROM t`) are NEVER consumed!
-    let mut i = 0;
-    while i < bytes.len()
-        && !bytes[i].is_ascii_whitespace()
-        && !matches!(bytes[i], b';' | b',' | b')' | b'\'' | b'"' | b'&' | b'#')
-    {
-        i += 1;
-    }
-    i
+    let step0 = redact_create_secret_body_sql(sql, false);
+    let step1 = redact_sql_tokens(&step0, true, false);
+    let step2 = redact_standalone_query_params(&step1);
+    redact_auth_headers(&step2)
 }
 
 /// Build the user init SQL string (expanded with whitelisted env vars).
@@ -1941,6 +2272,141 @@ mod tests {
         assert_eq!(r_idol, "SELECT col$a$b, 'https://h/p?***REDACTED***' AS u FROM t");
         assert!(!r_idol.contains("CANARY_IDOL"));
         assert_eq!(r_idol, redact_sql(&r_idol));
+
+        // FA-P1-12 R8/R9: Comment between `=` and value, double-quoted sensitive identifier,
+        // `N'`/`B'`/`X'`/`U&'` prefixes, dollar-quoted KV across comments, `SET ... TO ...`,
+        // reversed equality, `col$$a$b` double-dollar identifier, `CREATE SECRET` with `)` inside
+        // dollar string, English contraction before KV in errors, and multi-line LF evaluated errors!
+        for (label, sql_in, expected, canaries) in [
+            (
+                "kv_cmt_e",
+                "SELECT (password=/*label*/E'CANARY_U1') AS ok FROM (SELECT 'x' AS password) t;",
+                "SELECT (password=/*label*/E'***REDACTED***') AS ok FROM (SELECT 'x' AS password) t;",
+                vec!["CANARY_U1"],
+            ),
+            (
+                "kv_quoted_ident",
+                "SELECT (\"password\"=E'CANARY_U2') AS ok FROM (SELECT 'x' AS password) t;",
+                "SELECT (\"password\"=E'***REDACTED***') AS ok FROM (SELECT 'x' AS password) t;",
+                vec!["CANARY_U2"],
+            ),
+            (
+                "kv_n_prefix",
+                "SELECT (password=N'CANARY_U3') AS ok FROM (SELECT 'x' AS password) t;",
+                "SELECT (password=N'***REDACTED***') AS ok FROM (SELECT 'x' AS password) t;",
+                vec!["CANARY_U3"],
+            ),
+            (
+                "kv_quoted_cmt_dollar",
+                "SELECT (\"password\" /* c1 */ = /* c2 */ $tag$CANARY_U4$tag$) AS ok FROM t;",
+                "SELECT (\"password\" /* c1 */ = /* c2 */ $tag$***REDACTED***$tag$) AS ok FROM t;",
+                vec!["CANARY_U4"],
+            ),
+            (
+                "kv_set_to_and_rev",
+                "SET s3_secret_access_key TO /* c */ E'CANARY_U5'; SELECT (E'CANARY_U6' = \"password\") AS ok;",
+                "SET s3_secret_access_key TO /* c */ E'***REDACTED***'; SELECT (E'***REDACTED***' = \"password\") AS ok;",
+                vec!["CANARY_U5", "CANARY_U6"],
+            ),
+            (
+                "kv_space_cmt_dollar",
+                "SELECT SECRET /* c */ $$CANARY_U7$$, PASSWORD /* c */ N'CANARY_U8' FROM t;",
+                "SELECT SECRET /* c */ $$***REDACTED***$$, PASSWORD /* c */ N'***REDACTED***' FROM t;",
+                vec!["CANARY_U7", "CANARY_U8"],
+            ),
+            (
+                "ident_double_dollar",
+                "SELECT col$$a$b, 'https://h/p?k=CANARY_DD' AS u FROM t;",
+                "SELECT col$$a$b, 'https://h/p?***REDACTED***' AS u FROM t;",
+                vec!["CANARY_DD"],
+            ),
+            (
+                "create_secret_dollar_paren",
+                "CREATE OR REPLACE TEMPORARY SECRET s (TYPE S3, SECRET $$foo)bar$$, KEY_ID 'CANARY_CS_P');",
+                "CREATE OR REPLACE TEMPORARY SECRET s (***REDACTED***);",
+                vec!["foo)bar", "CANARY_CS_P"],
+            ),
+            (
+                "kv_in_comment",
+                "SELECT 1 /* password=E'CANARY_CMT_KV' */ FROM t -- token='CANARY_LINE_KV'",
+                "SELECT 1 /* password=E'***REDACTED***' */ FROM t -- token='***REDACTED***'",
+                vec!["CANARY_CMT_KV", "CANARY_LINE_KV"],
+            ),
+            (
+                "kv_continuation_paren_in",
+                "SELECT (password='CANARY_C1'\n'CANARY_C2'), (\"password\"=(E'CANARY_P1')), (password IN ('CANARY_I1', E'CANARY_I2')) FROM t;",
+                "SELECT (password='***REDACTED***'\n'***REDACTED***'), (\"password\"=(E'***REDACTED***')), (password IN ('***REDACTED***', E'***REDACTED***')) FROM t;",
+                vec!["CANARY_C1", "CANARY_C2", "CANARY_P1", "CANARY_I1", "CANARY_I2"],
+            ),
+        ] {
+            let r_sql = redact_sql(sql_in);
+            assert_eq!(r_sql, expected, "[{label}] redact_sql mismatch");
+            assert_eq!(r_sql, redact_sql(&r_sql), "[{label}] redact_sql must be idempotent");
+            let r_err = sanitize_error_message(sql_in);
+            assert_eq!(r_err, sanitize_error_message(&r_err), "[{label}] sanitize_error_message must be idempotent");
+            for c in canaries {
+                assert!(!r_sql.contains(c), "[{label}] redact_sql leaked {c}: {r_sql}");
+                assert!(!r_err.contains(c), "[{label}] sanitize_error_message leaked {c}: {r_err}");
+            }
+        }
+
+        // English contraction before KV in error text must NOT swallow subsequent KV
+        let err_contraction = "User's password=/*label*/E'CANARY_CONTR' rejected";
+        let clean_contr = sanitize_error_message(err_contraction);
+        assert_eq!(clean_contr, "User's password=/*label*/E'***REDACTED***' rejected");
+        assert_eq!(clean_contr, sanitize_error_message(&clean_contr));
+
+        // Codex R8 Section 3.2: Multi-line evaluated DuckDB error with `O'\n&custom=CANARY_L`
+        // (both closed and truncated, with and without query punctuation on line 2), plus normal
+        // multi-line error preservation!
+        let eval_ml_closed =
+            "Conversion Error: Could not convert string 'https://h/p?q=O'\n&custom=CANARY_L' to INT32";
+        let clean_ml_closed = sanitize_error_message(eval_ml_closed);
+        assert_eq!(
+            clean_ml_closed,
+            "Conversion Error: Could not convert string 'https://h/p?***REDACTED***' to INT32"
+        );
+        assert!(!clean_ml_closed.contains("CANARY_L"));
+        assert_eq!(clean_ml_closed, sanitize_error_message(&clean_ml_closed));
+
+        let eval_ml_trunc_punct =
+            "Conversion Error: Could not convert string 'https://h/p?q=O'\n&custom=CANARY_L_T1";
+        let clean_ml_t1 = sanitize_error_message(eval_ml_trunc_punct);
+        assert_eq!(
+            clean_ml_t1,
+            "Conversion Error: Could not convert string 'https://h/p?***REDACTED***"
+        );
+        assert!(!clean_ml_t1.contains("CANARY_L_T1"));
+        assert_eq!(clean_ml_t1, sanitize_error_message(&clean_ml_t1));
+
+        let eval_ml_trunc_plain =
+            "Conversion Error: Could not convert string 'https://h/p?q=O'\nCANARY_L_T2";
+        let clean_ml_t2 = sanitize_error_message(eval_ml_trunc_plain);
+        assert_eq!(
+            clean_ml_t2,
+            "Conversion Error: Could not convert string 'https://h/p?***REDACTED***"
+        );
+        assert!(!clean_ml_t2.contains("CANARY_L_T2"));
+        assert_eq!(clean_ml_t2, sanitize_error_message(&clean_ml_t2));
+
+        let eval_ml_normal =
+            "Conversion Error: Could not convert string 'https://h/p?q=1' to INT32\nDetail: invalid integer";
+        let clean_ml_norm = sanitize_error_message(eval_ml_normal);
+        assert_eq!(
+            clean_ml_norm,
+            "Conversion Error: Could not convert string 'https://h/p?***REDACTED***' to INT32\nDetail: invalid integer"
+        );
+        assert_eq!(clean_ml_norm, sanitize_error_message(&clean_ml_norm));
+
+        let eval_ml_userinfo =
+            "Conversion Error: Could not convert string 'https://u:abc'\nCANARY_L_UI@example.invalid/p' to INT32";
+        let clean_ml_ui = sanitize_error_message(eval_ml_userinfo);
+        assert_eq!(
+            clean_ml_ui,
+            "Conversion Error: Could not convert string 'https://***REDACTED***@example.invalid/p' to INT32"
+        );
+        assert!(!clean_ml_ui.contains("CANARY_L_UI") && !clean_ml_ui.contains("u:abc"));
+        assert_eq!(clean_ml_ui, sanitize_error_message(&clean_ml_ui));
 
         // S3_ENDPOINT with embedded userinfo rejected by validate() AND even scheme-less endpoint hidden in Debug!
         let mut cfg_s3 = default_config();

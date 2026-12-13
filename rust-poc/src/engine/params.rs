@@ -107,7 +107,8 @@ fn record_ipc_buffer(
 }
 
 /// Exact validity bitmap byte length written by `arrow-ipc/writer.rs:2433-2437` (`null_count > 0`)
-/// and optional bit-shift scratch when `nulls.inner().offset() % 8 != 0`.
+/// and optional bit-shift scratch when `nulls.inner().offset() % 8 != 0` (rounded up to 8-byte
+/// `u64` word chunks to match `BooleanBuffer::sliced()` in `arrow-buffer/boolean.rs:519-521`).
 #[inline]
 fn validity_bitmap_ipc_bytes(col: &dyn Array) -> Result<(usize, usize), String> {
     match col.nulls() {
@@ -117,7 +118,13 @@ fn validity_bitmap_ipc_bytes(col: &dyn Array) -> Result<(usize, usize), String> 
                 .checked_add(7)
                 .map(|v| v / 8)
                 .ok_or_else(|| "Arrow validity bitmap byte count overflow".to_string())?;
-            let reencode_scratch = if n.inner().offset() % 8 != 0 { bmp } else { 0 };
+            let reencode_scratch = if n.inner().offset() % 8 != 0 {
+                bmp.checked_add(7)
+                    .map(|v| (v / 8) * 8)
+                    .ok_or_else(|| "Arrow validity bitmap u64 scratch overflow".to_string())?
+            } else {
+                0
+            };
             Ok((bmp, reencode_scratch))
         }
         _ => Ok((0, 0)),
@@ -164,6 +171,116 @@ fn data_type_has_dictionary(dt: &DataType) -> bool {
     }
 }
 
+/// Returns `true` if `dt` is or recursively contains any `DataType::RunEndEncoded`.
+fn data_type_has_ree(dt: &DataType) -> bool {
+    match dt {
+        DataType::RunEndEncoded(_, _) => true,
+        DataType::Dictionary(_, v) => data_type_has_ree(v.as_ref()),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => data_type_has_ree(f.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| data_type_has_ree(f.data_type())),
+        DataType::Union(fields, _) => fields.iter().any(|(_, f)| data_type_has_ree(f.data_type())),
+        _ => false,
+    }
+}
+
+/// Recursively compute `(ipc_meta_entries, ipc_buffer_slots)` for an Arrow `DataType` subtree
+/// (unwrapping any `Dictionary` layers to its hydrated wire layout). Used to bound FlatBuffer
+/// `FieldNode`/`Buffer` metadata vectors AND per-buffer 64-byte alignment padding across
+/// arbitrary nested types (closes FA-P1-04).
+fn estimate_datatype_ipc_meta_and_buffers(
+    dt: &DataType,
+    depth: usize,
+) -> Result<(usize, usize), String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow type nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
+    match dt {
+        DataType::Dictionary(_, v) => estimate_datatype_ipc_meta_and_buffers(v.as_ref(), depth + 1),
+        DataType::Null => Ok((1, 0)),
+        DataType::Utf8 | DataType::Binary | DataType::LargeUtf8 | DataType::LargeBinary => {
+            Ok((4, 3))
+        }
+        DataType::Utf8View | DataType::BinaryView => Ok((4, 3)),
+        DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) => {
+            let (cm, cb) = estimate_datatype_ipc_meta_and_buffers(f.data_type(), depth + 1)?;
+            Ok((
+                cm.checked_add(3)
+                    .ok_or_else(|| "IPC meta entry overflow".to_string())?,
+                cb.checked_add(2)
+                    .ok_or_else(|| "IPC buffer slot overflow".to_string())?,
+            ))
+        }
+        DataType::ListView(f) | DataType::LargeListView(f) => {
+            let (cm, cb) = estimate_datatype_ipc_meta_and_buffers(f.data_type(), depth + 1)?;
+            Ok((
+                cm.checked_add(4)
+                    .ok_or_else(|| "IPC meta entry overflow".to_string())?,
+                cb.checked_add(3)
+                    .ok_or_else(|| "IPC buffer slot overflow".to_string())?,
+            ))
+        }
+        DataType::FixedSizeList(f, _) => {
+            let (cm, cb) = estimate_datatype_ipc_meta_and_buffers(f.data_type(), depth + 1)?;
+            Ok((
+                cm.checked_add(2)
+                    .ok_or_else(|| "IPC meta entry overflow".to_string())?,
+                cb.checked_add(1)
+                    .ok_or_else(|| "IPC buffer slot overflow".to_string())?,
+            ))
+        }
+        DataType::Struct(fields) => {
+            let mut m = 2usize; // FieldNode + validity buffer
+            let mut b = 1usize;
+            for f in fields.iter() {
+                let (cm, cb) = estimate_datatype_ipc_meta_and_buffers(f.data_type(), depth + 1)?;
+                m = m
+                    .checked_add(cm)
+                    .ok_or_else(|| "Struct IPC meta entry overflow".to_string())?;
+                b = b
+                    .checked_add(cb)
+                    .ok_or_else(|| "Struct IPC buffer slot overflow".to_string())?;
+            }
+            Ok((m, b))
+        }
+        DataType::Union(fields, mode) => {
+            let own_bufs = if matches!(mode, arrow_schema::UnionMode::Dense) {
+                2usize
+            } else {
+                1usize
+            };
+            let mut m = 1usize + own_bufs;
+            let mut b = own_bufs;
+            for (_, f) in fields.iter() {
+                let (cm, cb) = estimate_datatype_ipc_meta_and_buffers(f.data_type(), depth + 1)?;
+                m = m
+                    .checked_add(cm)
+                    .ok_or_else(|| "Union IPC meta entry overflow".to_string())?;
+                b = b
+                    .checked_add(cb)
+                    .ok_or_else(|| "Union IPC buffer slot overflow".to_string())?;
+            }
+            Ok((m, b))
+        }
+        DataType::RunEndEncoded(_, values) => {
+            let (vm, vb) = estimate_datatype_ipc_meta_and_buffers(values.data_type(), depth + 1)?;
+            Ok((
+                vm.checked_add(3)
+                    .ok_or_else(|| "REE IPC meta entry overflow".to_string())?,
+                vb.checked_add(1)
+                    .ok_or_else(|| "REE IPC buffer slot overflow".to_string())?,
+            ))
+        }
+        _ => Ok((3, 2)),
+    }
+}
+
 /// Conservative estimate of peak additional memory (beyond the already-reserved input `RecordBatch`)
 /// required when `FlightDataEncoder` hydrates and IPC-encodes a single pre-sliced `RecordBatch`
 /// (`max_flight_data_size = usize::MAX` -> 1 frame, `set_reserve_scratch(false)`).
@@ -185,10 +302,13 @@ pub fn estimate_ipc_slice_budget(batch: &RecordBatch) -> Result<IpcSliceBudget, 
         let col_budget = estimate_array_slice_budget(col.as_ref(), 0)?;
         acc = acc.checked_add(col_budget, "Arrow batch IPC slice budget")?;
     }
+    // Each FieldNode or Buffer FlatBuffer struct is 16 B (`arrow-ipc/gen/Message.rs:354`,
+    // `gen/Schema.rs:1141`), plus `nodes`/`buffers` vectors (16 B/entry), FlatBufferBuilder
+    // growth (up to 32 B/entry), and `finished_data().to_vec()` copy (16 B/entry) => 64 B/entry + 256 B.
     let ipc_header_bytes = acc
         .ipc_meta_entries
-        .checked_mul(24)
-        .and_then(|v| v.checked_add(128))
+        .checked_mul(64)
+        .and_then(|v| v.checked_add(256))
         .ok_or_else(|| "Arrow batch IPC header metadata overflow".to_string())?;
     // Under Rust's `Vec` amortized doubling (`IpcBodySink::Write`, writer.rs:108-115), a single
     // 64-byte-aligned buffer write allocates exact `ipc_body_bytes`, whereas 2+ writes (multiple
@@ -304,14 +424,40 @@ fn fixed_element_byte_width(dt: &DataType) -> Option<usize> {
     }
 }
 
-#[inline]
-fn null_slot_width(dt: &DataType) -> usize {
+/// Recursive physical byte footprint of a single NULL slot materialized by `arrow_select::take`.
+/// Critically, `take_fixed_size_list` (`arrow-select/take.rs:1215-1299`) allocates `size * child`
+/// zeroed child slots EVEN WHEN EVERY OUTER KEY IS NULL, and `take_struct` materializes one slot
+/// per child column (closes FA-P1-04).
+fn checked_null_slot_width(dt: &DataType, depth: usize) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
     match dt {
-        DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => 8,
-        DataType::Utf8View | DataType::BinaryView | DataType::LargeListView(_) => 16,
-        DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => 4,
-        DataType::ListView(_) => 8,
-        dt => fixed_element_byte_width(dt).unwrap_or(8),
+        DataType::Dictionary(_, v) => checked_null_slot_width(v.as_ref(), depth + 1),
+        DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => Ok(8),
+        DataType::Utf8View | DataType::BinaryView | DataType::LargeListView(_) => Ok(16),
+        DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => Ok(4),
+        DataType::ListView(_) => Ok(8),
+        DataType::FixedSizeList(child, size) => {
+            let vlen = (*size).max(0) as usize;
+            let cw = checked_null_slot_width(child.data_type(), depth + 1)?;
+            vlen.checked_mul(cw)
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| "FixedSizeList null slot byte width overflow".to_string())
+        }
+        DataType::Struct(fields) => {
+            let mut sum = 1usize;
+            for f in fields.iter() {
+                let cw = checked_null_slot_width(f.data_type(), depth + 1)?;
+                sum = sum
+                    .checked_add(cw)
+                    .ok_or_else(|| "Struct null slot byte width overflow".to_string())?;
+            }
+            Ok(sum)
+        }
+        other => Ok(fixed_element_byte_width(other).unwrap_or(8)),
     }
 }
 
@@ -561,6 +707,19 @@ fn estimate_row_hydrated_and_scratch_bytes(
                 Ok(8)
             }
         }
+        DataType::RunEndEncoded(_, values) => {
+            if data_type_has_dictionary(values.data_type()) {
+                return Err(
+                    "RunEndEncoded containing Dictionary values is not supported for Flight IPC hydration"
+                        .to_string(),
+                );
+            }
+            let single = col.slice(row, 1);
+            let b = estimate_array_slice_budget(single.as_ref(), depth + 1)?;
+            b.hydrated_bytes
+                .checked_add(b.take_scratch_bytes)
+                .ok_or_else(|| "RunEndEncoded row size overflow".to_string())
+        }
         _ => {
             let single = col.slice(row, 1);
             let b = estimate_array_slice_budget(single.as_ref(), depth + 1)?;
@@ -582,13 +741,27 @@ fn estimate_dict_row_bytes<K: arrow::datatypes::ArrowDictionaryKeyType>(
         .ok_or_else(|| "Expected DictionaryArray".to_string())?;
     let keys = dict.keys();
     let values = dict.values();
+    if data_type_has_ree(values.data_type()) {
+        return Err(
+            "Dictionary containing RunEndEncoded values is not supported for Flight IPC hydration"
+                .to_string(),
+        );
+    }
+    let narrow_key_widen = if std::mem::size_of::<K::Native>() < 4 {
+        4usize
+    } else {
+        0usize
+    };
     let nullable_scratch = if keys.null_count() > 0 || values.null_count() > 0 {
         2 * std::mem::size_of::<usize>()
     } else {
         0
     };
     if keys.is_null(row) {
-        return Ok(null_slot_width(values.data_type()));
+        let nw = checked_null_slot_width(values.data_type(), depth + 1)?;
+        return nw
+            .checked_add(narrow_key_widen)
+            .ok_or_else(|| "Dictionary null row size overflow".to_string());
     }
     let idx = keys
         .value(row)
@@ -599,7 +772,31 @@ fn estimate_dict_row_bytes<K: arrow::datatypes::ArrowDictionaryKeyType>(
     }
     let elem = estimate_row_hydrated_and_scratch_bytes(values.as_ref(), idx, depth + 1)?;
     elem.checked_add(nullable_scratch)
+        .and_then(|v| v.checked_add(narrow_key_widen))
         .ok_or_else(|| "Dictionary row size overflow".to_string())
+}
+
+fn estimate_single_dict_value_budget<K: arrow::datatypes::ArrowDictionaryKeyType>(
+    values: &dyn Array,
+    idx: usize,
+    depth: usize,
+) -> Result<(usize, usize), String> {
+    let dict = values
+        .as_any()
+        .downcast_ref::<DictionaryArray<K>>()
+        .ok_or_else(|| "Expected nested DictionaryArray".to_string())?;
+    if dict.keys().is_null(idx) {
+        return Ok((checked_null_slot_width(dict.values().data_type(), depth + 1)?, 0));
+    }
+    let inner_idx = dict
+        .keys()
+        .value(idx)
+        .to_usize()
+        .ok_or_else(|| "Negative or invalid nested Dictionary key index".to_string())?;
+    if inner_idx >= dict.values().len() {
+        return Err("Nested Dictionary key index out of bounds".to_string());
+    }
+    estimate_single_value_budget(dict.values().as_ref(), inner_idx, depth + 1)
 }
 
 fn estimate_single_value_budget(
@@ -616,12 +813,23 @@ fn estimate_single_value_budget(
         return Err("Dictionary/REE value index out of bounds".to_string());
     }
     if values.is_null(idx) {
-        return Ok((null_slot_width(values.data_type()), 0));
+        return Ok((checked_null_slot_width(values.data_type(), depth + 1)?, 0));
     }
     if let Some(w) = fixed_element_byte_width(values.data_type()) {
         return Ok((w, 0));
     }
     match values.data_type() {
+        DataType::Dictionary(k, _) => match k.as_ref() {
+            DataType::Int8 => estimate_single_dict_value_budget::<Int8Type>(values, idx, depth),
+            DataType::Int16 => estimate_single_dict_value_budget::<Int16Type>(values, idx, depth),
+            DataType::Int32 => estimate_single_dict_value_budget::<Int32Type>(values, idx, depth),
+            DataType::Int64 => estimate_single_dict_value_budget::<Int64Type>(values, idx, depth),
+            DataType::UInt8 => estimate_single_dict_value_budget::<UInt8Type>(values, idx, depth),
+            DataType::UInt16 => estimate_single_dict_value_budget::<UInt16Type>(values, idx, depth),
+            DataType::UInt32 => estimate_single_dict_value_budget::<UInt32Type>(values, idx, depth),
+            DataType::UInt64 => estimate_single_dict_value_budget::<UInt64Type>(values, idx, depth),
+            other => Err(format!("Unsupported nested Dictionary key type: {other:?}")),
+        },
         DataType::Utf8 => {
             let a = values
                 .as_any()
@@ -652,17 +860,11 @@ fn estimate_single_value_budget(
                 .ok_or_else(|| "LargeUtf8 element size overflow".to_string())?;
             Ok((sz, 0))
         }
-        DataType::Utf8View => {
-            let a = values
-                .as_any()
-                .downcast_ref::<StringViewArray>()
-                .ok_or_else(|| "Expected Utf8View dictionary values".to_string())?;
-            let byte_len = (a.views()[idx] as u32) as usize;
-            let ool = if byte_len > 12 { byte_len } else { 0 };
-            let sz = ool
-                .checked_add(16)
-                .ok_or_else(|| "Utf8View element size overflow".to_string())?;
-            Ok((sz, 0))
+        DataType::Utf8View | DataType::BinaryView => {
+            // 16-byte view struct slot per row; ALL attached `data_buffers()` are accounted for
+            // verbatim via `collect_retained_view_buffers` because `take_byte_view` (`take.rs:990-999`)
+            // clones the entire buffer list even when unreferenced!
+            Ok((16, 0))
         }
         DataType::Binary => {
             let a = values
@@ -692,18 +894,6 @@ fn estimate_single_value_budget(
             let sz = byte_len
                 .checked_add(8)
                 .ok_or_else(|| "LargeBinary element size overflow".to_string())?;
-            Ok((sz, 0))
-        }
-        DataType::BinaryView => {
-            let a = values
-                .as_any()
-                .downcast_ref::<BinaryViewArray>()
-                .ok_or_else(|| "Expected BinaryView dictionary values".to_string())?;
-            let byte_len = (a.views()[idx] as u32) as usize;
-            let ool = if byte_len > 12 { byte_len } else { 0 };
-            let sz = ool
-                .checked_add(16)
-                .ok_or_else(|| "BinaryView element size overflow".to_string())?;
             Ok((sz, 0))
         }
         DataType::List(_) => {
@@ -796,31 +986,470 @@ fn estimate_single_value_budget(
     }
 }
 
+/// Collect the byte lengths of ALL `data_buffers()` attached to any `Utf8View`/`BinaryView`
+/// array reachable inside `values` (unwrapping nested `Dictionary` and container arrays), since
+/// `arrow_select::take::take_byte_view` (`take.rs:990-999`) clones the entire data buffer list
+/// even if selected keys only point to inline views or NULLs, and `arrow-ipc/writer.rs:2479`
+/// writes every attached buffer verbatim (closes FA-P1-04).
+fn collect_retained_view_buffers(
+    arr: &dyn Array,
+    depth: usize,
+    out: &mut Vec<usize>,
+) -> Result<(), String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
+    match arr.data_type() {
+        DataType::Utf8View => {
+            let a = arr
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .ok_or_else(|| "Expected StringViewArray".to_string())?;
+            for db in a.data_buffers().iter() {
+                out.push(db.len());
+            }
+        }
+        DataType::BinaryView => {
+            let a = arr
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .ok_or_else(|| "Expected BinaryViewArray".to_string())?;
+            for db in a.data_buffers().iter() {
+                out.push(db.len());
+            }
+        }
+        DataType::Dictionary(k, _) => {
+            let inner: &dyn Array = match k.as_ref() {
+                DataType::Int8 => arr.as_any().downcast_ref::<DictionaryArray<Int8Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::Int16 => arr.as_any().downcast_ref::<DictionaryArray<Int16Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::Int32 => arr.as_any().downcast_ref::<DictionaryArray<Int32Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::Int64 => arr.as_any().downcast_ref::<DictionaryArray<Int64Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt8 => arr.as_any().downcast_ref::<DictionaryArray<UInt8Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt16 => arr.as_any().downcast_ref::<DictionaryArray<UInt16Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt32 => arr.as_any().downcast_ref::<DictionaryArray<UInt32Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt64 => arr.as_any().downcast_ref::<DictionaryArray<UInt64Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                other => return Err(format!("Unsupported Dictionary key type: {other:?}")),
+            };
+            collect_retained_view_buffers(inner, depth + 1, out)?;
+        }
+        DataType::List(_) => {
+            let a = arr.as_any().downcast_ref::<ListArray>().ok_or("Expected ListArray")?;
+            collect_retained_view_buffers(a.values().as_ref(), depth + 1, out)?;
+        }
+        DataType::LargeList(_) => {
+            let a = arr.as_any().downcast_ref::<LargeListArray>().ok_or("Expected LargeListArray")?;
+            collect_retained_view_buffers(a.values().as_ref(), depth + 1, out)?;
+        }
+        DataType::ListView(_) => {
+            let a = arr.as_any().downcast_ref::<ListViewArray>().ok_or("Expected ListViewArray")?;
+            collect_retained_view_buffers(a.values().as_ref(), depth + 1, out)?;
+        }
+        DataType::LargeListView(_) => {
+            let a = arr.as_any().downcast_ref::<LargeListViewArray>().ok_or("Expected LargeListViewArray")?;
+            collect_retained_view_buffers(a.values().as_ref(), depth + 1, out)?;
+        }
+        DataType::FixedSizeList(_, _) => {
+            let a = arr.as_any().downcast_ref::<FixedSizeListArray>().ok_or("Expected FixedSizeListArray")?;
+            collect_retained_view_buffers(a.values().as_ref(), depth + 1, out)?;
+        }
+        DataType::Map(_, _) => {
+            let a = arr.as_any().downcast_ref::<MapArray>().ok_or("Expected MapArray")?;
+            collect_retained_view_buffers(a.entries(), depth + 1, out)?;
+        }
+        DataType::Struct(_) => {
+            let a = arr.as_any().downcast_ref::<StructArray>().ok_or("Expected StructArray")?;
+            for c in a.columns() {
+                collect_retained_view_buffers(c.as_ref(), depth + 1, out)?;
+            }
+        }
+        DataType::Union(fields, _) => {
+            let a = arr.as_any().downcast_ref::<UnionArray>().ok_or("Expected UnionArray")?;
+            for (tid, _) in fields.iter() {
+                collect_retained_view_buffers(a.child(tid).as_ref(), depth + 1, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Count nullable variable-width byte leaf columns reachable via `take` on `values` (so `take_struct`
+/// calling `take_bytes` on multiple nullable string/binary children accounts for every `source_ranges`).
+fn count_nullable_byte_leaves(
+    arr: &dyn Array,
+    outer_has_nulls: bool,
+    depth: usize,
+) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
+    let has_nulls = outer_has_nulls || arr.null_count() > 0;
+    match arr.data_type() {
+        DataType::Utf8 | DataType::Binary | DataType::LargeUtf8 | DataType::LargeBinary => {
+            Ok(if has_nulls { 1 } else { 0 })
+        }
+        DataType::Dictionary(k, _) => {
+            let inner: &dyn Array = match k.as_ref() {
+                DataType::Int8 => arr.as_any().downcast_ref::<DictionaryArray<Int8Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::Int16 => arr.as_any().downcast_ref::<DictionaryArray<Int16Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::Int32 => arr.as_any().downcast_ref::<DictionaryArray<Int32Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::Int64 => arr.as_any().downcast_ref::<DictionaryArray<Int64Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt8 => arr.as_any().downcast_ref::<DictionaryArray<UInt8Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt16 => arr.as_any().downcast_ref::<DictionaryArray<UInt16Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt32 => arr.as_any().downcast_ref::<DictionaryArray<UInt32Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt64 => arr.as_any().downcast_ref::<DictionaryArray<UInt64Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                other => return Err(format!("Unsupported Dictionary key type: {other:?}")),
+            };
+            count_nullable_byte_leaves(inner, has_nulls, depth + 1)
+        }
+        DataType::Struct(_) => {
+            let a = arr.as_any().downcast_ref::<StructArray>().ok_or("Expected StructArray")?;
+            let mut sum = 0usize;
+            for c in a.columns() {
+                sum = sum
+                    .checked_add(count_nullable_byte_leaves(c.as_ref(), has_nulls, depth + 1)?)
+                    .ok_or_else(|| "Struct nullable leaf count overflow".to_string())?;
+            }
+            Ok(sum)
+        }
+        DataType::Union(fields, _) => {
+            let a = arr.as_any().downcast_ref::<UnionArray>().ok_or("Expected UnionArray")?;
+            let mut sum = 0usize;
+            for (tid, _) in fields.iter() {
+                sum = sum
+                    .checked_add(count_nullable_byte_leaves(
+                        a.child(tid).as_ref(),
+                        has_nulls,
+                        depth + 1,
+                    )?)
+                    .ok_or_else(|| "Union nullable leaf count overflow".to_string())?;
+            }
+            Ok(sum)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// Recursive `take_fixed_size_list` child index scratch (`len * vlen * size_of::<usize>()`),
+/// traversing nested `FixedSizeList`, `Struct`, and `Union` fields.
+fn estimate_fsl_index_scratch(
+    dt: &DataType,
+    len: usize,
+    depth: usize,
+) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow type nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
+    match dt {
+        DataType::Dictionary(_, v) => estimate_fsl_index_scratch(v.as_ref(), len, depth + 1),
+        DataType::FixedSizeList(child, size) => {
+            let vlen = (*size).max(0) as usize;
+            let child_len = len
+                .checked_mul(vlen)
+                .ok_or_else(|| "Dictionary take_fixed_size_list child length overflow".to_string())?;
+            let own = child_len
+                .checked_mul(std::mem::size_of::<usize>())
+                .ok_or_else(|| "Dictionary take_fixed_size_list scratch overflow".to_string())?;
+            let nested = estimate_fsl_index_scratch(child.data_type(), child_len, depth + 1)?;
+            own.checked_add(nested)
+                .ok_or_else(|| "Dictionary nested take_fixed_size_list scratch overflow".to_string())
+        }
+        DataType::Struct(fields) => {
+            let mut sum = 0usize;
+            for f in fields.iter() {
+                sum = sum
+                    .checked_add(estimate_fsl_index_scratch(f.data_type(), len, depth + 1)?)
+                    .ok_or_else(|| "Struct take_fixed_size_list scratch overflow".to_string())?;
+            }
+            Ok(sum)
+        }
+        DataType::Union(fields, _) => {
+            let mut sum = 0usize;
+            for (_, f) in fields.iter() {
+                sum = sum
+                    .checked_add(estimate_fsl_index_scratch(f.data_type(), len, depth + 1)?)
+                    .ok_or_else(|| "Union take_fixed_size_list scratch overflow".to_string())?;
+            }
+            Ok(sum)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// Element count of entry `idx` inside a `List`/`LargeList`/`Map` (or nested `Dictionary` wrapping one).
+fn dict_list_entry_len(arr: &dyn Array, idx: usize, depth: usize) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
+    if idx >= arr.len() || arr.is_null(idx) {
+        return Ok(0);
+    }
+    match arr.data_type() {
+        DataType::List(_) => {
+            let a = arr.as_any().downcast_ref::<ListArray>().ok_or("Expected ListArray")?;
+            let offs = a.value_offsets();
+            offs[idx + 1]
+                .as_usize()
+                .checked_sub(offs[idx].as_usize())
+                .ok_or_else(|| "Invalid ListArray offsets".to_string())
+        }
+        DataType::LargeList(_) => {
+            let a = arr.as_any().downcast_ref::<LargeListArray>().ok_or("Expected LargeListArray")?;
+            let offs = a.value_offsets();
+            offs[idx + 1]
+                .as_usize()
+                .checked_sub(offs[idx].as_usize())
+                .ok_or_else(|| "Invalid LargeListArray offsets".to_string())
+        }
+        DataType::Map(_, _) => {
+            let a = arr.as_any().downcast_ref::<MapArray>().ok_or("Expected MapArray")?;
+            let offs = a.value_offsets();
+            offs[idx + 1]
+                .as_usize()
+                .checked_sub(offs[idx].as_usize())
+                .ok_or_else(|| "Invalid MapArray offsets".to_string())
+        }
+        DataType::Dictionary(k, _) => match k.as_ref() {
+            DataType::Int8 => dict_list_entry_len_typed::<Int8Type>(arr, idx, depth),
+            DataType::Int16 => dict_list_entry_len_typed::<Int16Type>(arr, idx, depth),
+            DataType::Int32 => dict_list_entry_len_typed::<Int32Type>(arr, idx, depth),
+            DataType::Int64 => dict_list_entry_len_typed::<Int64Type>(arr, idx, depth),
+            DataType::UInt8 => dict_list_entry_len_typed::<UInt8Type>(arr, idx, depth),
+            DataType::UInt16 => dict_list_entry_len_typed::<UInt16Type>(arr, idx, depth),
+            DataType::UInt32 => dict_list_entry_len_typed::<UInt32Type>(arr, idx, depth),
+            DataType::UInt64 => dict_list_entry_len_typed::<UInt64Type>(arr, idx, depth),
+            other => Err(format!("Unsupported Dictionary key type: {other:?}")),
+        },
+        _ => Ok(0),
+    }
+}
+
+fn dict_list_entry_len_typed<K: arrow::datatypes::ArrowDictionaryKeyType>(
+    arr: &dyn Array,
+    idx: usize,
+    depth: usize,
+) -> Result<usize, String> {
+    let d = arr
+        .as_any()
+        .downcast_ref::<DictionaryArray<K>>()
+        .ok_or("Expected nested DictionaryArray")?;
+    if d.keys().is_null(idx) {
+        return Ok(0);
+    }
+    let inner_idx = d
+        .keys()
+        .value(idx)
+        .to_usize()
+        .ok_or_else(|| "Negative or invalid nested Dictionary key index".to_string())?;
+    if inner_idx >= d.values().len() {
+        return Err("Nested Dictionary key index out of bounds".to_string());
+    }
+    dict_list_entry_len(d.values().as_ref(), inner_idx, depth + 1)
+}
+
+/// Extract the unit element byte width of the innermost `List`/`LargeList`/`Map`'s child array
+/// after unwrapping any outer `Dictionary` layers.
+fn innermost_list_child_unit_bytes(arr: &dyn Array, depth: usize) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
+    match arr.data_type() {
+        DataType::Dictionary(k, _) => {
+            let inner: &dyn Array = match k.as_ref() {
+                DataType::Int8 => arr.as_any().downcast_ref::<DictionaryArray<Int8Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::Int16 => arr.as_any().downcast_ref::<DictionaryArray<Int16Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::Int32 => arr.as_any().downcast_ref::<DictionaryArray<Int32Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::Int64 => arr.as_any().downcast_ref::<DictionaryArray<Int64Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt8 => arr.as_any().downcast_ref::<DictionaryArray<UInt8Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt16 => arr.as_any().downcast_ref::<DictionaryArray<UInt16Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt32 => arr.as_any().downcast_ref::<DictionaryArray<UInt32Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                DataType::UInt64 => arr.as_any().downcast_ref::<DictionaryArray<UInt64Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                other => return Err(format!("Unsupported Dictionary key type: {other:?}")),
+            };
+            innermost_list_child_unit_bytes(inner, depth + 1)
+        }
+        DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _) => {
+            let (vis, child_arr): (usize, ArrayRef) = match arr.data_type() {
+                DataType::List(_) => {
+                    let a = arr.as_any().downcast_ref::<ListArray>().ok_or("Expected ListArray")?;
+                    let offs = a.value_offsets();
+                    let f = offs[0].as_usize();
+                    let l = offs[a.len()].as_usize();
+                    let v = l.checked_sub(f).ok_or("Invalid ListArray offsets")?;
+                    (v, a.values().slice(f, v))
+                }
+                DataType::LargeList(_) => {
+                    let a = arr.as_any().downcast_ref::<LargeListArray>().ok_or("Expected LargeListArray")?;
+                    let offs = a.value_offsets();
+                    let f = offs[0].as_usize();
+                    let l = offs[a.len()].as_usize();
+                    let v = l.checked_sub(f).ok_or("Invalid LargeListArray offsets")?;
+                    (v, a.values().slice(f, v))
+                }
+                DataType::Map(_, _) => {
+                    let a = arr.as_any().downcast_ref::<MapArray>().ok_or("Expected MapArray")?;
+                    let offs = a.value_offsets();
+                    let f = offs[0].as_usize();
+                    let l = offs[a.len()].as_usize();
+                    let v = l.checked_sub(f).ok_or("Invalid MapArray offsets")?;
+                    (v, std::sync::Arc::new(a.entries().slice(f, v)) as ArrayRef)
+                }
+                _ => unreachable!(),
+            };
+            let eff_child_dt = unwrap_dictionary_value_type(child_arr.data_type());
+            if let Some(w) = fixed_element_byte_width(eff_child_dt) {
+                Ok(w.max(1))
+            } else if vis == 0 {
+                Ok(std::mem::size_of::<usize>())
+            } else {
+                let cb = estimate_array_slice_budget(child_arr.as_ref(), depth + 1)?;
+                Ok((cb.hydrated_bytes / vis).max(std::mem::size_of::<usize>()))
+            }
+        }
+        _ => Ok(std::mem::size_of::<usize>()),
+    }
+}
+
+fn estimate_dict_post_cast_list_total_child<K: arrow::datatypes::ArrowDictionaryKeyType>(
+    values: &dyn Array,
+    depth: usize,
+) -> Result<usize, String> {
+    let d = values
+        .as_any()
+        .downcast_ref::<DictionaryArray<K>>()
+        .ok_or("Expected nested DictionaryArray")?;
+    let mut total_child = 0usize;
+    for i in 0..d.len() {
+        if !d.keys().is_null(i) {
+            let inner_idx = d
+                .keys()
+                .value(i)
+                .to_usize()
+                .ok_or_else(|| "Negative or invalid nested Dictionary key index".to_string())?;
+            if inner_idx >= d.values().len() {
+                return Err("Nested Dictionary key index out of bounds".to_string());
+            }
+            let entry_len = dict_list_entry_len(d.values().as_ref(), inner_idx, depth + 1)?;
+            total_child = total_child
+                .checked_add(entry_len)
+                .ok_or_else(|| "Nested dictionary expanded list length overflow".to_string())?;
+        }
+    }
+    Ok(total_child)
+}
+
 /// Compute `arrow_select::take::take_list`'s average-length pre-allocation (`take.rs:1015-1038`)
-/// for a `List`/`LargeList`/`Map` dictionary value column: even when all selected keys point to
-/// empty lists, `take_list` pre-allocates `(visible_child_len / values.len()) * keys_len * elem_w`!
+/// for a `List`/`LargeList`/`Map` dictionary value column — INCLUDING nested `Dictionary<K1,
+/// Dictionary<K2, List<...>>>` (where `unpack_dictionary` first casts the inner dictionary into
+/// a `List` of length `values.len()` before running outer `take_list`) AND `Struct`/`Union`
+/// containing `List`/`LargeList`/`Map` fields (closes FA-P1-04)!
 fn estimate_take_list_avg_prealloc(
     values: &dyn Array,
     keys_len: usize,
     depth: usize,
 ) -> Result<usize, String> {
+    if depth > MAX_SCHEMA_NESTING_DEPTH {
+        return Err(format!(
+            "Arrow array nesting depth exceeds maximum allowed limit ({MAX_SCHEMA_NESTING_DEPTH})"
+        ));
+    }
     let val_len = values.len();
     if val_len == 0 || keys_len == 0 {
         return Ok(0);
     }
-    let (visible_child_len, child_arr): (usize, ArrayRef) = match values.data_type() {
+    match values.data_type() {
+        DataType::Struct(_) => {
+            let a = values.as_any().downcast_ref::<StructArray>().ok_or("Expected StructArray")?;
+            let mut sum = 0usize;
+            for c in a.columns() {
+                sum = sum
+                    .checked_add(estimate_take_list_avg_prealloc(c.as_ref(), keys_len, depth + 1)?)
+                    .ok_or_else(|| "Struct take_list avg prealloc overflow".to_string())?;
+            }
+            return Ok(sum);
+        }
+        DataType::Union(fields, _) => {
+            let a = values.as_any().downcast_ref::<UnionArray>().ok_or("Expected UnionArray")?;
+            let mut sum = 0usize;
+            for (tid, _) in fields.iter() {
+                sum = sum
+                    .checked_add(estimate_take_list_avg_prealloc(
+                        a.child(tid).as_ref(),
+                        keys_len,
+                        depth + 1,
+                    )?)
+                    .ok_or_else(|| "Union take_list avg prealloc overflow".to_string())?;
+            }
+            return Ok(sum);
+        }
+        DataType::Dictionary(k, _) => {
+            let eff_dt = unwrap_dictionary_value_type(values.data_type());
+            if matches!(eff_dt, DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _)) {
+                let expanded_child_len = match k.as_ref() {
+                    DataType::Int8 => estimate_dict_post_cast_list_total_child::<Int8Type>(values, depth)?,
+                    DataType::Int16 => estimate_dict_post_cast_list_total_child::<Int16Type>(values, depth)?,
+                    DataType::Int32 => estimate_dict_post_cast_list_total_child::<Int32Type>(values, depth)?,
+                    DataType::Int64 => estimate_dict_post_cast_list_total_child::<Int64Type>(values, depth)?,
+                    DataType::UInt8 => estimate_dict_post_cast_list_total_child::<UInt8Type>(values, depth)?,
+                    DataType::UInt16 => estimate_dict_post_cast_list_total_child::<UInt16Type>(values, depth)?,
+                    DataType::UInt32 => estimate_dict_post_cast_list_total_child::<UInt32Type>(values, depth)?,
+                    DataType::UInt64 => estimate_dict_post_cast_list_total_child::<UInt64Type>(values, depth)?,
+                    other => return Err(format!("Unsupported Dictionary key type: {other:?}")),
+                };
+                if expanded_child_len == 0 {
+                    return Ok(0);
+                }
+                let est_child_len = (expanded_child_len / val_len)
+                    .checked_mul(keys_len)
+                    .ok_or_else(|| "Nested dict take_list estimated child length overflow".to_string())?;
+                let child_unit_bytes = innermost_list_child_unit_bytes(values, depth + 1)?;
+                let data_prealloc = est_child_len
+                    .checked_mul(child_unit_bytes)
+                    .ok_or_else(|| "Nested dict take_list prealloc byte count overflow".to_string())?;
+                let idx_prealloc = est_child_len
+                    .checked_mul(std::mem::size_of::<usize>())
+                    .ok_or_else(|| "Nested dict take_list child index prealloc overflow".to_string())?;
+                return Ok(data_prealloc.max(idx_prealloc));
+            }
+            if matches!(eff_dt, DataType::Struct(_) | DataType::Union(_, _)) {
+                let inner: &dyn Array = match k.as_ref() {
+                    DataType::Int8 => values.as_any().downcast_ref::<DictionaryArray<Int8Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                    DataType::Int16 => values.as_any().downcast_ref::<DictionaryArray<Int16Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                    DataType::Int32 => values.as_any().downcast_ref::<DictionaryArray<Int32Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                    DataType::Int64 => values.as_any().downcast_ref::<DictionaryArray<Int64Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                    DataType::UInt8 => values.as_any().downcast_ref::<DictionaryArray<UInt8Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                    DataType::UInt16 => values.as_any().downcast_ref::<DictionaryArray<UInt16Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                    DataType::UInt32 => values.as_any().downcast_ref::<DictionaryArray<UInt32Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                    DataType::UInt64 => values.as_any().downcast_ref::<DictionaryArray<UInt64Type>>().ok_or("Expected DictionaryArray")?.values().as_ref(),
+                    other => return Err(format!("Unsupported Dictionary key type: {other:?}")),
+                };
+                return estimate_take_list_avg_prealloc(inner, keys_len, depth + 1);
+            }
+            return Ok(0);
+        }
+        _ => {}
+    }
+    let visible_child_len = match values.data_type() {
         DataType::List(_) => {
             let a = values
                 .as_any()
                 .downcast_ref::<ListArray>()
                 .ok_or_else(|| "Expected ListArray".to_string())?;
             let offs = a.value_offsets();
-            let first = offs[0].as_usize();
-            let last = offs[val_len].as_usize();
-            let vis = last
-                .checked_sub(first)
-                .ok_or_else(|| "Invalid ListArray offsets".to_string())?;
-            (vis, a.values().slice(first, vis))
+            offs[val_len]
+                .as_usize()
+                .checked_sub(offs[0].as_usize())
+                .ok_or_else(|| "Invalid ListArray offsets".to_string())?
         }
         DataType::LargeList(_) => {
             let a = values
@@ -828,12 +1457,10 @@ fn estimate_take_list_avg_prealloc(
                 .downcast_ref::<LargeListArray>()
                 .ok_or_else(|| "Expected LargeListArray".to_string())?;
             let offs = a.value_offsets();
-            let first = offs[0].as_usize();
-            let last = offs[val_len].as_usize();
-            let vis = last
-                .checked_sub(first)
-                .ok_or_else(|| "Invalid LargeListArray offsets".to_string())?;
-            (vis, a.values().slice(first, vis))
+            offs[val_len]
+                .as_usize()
+                .checked_sub(offs[0].as_usize())
+                .ok_or_else(|| "Invalid LargeListArray offsets".to_string())?
         }
         DataType::Map(_, _) => {
             let a = values
@@ -841,12 +1468,10 @@ fn estimate_take_list_avg_prealloc(
                 .downcast_ref::<MapArray>()
                 .ok_or_else(|| "Expected MapArray".to_string())?;
             let offs = a.value_offsets();
-            let first = offs[0].as_usize();
-            let last = offs[val_len].as_usize();
-            let vis = last
-                .checked_sub(first)
-                .ok_or_else(|| "Invalid MapArray offsets".to_string())?;
-            (vis, std::sync::Arc::new(a.entries().slice(first, vis)) as ArrayRef)
+            offs[val_len]
+                .as_usize()
+                .checked_sub(offs[0].as_usize())
+                .ok_or_else(|| "Invalid MapArray offsets".to_string())?
         }
         _ => return Ok(0),
     };
@@ -856,13 +1481,7 @@ fn estimate_take_list_avg_prealloc(
     let est_child_len = (visible_child_len / val_len)
         .checked_mul(keys_len)
         .ok_or_else(|| "take_list estimated child length overflow".to_string())?;
-    let eff_child_dt = unwrap_dictionary_value_type(child_arr.data_type());
-    let child_unit_bytes = if let Some(w) = fixed_element_byte_width(eff_child_dt) {
-        w.max(1)
-    } else {
-        let cb = estimate_array_slice_budget(child_arr.as_ref(), depth + 1)?;
-        (cb.hydrated_bytes / visible_child_len).max(std::mem::size_of::<usize>())
-    };
+    let child_unit_bytes = innermost_list_child_unit_bytes(values, depth + 1)?;
     let data_prealloc = est_child_len
         .checked_mul(child_unit_bytes)
         .ok_or_else(|| "take_list prealloc byte count overflow".to_string())?;
@@ -882,6 +1501,12 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
         .ok_or_else(|| "Failed to downcast DictionaryArray for IPC budget estimation".to_string())?;
     let keys = dict.keys();
     let values = dict.values();
+    if data_type_has_ree(values.data_type()) {
+        return Err(
+            "Dictionary containing RunEndEncoded values is not supported for Flight IPC hydration"
+                .to_string(),
+        );
+    }
     let len = keys.len();
     let eff_val_dt = unwrap_dictionary_value_type(values.data_type());
 
@@ -890,6 +1515,19 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
         len.checked_add(7)
             .map(|v| v / 8)
             .ok_or_else(|| "Dictionary validity bitmap overflow".to_string())?
+    } else {
+        0
+    };
+    // `take_nulls` (`arrow-select/take.rs:561-567`) can reuse a bit-offset sliced key null bitmap,
+    // which `arrow-ipc/writer.rs` later re-encodes in `u64` words during IPC serialization!
+    let key_bitmap_ipc_scratch = if keys
+        .nulls()
+        .map_or(false, |n| n.null_count() > 0 && n.inner().offset() % 8 != 0)
+    {
+        validity_bytes
+            .checked_add(7)
+            .map(|v| (v / 8) * 8)
+            .ok_or_else(|| "Dictionary key bitmap IPC scratch overflow".to_string())?
     } else {
         0
     };
@@ -915,9 +1553,25 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
             .ok_or_else(|| "Nested dictionary values hydration scratch overflow".to_string())?;
     }
 
-    let null_elem_size = null_slot_width(eff_val_dt);
+    // `arrow_select::take::take` (`take.rs:76-89, 1651-1668`) widens Int8/UInt8/Int16/UInt16
+    // dictionary keys into a freshly allocated `UInt32Array` (`len * 4` bytes + key bitmap) that
+    // coexists simultaneously with `offsets` and nullable `source_ranges` throughout `take_impl`!
+    if std::mem::size_of::<K::Native>() < 4 {
+        let widened_indices = len
+            .checked_mul(4)
+            .and_then(|v| {
+                checked_bitmap_bytes(keys.null_count() > 0, len)
+                    .ok()
+                    .and_then(|b| v.checked_add(b))
+            })
+            .ok_or_else(|| "Dictionary narrow-key to_indices widening scratch overflow".to_string())?;
+        take_scratch_bytes = take_scratch_bytes
+            .checked_add(widened_indices)
+            .ok_or_else(|| "Dictionary narrow-key to_indices total scratch overflow".to_string())?;
+    }
+
+    let null_elem_size = checked_null_slot_width(eff_val_dt, depth + 1)?;
     let mut valid_output_count = 0usize;
-    let mut has_output_null = keys.null_count() > 0;
     let mut expanded_child_slots = 0usize;
     let mut payload_only_bytes = 0usize;
 
@@ -935,7 +1589,6 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
                 return Err("Dictionary key index out of bounds".to_string());
             }
             if values.is_null(idx) {
-                has_output_null = true;
                 hydrated_bytes = hydrated_bytes
                     .checked_add(null_elem_size)
                     .ok_or_else(|| "Dictionary IPC hydration byte count overflow".to_string())?;
@@ -956,6 +1609,21 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
         }
     }
 
+    // `take_byte_view` (`arrow-select/take.rs:990-999`) clones ALL `data_buffers()` from any
+    // `Utf8View`/`BinaryView` leaf even when unreferenced by selected keys, and `arrow-ipc/writer.rs:2479`
+    // serializes every buffer verbatim!
+    let mut view_buf_lens: Vec<usize> = Vec::new();
+    collect_retained_view_buffers(values.as_ref(), depth, &mut view_buf_lens)?;
+    let mut view_buf_total = 0usize;
+    for &bl in &view_buf_lens {
+        view_buf_total = view_buf_total
+            .checked_add(bl)
+            .ok_or_else(|| "Dictionary ByteView retained data_buffers overflow".to_string())?;
+    }
+    hydrated_bytes = hydrated_bytes
+        .checked_add(view_buf_total)
+        .ok_or_else(|| "Dictionary ByteView hydrated byte count overflow".to_string())?;
+
     // Account for `arrow_select::take` temporary buffers that coexist with output + input:
     // 1. `take_nulls` output null bitmap when keys or values have nulls
     if has_any_nulls {
@@ -966,19 +1634,28 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
     }
     // 2. `take_bytes` nullable path (`arrow-select 60.2 take.rs:913`): allocates
     //    `source_ranges = Vec::<(usize, usize)>::with_capacity(valid_output_count)` (16 B/valid on
-    //    64-bit) simultaneously with `offsets`, `values`, and input! Apply conservatively whenever
-    //    `has_output_null` is true.
-    if has_output_null {
+    //    64-bit) simultaneously with widened `to_indices`, `offsets`, `values`, and input!
+    let nullable_byte_leaves = count_nullable_byte_leaves(values.as_ref(), has_any_nulls, depth)?;
+    let ranges_multiplier = if has_any_nulls {
+        nullable_byte_leaves.max(1)
+    } else {
+        nullable_byte_leaves
+    };
+    if ranges_multiplier > 0 {
         let ranges_bytes = valid_output_count
             .checked_mul(2 * std::mem::size_of::<usize>())
+            .and_then(|v| v.checked_mul(ranges_multiplier))
             .ok_or_else(|| "Dictionary nullable take source_ranges scratch overflow".to_string())?;
         take_scratch_bytes = take_scratch_bytes
             .checked_add(ranges_bytes)
             .ok_or_else(|| "Dictionary nullable take scratch overflow".to_string())?;
     }
     // 3. `take_list` / `take_map` / `take_fixed_size_list` index buffers AND `take_list`'s
-    //    average-length pre-allocation (`arrow-select/take.rs:1015-1038`)!
-    if matches!(
+    //    average-length pre-allocation (`arrow-select/take.rs:1015-1038`), recursively across
+    //    nested `Dictionary`, `FixedSizeList`, `Struct`, and `Union`!
+    let avg_prealloc = estimate_take_list_avg_prealloc(values.as_ref(), len, depth + 1)?;
+    let fsl_extra = estimate_fsl_index_scratch(eff_val_dt, len, depth + 1)?;
+    let needs_container_idx_scratch = matches!(
         eff_val_dt,
         DataType::List(_)
             | DataType::LargeList(_)
@@ -986,39 +1663,25 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
             | DataType::LargeListView(_)
             | DataType::FixedSizeList(_, _)
             | DataType::Map(_, _)
-    ) {
-        let avg_prealloc = estimate_take_list_avg_prealloc(values.as_ref(), len, depth + 1)?;
-        let fsl_extra = if let DataType::FixedSizeList(_, size) = eff_val_dt {
-            let vlen = (*size).max(0) as usize;
-            len.checked_mul(vlen)
-                .and_then(|n| n.checked_mul(std::mem::size_of::<usize>()))
-                .ok_or_else(|| "Dictionary take_fixed_size_list scratch overflow".to_string())?
-        } else {
-            0
-        };
-        let list_scratch = expanded_child_slots
+    );
+    let container_base = if needs_container_idx_scratch {
+        expanded_child_slots
             .checked_mul(std::mem::size_of::<usize>())
             .and_then(|v| {
                 len.checked_mul(2 * std::mem::size_of::<usize>())
                     .and_then(|l| v.checked_add(l))
             })
-            .and_then(|v| v.checked_add(avg_prealloc))
-            .and_then(|v| v.checked_add(fsl_extra))
-            .ok_or_else(|| "Dictionary take_list scratch overflow".to_string())?;
-        take_scratch_bytes = take_scratch_bytes
-            .checked_add(list_scratch)
-            .ok_or_else(|| "Dictionary take_list total scratch overflow".to_string())?;
-    }
-    // 4. `take_run` (`physical_indices` + `new_run_ends` + `take_value_indices` + recursive take)
-    if matches!(eff_val_dt, DataType::RunEndEncoded(_, _)) {
-        let run_scratch = len
-            .checked_mul(6 * std::mem::size_of::<usize>())
-            .and_then(|v| v.checked_add(hydrated_bytes))
-            .ok_or_else(|| "Dictionary take_run scratch overflow".to_string())?;
-        take_scratch_bytes = take_scratch_bytes
-            .checked_add(run_scratch)
-            .ok_or_else(|| "Dictionary take_run total scratch overflow".to_string())?;
-    }
+            .ok_or_else(|| "Dictionary container take scratch overflow".to_string())?
+    } else {
+        0
+    };
+    let list_scratch = container_base
+        .checked_add(avg_prealloc)
+        .and_then(|v| v.checked_add(fsl_extra))
+        .ok_or_else(|| "Dictionary take_list/fsl scratch overflow".to_string())?;
+    take_scratch_bytes = take_scratch_bytes
+        .checked_add(list_scratch)
+        .ok_or_else(|| "Dictionary take_list total scratch overflow".to_string())?;
 
     // Account for 64-byte-aligned IPC body + write ops of the hydrated output buffers
     let mut ipc_body_bytes = 0usize;
@@ -1044,11 +1707,40 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
             record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, off_len)?;
             record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, val_len)?;
         }
-        _ => {
-            // Conservatively record 2 IPC write ops (body + potential nested offsets/padding)
-            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, hydrated_bytes)?;
+        DataType::Utf8View | DataType::BinaryView => {
+            let views_len = len
+                .checked_mul(16)
+                .ok_or_else(|| "Dictionary hydrated ByteView views overflow".to_string())?;
+            record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, views_len)?;
+            for &bl in &view_buf_lens {
+                record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, bl)?;
+            }
             ipc_write_ops = ipc_write_ops.max(2);
-            ipc_meta_entries = ipc_meta_entries.saturating_add(2);
+        }
+        _ => {
+            let (nested_meta, nested_bufs) =
+                estimate_datatype_ipc_meta_and_buffers(eff_val_dt, depth + 1)?;
+            let non_view_hydrated = hydrated_bytes.saturating_sub(view_buf_total);
+            record_ipc_buffer(
+                &mut ipc_body_bytes,
+                &mut ipc_write_ops,
+                &mut ipc_meta_entries,
+                non_view_hydrated,
+            )?;
+            for &bl in &view_buf_lens {
+                record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, bl)?;
+            }
+            // Worst-case 64-byte alignment padding across every nested IPC buffer slot in `eff_val_dt`
+            let nested_pad_bound = nested_bufs
+                .checked_mul(64)
+                .ok_or_else(|| "Dictionary nested IPC alignment padding overflow".to_string())?;
+            ipc_body_bytes = ipc_body_bytes
+                .checked_add(nested_pad_bound)
+                .ok_or_else(|| "Dictionary nested IPC body byte count overflow".to_string())?;
+            ipc_write_ops = ipc_write_ops.max(2);
+            ipc_meta_entries = ipc_meta_entries
+                .checked_add(nested_meta)
+                .ok_or_else(|| "Dictionary nested IPC metadata entry overflow".to_string())?;
         }
     }
 
@@ -1056,7 +1748,7 @@ fn estimate_dictionary_slice_budget<K: arrow::datatypes::ArrowDictionaryKeyType>
         hydrated_bytes,
         ipc_body_bytes,
         ipc_write_ops,
-        ipc_encode_scratch_bytes: 0,
+        ipc_encode_scratch_bytes: key_bitmap_ipc_scratch,
         take_scratch_bytes,
         ipc_meta_entries,
         has_dictionary: true,
@@ -1073,6 +1765,12 @@ fn estimate_ree_slice_budget<R: arrow::datatypes::RunEndIndexType>(
         .ok_or_else(|| "Failed to downcast RunArray for IPC budget estimation".to_string())?;
     let run_ends = ree.run_ends().values();
     let values = ree.values();
+    if data_type_has_dictionary(values.data_type()) {
+        return Err(
+            "RunEndEncoded containing Dictionary values is not supported for Flight IPC hydration"
+                .to_string(),
+        );
+    }
     let slice_start = ree.offset();
     let slice_end = slice_start
         .checked_add(ree.len())
@@ -1098,14 +1796,16 @@ fn estimate_ree_slice_budget<R: arrow::datatypes::RunEndIndexType>(
     }
 
     let Some(start_run) = first_active_run else {
+        let (val_meta, _) =
+            estimate_datatype_ipc_meta_and_buffers(values.data_type(), depth + 1)?;
         return Ok(ArraySliceBudget {
             hydrated_bytes: 0,
             ipc_body_bytes: 0,
             ipc_write_ops: 0,
             ipc_encode_scratch_bytes: 0,
             take_scratch_bytes: 0,
-            ipc_meta_entries: 2,
-            has_dictionary: data_type_has_dictionary(values.data_type()),
+            ipc_meta_entries: val_meta.saturating_add(3),
+            has_dictionary: false,
         });
     };
     let active_runs = last_active_run - start_run;
@@ -1118,7 +1818,13 @@ fn estimate_ree_slice_budget<R: arrow::datatypes::RunEndIndexType>(
     let mut ipc_write_ops = val_budget.ipc_write_ops;
     let mut ipc_meta_entries = val_budget.ipc_meta_entries.saturating_add(2);
     record_ipc_buffer(&mut ipc_body_bytes, &mut ipc_write_ops, &mut ipc_meta_entries, run_ends_bytes)?;
-    let reencode_runs = if slice_start > 0 { run_ends_bytes } else { 0 };
+    // `arrow-ipc/writer.rs:1326-1346`: BOTH non-zero start AND prefix slices (`slice_end < prev_end`)
+    // allocate a fresh adjusted `run_ends` buffer!
+    let reencode_runs = if slice_start > 0 || slice_end < prev_end {
+        run_ends_bytes
+    } else {
+        0
+    };
     Ok(ArraySliceBudget {
         hydrated_bytes: run_ends_bytes
             .checked_add(val_budget.hydrated_bytes)
@@ -1154,7 +1860,9 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
                 .downcast_ref::<BooleanArray>()
                 .map_or(false, |a| a.values().offset() % 8 != 0)
             {
-                b
+                b.checked_add(7)
+                    .map(|v| (v / 8) * 8)
+                    .ok_or_else(|| "Boolean array u64 scratch overflow".to_string())?
             } else {
                 0
             };
@@ -1467,7 +2175,13 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
                 ipc_body_bytes: 0,
                 ipc_write_ops: 0,
                 ipc_encode_scratch_bytes: bmp_scratch,
-                take_scratch_bytes: 0,
+                take_scratch_bytes: if child.has_dictionary {
+                    off_or_sz
+                        .checked_mul(2)
+                        .ok_or_else(|| "ListViewArray take scratch overflow".to_string())?
+                } else {
+                    0
+                },
                 ipc_meta_entries: 1,
                 has_dictionary: false,
             };
@@ -1494,7 +2208,13 @@ fn estimate_array_slice_budget(col: &dyn Array, depth: usize) -> Result<ArraySli
                 ipc_body_bytes: 0,
                 ipc_write_ops: 0,
                 ipc_encode_scratch_bytes: bmp_scratch,
-                take_scratch_bytes: 0,
+                take_scratch_bytes: if child.has_dictionary {
+                    off_or_sz
+                        .checked_mul(2)
+                        .ok_or_else(|| "LargeListViewArray take scratch overflow".to_string())?
+                } else {
+                    0
+                },
                 ipc_meta_entries: 1,
                 has_dictionary: false,
             };

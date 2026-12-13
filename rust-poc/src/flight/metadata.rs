@@ -518,11 +518,22 @@ pub async fn do_get_tables(
                             out_res
                                 .reserve_more(append_bytes)
                                 .map_err(Status::resource_exhausted)?;
+                            // Reserve transient 3x schema FlatBufferBuilder + copy scratch around
+                            // `GetTablesBuilder::append` (which runs `SchemaAsIpc`, FA-P1-04).
+                            let transient_enc_bytes = schema_bytes
+                                .checked_mul(3)
+                                .ok_or_else(|| {
+                                    Status::resource_exhausted("GetTables schema encode overflow")
+                                })?;
+                            let _schema_enc_res = memory_budget
+                                .try_reserve(transient_enc_bytes)
+                                .map_err(Status::resource_exhausted)?;
                             builder
                                 .append(&cat, &sch, &tbl, &ttype, tbl_schema.as_ref())
                                 .map_err(|e| {
                                     Status::internal(format!("GetTablesBuilder append: {e}"))
                                 })?;
+                            drop(_schema_enc_res);
                         }
                     } else {
                         for (cat, sch, tbl, ttype) in table_rows {

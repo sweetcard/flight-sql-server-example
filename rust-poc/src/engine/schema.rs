@@ -344,7 +344,9 @@ pub(crate) fn actual_arrow_schema_resident_bytes(schema: &Schema) -> Result<usiz
     if schema.fields().is_empty() && schema.metadata().is_empty() {
         return Ok(0);
     }
-    validate_schema_nesting_and_bytes(schema).map_err(|e| format!("INVALID_ARGUMENT: {e}"))
+    let base =
+        validate_schema_nesting_and_bytes(schema).map_err(|e| format!("INVALID_ARGUMENT: {e}"))?;
+    Ok(base.saturating_add(schema.fields().len()))
 }
 
 /// Adjust a post-export `MemoryReservation` to retain the EXACT imported resident byte footprint

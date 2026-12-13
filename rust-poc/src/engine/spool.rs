@@ -16,6 +16,8 @@ pub struct MemoryBudget {
     #[cfg(test)]
     arrow_schema_export_calls: AtomicU64,
     #[cfg(test)]
+    arrow_chunk_export_calls: AtomicU64,
+    #[cfg(test)]
     param_lt_acquired: AtomicU64,
     #[cfg(test)]
     param_lt_destroyed: AtomicU64,
@@ -28,6 +30,8 @@ impl MemoryBudget {
             max_bytes: max_bytes.max(1024),
             #[cfg(test)]
             arrow_schema_export_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            arrow_chunk_export_calls: AtomicU64::new(0),
             #[cfg(test)]
             param_lt_acquired: AtomicU64::new(0),
             #[cfg(test)]
@@ -53,6 +57,16 @@ impl MemoryBudget {
     #[cfg(test)]
     pub fn arrow_schema_export_calls(&self) -> u64 {
         self.arrow_schema_export_calls.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn record_arrow_chunk_export(&self) {
+        self.arrow_chunk_export_calls.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub fn arrow_chunk_export_calls(&self) -> u64 {
+        self.arrow_chunk_export_calls.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

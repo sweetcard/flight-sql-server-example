@@ -1831,11 +1831,12 @@ impl Executor {
                         }
                     }
 
-                    // R2-P1-01: ALWAYS inspect `batch_res` first — NEVER discard a DuckDB error
-                    // or exit early with `completed_ok = true` when server deadline fired!
+                    // R2-P1-01 + FA-P1-04 (R12 §2): `VerifiedArrowStream` reserves exact native
+                    // `NextPowerOfTwo` ArrowBuffer capacity BEFORE `duckdb_data_chunk_to_arrow`
+                    // and hands the live `MemoryReservation` straight into `batch_tx` (zero gap!).
                     for batch_res in &mut stream {
                         match batch_res {
-                            Ok(batch) => {
+                            Ok((batch, pre_res)) => {
                                 if worker_timed_out.load(Ordering::Acquire) {
                                     publish_err(Status::deadline_exceeded(
                                         "Query execution deadline exceeded",
@@ -1855,12 +1856,17 @@ impl Executor {
                                     ));
                                     return Ok(false);
                                 }
-                                let batch_bytes = batch.get_array_memory_size().max(64);
-                                let mut reservation = match memory_budget.try_reserve(batch_bytes) {
-                                    Ok(r) => r,
-                                    Err(msg) => {
-                                        publish_err(Status::resource_exhausted(msg));
-                                        return Ok(false);
+                                let mut reservation = match pre_res {
+                                    Some(r) => r,
+                                    None => {
+                                        let batch_bytes = batch.get_array_memory_size().max(64);
+                                        match memory_budget.try_reserve(batch_bytes) {
+                                            Ok(r) => r,
+                                            Err(msg) => {
+                                                publish_err(Status::resource_exhausted(msg));
+                                                return Ok(false);
+                                            }
+                                        }
                                     }
                                 };
                                 if let Some(ref s) = shared_schema_res {
@@ -2157,11 +2163,14 @@ impl Executor {
 
                 let total_param_rows = count_param_rows(param_batches);
 
-                // Helper closure to send a batch with unified MemoryBudget reservation + shared
-                // stream schema guard (FA-P1-04 R11 §2: keeps shared Arc<Schema> accounted through
-                // channel backpressure and spooling until the VERY LAST holder drops!).
+                // Helper closure to send a batch with its pre-export `MemoryReservation` (reserved
+                // BEFORE `duckdb_data_chunk_to_arrow` at exact DuckDB `NextPowerOfTwo` capacity) +
+                // shared stream schema guard (FA-P1-04 R11 §2 & R12 §2: zero gap, zero double-count!).
                 let send_batch =
-                    |batch: RecordBatch, shared_schema_res: Option<&Arc<MemoryReservation>>| -> bool {
+                    |batch: RecordBatch,
+                     pre_res: Option<MemoryReservation>,
+                     shared_schema_res: Option<&Arc<MemoryReservation>>|
+                     -> bool {
                         if worker_timed_out.load(Ordering::Acquire) {
                             publish_err(Status::deadline_exceeded(
                                 "Query execution deadline exceeded",
@@ -2181,12 +2190,17 @@ impl Executor {
                             ));
                             return false;
                         }
-                        let batch_bytes = batch.get_array_memory_size().max(64);
-                        let mut reservation = match memory_budget.try_reserve(batch_bytes) {
-                            Ok(r) => r,
-                            Err(msg) => {
-                                publish_err(Status::resource_exhausted(msg));
-                                return false;
+                        let mut reservation = match pre_res {
+                            Some(r) => r,
+                            None => {
+                                let batch_bytes = batch.get_array_memory_size().max(64);
+                                match memory_budget.try_reserve(batch_bytes) {
+                                    Ok(r) => r,
+                                    Err(msg) => {
+                                        publish_err(Status::resource_exhausted(msg));
+                                        return false;
+                                    }
+                                }
                             }
                         };
                         if let Some(s) = shared_schema_res {
@@ -2241,8 +2255,8 @@ impl Executor {
                                 }
                                 for batch_res in &mut stream {
                                     match batch_res {
-                                        Ok(b) => {
-                                            if !send_batch(b, shared_schema_res.as_ref()) {
+                                        Ok((b, b_res)) => {
+                                            if !send_batch(b, b_res, shared_schema_res.as_ref()) {
                                                 return Ok(false);
                                             }
                                         }
@@ -2319,8 +2333,8 @@ impl Executor {
                                 }
                                 for batch_res in &mut stream {
                                     match batch_res {
-                                        Ok(b) => {
-                                            if !send_batch(b, shared_schema_res.as_ref()) {
+                                        Ok((b, b_res)) => {
+                                            if !send_batch(b, b_res, shared_schema_res.as_ref()) {
                                                 return Ok(false);
                                             }
                                         }
@@ -2409,8 +2423,8 @@ impl Executor {
                             let mut ok = true;
                             for batch_res in &mut stream {
                                 match batch_res {
-                                    Ok(b) => {
-                                        if !send_batch(b, shared_schema_res.as_ref()) {
+                                    Ok((b, b_res)) => {
+                                        if !send_batch(b, b_res, shared_schema_res.as_ref()) {
                                             ok = false;
                                             break;
                                         }
@@ -2495,8 +2509,8 @@ impl Executor {
                                 }
                                 for batch_res in &mut stream {
                                     match batch_res {
-                                        Ok(b) => {
-                                            if !send_batch(b, shared_schema_res.as_ref()) {
+                                        Ok((b, b_res)) => {
+                                            if !send_batch(b, b_res, shared_schema_res.as_ref()) {
                                                 return Ok(false);
                                             }
                                         }
@@ -2681,9 +2695,8 @@ impl Executor {
         if let Some(s) = shared_schema_res {
             reservation.attach_shared(s);
         }
-        let mut total_bytes: usize = reservation.total_bytes();
         if let Some(cap) = max_bytes {
-            if total_bytes > cap {
+            if reservation.total_bytes() > cap {
                 return Err(Status::resource_exhausted(format!(
                     "Query result exceeded spool memory limit ({cap} bytes)"
                 )));
@@ -2691,17 +2704,16 @@ impl Executor {
         }
         while let Some(item) = stream.next().await {
             let (batch, batch_res) = item?;
-            let batch_bytes = batch_res.bytes().max(batch.get_array_memory_size().max(64));
-            total_bytes = total_bytes.saturating_add(batch_bytes);
+            // Direct ownership transfer — zero gap, zero double-count, deduplicated shared schema
+            // + exact native NextPowerOfTwo capacity check against `max_bytes` (FA-P1-04 R12 §2/3.2)!
+            reservation.absorb(batch_res);
             if let Some(cap) = max_bytes {
-                if total_bytes > cap {
+                if reservation.total_bytes() > cap {
                     return Err(Status::resource_exhausted(format!(
                         "Query result exceeded spool memory limit ({cap} bytes)"
                     )));
                 }
             }
-            // Direct ownership transfer — zero gap, zero double-count, deduplicated shared schema!
-            reservation.absorb(batch_res);
             batches.push(batch);
         }
         Ok((schema, batches, reservation))
@@ -2812,11 +2824,17 @@ impl Executor {
                             reservation.attach_shared(s);
                         }
                         for item in stream {
-                            let batch = item.map_err(|e| map_raw_duckdb_err(e, deadline))?;
+                            let (batch, batch_res) =
+                                item.map_err(|e| map_raw_duckdb_err(e, deadline))?;
                             check_worker_abort(&worker_cancelled, &worker_timed_out, deadline)?;
-                            reservation
-                                .reserve_more(batch.get_array_memory_size().max(64))
-                                .map_err(Status::resource_exhausted)?;
+                            match batch_res {
+                                Some(r) => reservation.absorb(r),
+                                None => {
+                                    reservation
+                                        .reserve_more(batch.get_array_memory_size().max(64))
+                                        .map_err(Status::resource_exhausted)?;
+                                }
+                            }
                             batches.push(batch);
                         }
                         check_worker_abort(&worker_cancelled, &worker_timed_out, deadline)?;

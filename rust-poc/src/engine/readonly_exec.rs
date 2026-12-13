@@ -1001,15 +1001,1366 @@ impl ReadOnlySnapshotCache {
     }
 }
 
+/// RAII guard for a `duckdb_data_chunk` returned by `duckdb_fetch_chunk` so early returns
+/// (including pre-export `RESOURCE_EXHAUSTED` rejections!) never leak native DuckDB chunks.
+struct DataChunkGuard(libduckdb_sys::duckdb_data_chunk);
+impl Drop for DataChunkGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { libduckdb_sys::duckdb_destroy_data_chunk(&mut self.0) };
+        }
+    }
+}
+
+/// Exact replica of DuckDB 2.0.1 `NextPowerOfTwo(uint64_t v)` (`common/constants.cpp:32-47`),
+/// used by `ArrowBuffer::reserve` / `ArrowBuffer::resize` (`arrow_buffer.hpp:47-66`).
+#[inline]
+pub(crate) fn next_power_of_two_duckdb(v: usize) -> Option<usize> {
+    if v < 1 {
+        Some(2)
+    } else {
+        v.checked_next_power_of_two()
+    }
+}
+
+/// Conservative per-column/per-node metadata overhead covering C++ `ArrowAppendData`, `ArrowArray`,
+/// and Rust `arrow_array::ArrayData` wrapper structs.
+const ARROW_NODE_OVERHEAD_BYTES: usize = 256;
+
+/// Pre-verified recursive Arrow export plan built once per `VerifiedArrowStream` from matching
+/// `(duckdb_logical_type, arrow_schema::DataType)` pairs (closes FA-P1-04 R12 §2!).
+#[derive(Debug, Clone)]
+enum ColumnExportPlan {
+    Null,
+    Bool {
+        is_bool8: bool,
+    },
+    FixedWidth {
+        elem_bytes: usize,
+    },
+    /// `VARCHAR` / `BLOB` / `BIT` / `BIGNUM` / `GEOMETRY` (`PhysicalType::VARCHAR` / `duckdb_string_t`).
+    VarBinary {
+        offset_bytes: usize,
+        is_view: bool,
+        is_geometry: bool,
+    },
+    /// `UUID` exported as `Utf8`/`LargeUtf8` (36 bytes per non-null row via `ArrowUUIDConverter`).
+    UuidString {
+        offset_bytes: usize,
+    },
+    /// `ENUM` exported as `Dictionary<u8/u16/u32, Utf8>` (`ArrowEnumData`, dictionary copied per chunk).
+    Enum {
+        index_bytes: usize,
+        dict_resident_bytes: usize,
+        dict_realloc_extra: usize,
+    },
+    List {
+        offset_bytes: usize,
+        is_view: bool,
+        child: Box<ColumnExportPlan>,
+    },
+    FixedSizeList {
+        array_size: usize,
+        child: Box<ColumnExportPlan>,
+    },
+    Struct {
+        children: Vec<ColumnExportPlan>,
+    },
+    Map {
+        key: Box<ColumnExportPlan>,
+        value: Box<ColumnExportPlan>,
+    },
+    Union {
+        members: Vec<ColumnExportPlan>,
+    },
+}
+
+impl ColumnExportPlan {
+    fn from_duckdb_and_arrow(
+        lt: libduckdb_sys::duckdb_logical_type,
+        arrow_dt: &DataType,
+        depth: usize,
+        budget_limit: Option<usize>,
+    ) -> Result<Self, String> {
+        if depth > crate::engine::params::MAX_SCHEMA_NESTING_DEPTH {
+            return Err(format!(
+                "INVALID_ARGUMENT: Arrow schema nesting depth exceeds maximum allowed limit ({})",
+                crate::engine::params::MAX_SCHEMA_NESTING_DEPTH
+            ));
+        }
+        if lt.is_null() {
+            return Err("Null DuckDB logical type in Arrow export plan".to_string());
+        }
+        let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(lt) };
+        match type_id {
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_VARIANT => Err(
+                "VARIANT column is not supported over Arrow Flight SQL; use CAST(... AS JSON) or CAST(... AS VARCHAR)"
+                    .to_string(),
+            ),
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_SQLNULL => Ok(Self::Null),
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_BOOLEAN => Ok(Self::Bool {
+                is_bool8: matches!(arrow_dt, DataType::Int8 | DataType::UInt8),
+            }),
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TINYINT
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UTINYINT => Ok(Self::FixedWidth {
+                elem_bytes: 1,
+            }),
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_SMALLINT
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_USMALLINT => Ok(Self::FixedWidth {
+                elem_bytes: 2,
+            }),
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_INTEGER
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UINTEGER
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_DATE
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_FLOAT => Ok(Self::FixedWidth {
+                elem_bytes: 4,
+            }),
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_BIGINT
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UBIGINT
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_DOUBLE
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIME
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIME_TZ
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_S
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_MS
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_NS
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ_NS => Ok(Self::FixedWidth {
+                elem_bytes: 8,
+            }),
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_HUGEINT
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UHUGEINT
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_INTERVAL => Ok(Self::FixedWidth {
+                elem_bytes: 16,
+            }),
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_DECIMAL => {
+                let elem_bytes = match arrow_dt {
+                    DataType::Decimal32(_, _) => 4,
+                    DataType::Decimal64(_, _) => 8,
+                    DataType::Decimal128(_, _) => 16,
+                    DataType::Decimal256(_, _) => 32,
+                    _ => 16,
+                };
+                Ok(Self::FixedWidth { elem_bytes })
+            }
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UUID => match arrow_dt {
+                DataType::FixedSizeBinary(16) => Ok(Self::FixedWidth { elem_bytes: 16 }),
+                DataType::LargeUtf8 | DataType::LargeBinary => {
+                    Ok(Self::UuidString { offset_bytes: 8 })
+                }
+                DataType::Utf8 | DataType::Binary => Ok(Self::UuidString { offset_bytes: 4 }),
+                _ => Ok(Self::UuidString { offset_bytes: 8 }),
+            },
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_BLOB
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_BIT
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_BIGNUM
+            | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_GEOMETRY => {
+                let is_geometry = type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_GEOMETRY;
+                match arrow_dt {
+                    DataType::Utf8View | DataType::BinaryView => Ok(Self::VarBinary {
+                        offset_bytes: 4,
+                        is_view: true,
+                        is_geometry,
+                    }),
+                    DataType::LargeUtf8 | DataType::LargeBinary => Ok(Self::VarBinary {
+                        offset_bytes: 8,
+                        is_view: false,
+                        is_geometry,
+                    }),
+                    DataType::Utf8 | DataType::Binary => Ok(Self::VarBinary {
+                        offset_bytes: 4,
+                        is_view: false,
+                        is_geometry,
+                    }),
+                    other => Err(format!(
+                        "Unsupported Arrow target type {other:?} for variable-width DuckDB column"
+                    )),
+                }
+            }
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_ENUM => {
+                let internal_ty = unsafe { libduckdb_sys::duckdb_enum_internal_type(lt) };
+                let index_bytes = match internal_ty {
+                    libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UTINYINT => 1,
+                    libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_USMALLINT => 2,
+                    libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UINTEGER => 4,
+                    other => {
+                        return Err(format!(
+                            "Unsupported DuckDB ENUM internal type {other} for bounded Arrow export"
+                        ));
+                    }
+                };
+                let dict_size = unsafe { libduckdb_sys::duckdb_enum_dictionary_size(lt) } as usize;
+                let dict_val_cap = next_power_of_two_duckdb(dict_size.div_ceil(8))
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: ENUM dictionary validity overflow".to_string())?;
+                let dict_off_raw = dict_size
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: ENUM dictionary offsets overflow".to_string())?;
+                let dict_off_cap = next_power_of_two_duckdb(dict_off_raw)
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: ENUM dictionary offsets overflow".to_string())?;
+                let mut sim_cap = next_power_of_two_duckdb(dict_size)
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: ENUM dictionary buffer overflow".to_string())?;
+                let mut dict_realloc_extra = 0usize;
+                let base_fixed = dict_val_cap
+                    .saturating_add(dict_off_cap)
+                    .saturating_add(ARROW_NODE_OVERHEAD_BYTES);
+                // Short-circuit huge dictionaries without looping over every C string; 0-row queries
+                // still succeed, while any non-empty chunk immediately fails pre-export admission!
+                let exceeds_limit = |aux_cap: usize| -> bool {
+                    budget_limit
+                        .map(|lim| base_fixed.saturating_add(aux_cap) > lim)
+                        .unwrap_or(false)
+                };
+                if !exceeds_limit(sim_cap) {
+                    let mut running_off = 0usize;
+                    for i in 0..dict_size {
+                        let ptr = unsafe { libduckdb_sys::duckdb_enum_dictionary_value(lt, i as u64) };
+                        let slen = if ptr.is_null() {
+                            0usize
+                        } else {
+                            let n = unsafe { CStr::from_ptr(ptr).to_bytes().len() };
+                            unsafe { libduckdb_sys::duckdb_free(ptr as *mut c_void) };
+                            n
+                        };
+                        running_off = running_off.checked_add(slen).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: ENUM dictionary string size overflow".to_string()
+                        })?;
+                        let needed = next_power_of_two_duckdb(running_off).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: ENUM dictionary string capacity overflow".to_string()
+                        })?;
+                        if needed > sim_cap {
+                            dict_realloc_extra = dict_realloc_extra.max(sim_cap);
+                            sim_cap = needed;
+                        }
+                        if exceeds_limit(sim_cap) {
+                            break;
+                        }
+                    }
+                }
+                let dict_resident_bytes = base_fixed.saturating_add(sim_cap);
+                Ok(Self::Enum {
+                    index_bytes,
+                    dict_resident_bytes,
+                    dict_realloc_extra,
+                })
+            }
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_LIST => {
+                let (offset_bytes, is_view, child_dt) = match arrow_dt {
+                    DataType::List(f) => (4, false, f.data_type()),
+                    DataType::LargeList(f) => (8, false, f.data_type()),
+                    DataType::ListView(f) => (4, true, f.data_type()),
+                    DataType::LargeListView(f) => (8, true, f.data_type()),
+                    other => {
+                        return Err(format!(
+                            "Unsupported Arrow target type {other:?} for DuckDB LIST column"
+                        ));
+                    }
+                };
+                let child_lt = LogicalTypeGuard(unsafe { libduckdb_sys::duckdb_list_type_child_type(lt) });
+                let child = Self::from_duckdb_and_arrow(child_lt.0, child_dt, depth + 1, budget_limit)?;
+                Ok(Self::List {
+                    offset_bytes,
+                    is_view,
+                    child: Box::new(child),
+                })
+            }
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_ARRAY => {
+                let DataType::FixedSizeList(f, _) = arrow_dt else {
+                    return Err(format!(
+                        "Unsupported Arrow target type {arrow_dt:?} for DuckDB ARRAY column"
+                    ));
+                };
+                let array_size = unsafe { libduckdb_sys::duckdb_array_type_array_size(lt) } as usize;
+                let child_lt = LogicalTypeGuard(unsafe { libduckdb_sys::duckdb_array_type_child_type(lt) });
+                let child =
+                    Self::from_duckdb_and_arrow(child_lt.0, f.data_type(), depth + 1, budget_limit)?;
+                Ok(Self::FixedSizeList {
+                    array_size,
+                    child: Box::new(child),
+                })
+            }
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_STRUCT => {
+                let DataType::Struct(fields) = arrow_dt else {
+                    return Err(format!(
+                        "Unsupported Arrow target type {arrow_dt:?} for DuckDB STRUCT column"
+                    ));
+                };
+                let count = unsafe { libduckdb_sys::duckdb_struct_type_child_count(lt) } as usize;
+                if count != fields.len() {
+                    return Err(format!(
+                        "DuckDB STRUCT child count ({count}) does not match Arrow schema ({})",
+                        fields.len()
+                    ));
+                }
+                let mut children = Vec::with_capacity(count);
+                for i in 0..count {
+                    let child_lt =
+                        LogicalTypeGuard(unsafe { libduckdb_sys::duckdb_struct_type_child_type(lt, i as u64) });
+                    children.push(Self::from_duckdb_and_arrow(
+                        child_lt.0,
+                        fields[i].data_type(),
+                        depth + 1,
+                        budget_limit,
+                    )?);
+                }
+                Ok(Self::Struct { children })
+            }
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_MAP => {
+                let DataType::Map(entry_field, _) = arrow_dt else {
+                    return Err(format!(
+                        "Unsupported Arrow target type {arrow_dt:?} for DuckDB MAP column"
+                    ));
+                };
+                let DataType::Struct(kv_fields) = entry_field.data_type() else {
+                    return Err(format!(
+                        "Unexpected Arrow MAP entry type {:?}",
+                        entry_field.data_type()
+                    ));
+                };
+                if kv_fields.len() != 2 {
+                    return Err(format!(
+                        "Unexpected Arrow MAP entry field count {}",
+                        kv_fields.len()
+                    ));
+                }
+                let key_lt = LogicalTypeGuard(unsafe { libduckdb_sys::duckdb_map_type_key_type(lt) });
+                let val_lt = LogicalTypeGuard(unsafe { libduckdb_sys::duckdb_map_type_value_type(lt) });
+                let key = Self::from_duckdb_and_arrow(
+                    key_lt.0,
+                    kv_fields[0].data_type(),
+                    depth + 1,
+                    budget_limit,
+                )?;
+                let value = Self::from_duckdb_and_arrow(
+                    val_lt.0,
+                    kv_fields[1].data_type(),
+                    depth + 1,
+                    budget_limit,
+                )?;
+                Ok(Self::Map {
+                    key: Box::new(key),
+                    value: Box::new(value),
+                })
+            }
+            libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UNION => {
+                let DataType::Union(u_fields, _) = arrow_dt else {
+                    return Err(format!(
+                        "Unsupported Arrow target type {arrow_dt:?} for DuckDB UNION column"
+                    ));
+                };
+                let count = unsafe { libduckdb_sys::duckdb_union_type_member_count(lt) } as usize;
+                if count != u_fields.len() {
+                    return Err(format!(
+                        "DuckDB UNION member count ({count}) does not match Arrow schema ({})",
+                        u_fields.len()
+                    ));
+                }
+                let mut members = Vec::with_capacity(count);
+                for (i, (_, f)) in u_fields.iter().enumerate() {
+                    let mem_lt = LogicalTypeGuard(unsafe {
+                        libduckdb_sys::duckdb_union_type_member_type(lt, i as u64)
+                    });
+                    members.push(Self::from_duckdb_and_arrow(
+                        mem_lt.0,
+                        f.data_type(),
+                        depth + 1,
+                        budget_limit,
+                    )?);
+                }
+                Ok(Self::Union { members })
+            }
+            other => Err(format!(
+                "Unsupported DuckDB column type id {other} for bounded Arrow export"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RowSelection<'a> {
+    Range { start: usize, len: usize },
+    Spans(&'a [(usize, usize)]),
+}
+
+impl<'a> RowSelection<'a> {
+    #[inline]
+    fn total_rows(&self) -> Result<usize, String> {
+        match *self {
+            RowSelection::Range { len, .. } => Ok(len),
+            RowSelection::Spans(spans) => {
+                let mut total = 0usize;
+                for &(_, len) in spans {
+                    total = total.checked_add(len).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Nested Arrow row count overflow".to_string()
+                    })?;
+                }
+                Ok(total)
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each_row<F>(&self, mut f: F) -> Result<(), String>
+    where
+        F: FnMut(usize) -> Result<(), String>,
+    {
+        match *self {
+            RowSelection::Range { start, len } => {
+                let end = start.checked_add(len).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: Row range end overflow".to_string()
+                })?;
+                for idx in start..end {
+                    f(idx)?;
+                }
+            }
+            RowSelection::Spans(spans) => {
+                for &(start, len) in spans {
+                    let end = start.checked_add(len).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Row span end overflow".to_string()
+                    })?;
+                    for idx in start..end {
+                        f(idx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn all_valid_at(parent_validities: &[*mut u64], vec_validity: *mut u64, row_idx: usize) -> bool {
+    for &pv in parent_validities {
+        if !pv.is_null() && !unsafe { libduckdb_sys::duckdb_validity_row_is_valid(pv, row_idx as u64) } {
+            return false;
+        }
+    }
+    if !vec_validity.is_null()
+        && !unsafe { libduckdb_sys::duckdb_validity_row_is_valid(vec_validity, row_idx as u64) }
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct VectorExportEstimate {
+    resident: usize,
+    transient: usize,
+}
+
+#[inline]
+fn check_export_budget_ceiling(
+    budget: &Arc<MemoryBudget>,
+    prior_resident: usize,
+    cur_resident: usize,
+    cur_transient: usize,
+) -> Result<(), String> {
+    let limit = budget.max_bytes();
+    let total = prior_resident
+        .checked_add(cur_resident)
+        .and_then(|v| v.checked_add(cur_transient));
+    match total {
+        Some(t) if t <= limit => Ok(()),
+        Some(t) => Err(format!(
+            "RESOURCE_EXHAUSTED: Global execution memory budget exceeded (requested={t}, limit={limit})"
+        )),
+        None => Err(format!(
+            "RESOURCE_EXHAUSTED: Global execution memory budget overflow (limit={limit})"
+        )),
+    }
+}
+
+/// Exact pre-export capacity estimator for a flat `duckdb_vector` mirroring DuckDB 2.0.1's
+/// `ArrowAppender` (`arrow_appender.cpp`, `arrow_buffer.hpp` `NextPowerOfTwo`, `varchar_data.hpp`,
+/// `list_data.hpp`, `list_view_data.hpp`, `map_data.hpp`, `enum_data.hpp`, `struct_data.cpp`,
+/// `fixed_size_list_data.cpp`, `union_data.cpp`, `bool_data.cpp`, `scalar_data.hpp`).
+///
+/// Runs strictly BEFORE `duckdb_data_chunk_to_arrow` so oversized native `ArrowBuffer` capacities
+/// (including `NextPowerOfTwo` rounding and large variable-length copies) fail closed with
+/// `RESOURCE_EXHAUSTED` before a single output byte is allocated or copied (closes FA-P1-04 R12 §2!).
+#[allow(clippy::too_many_arguments)]
+fn estimate_vector_arrow_export(
+    vec: libduckdb_sys::duckdb_vector,
+    plan: &ColumnExportPlan,
+    selection: RowSelection<'_>,
+    init_cap: usize,
+    parent_validities: &[*mut u64],
+    prior_resident: usize,
+    budget: &Arc<MemoryBudget>,
+) -> Result<VectorExportEstimate, String> {
+    if vec.is_null() {
+        return Err("Null DuckDB vector in Arrow pre-export admission".to_string());
+    }
+    let row_count = selection.total_rows()?;
+    let eff_rows = init_cap.max(row_count);
+    let init_val_cap = next_power_of_two_duckdb(init_cap.div_ceil(8))
+        .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow validity capacity overflow".to_string())?;
+    let final_val_cap = match plan {
+        ColumnExportPlan::Null | ColumnExportPlan::Union { .. } => init_val_cap,
+        _ => next_power_of_two_duckdb(eff_rows.div_ceil(8))
+            .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow validity capacity overflow".to_string())?,
+    };
+    let val_realloc = if final_val_cap > init_val_cap {
+        init_val_cap
+    } else {
+        0
+    };
+
+    match plan {
+        ColumnExportPlan::Null => {
+            let resident = final_val_cap.saturating_add(ARROW_NODE_OVERHEAD_BYTES);
+            check_export_budget_ceiling(budget, prior_resident, resident, 0)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient: 0,
+            })
+        }
+        ColumnExportPlan::Bool { is_bool8 } => {
+            let init_main_raw = if *is_bool8 {
+                init_cap
+            } else {
+                init_cap.div_ceil(8)
+            };
+            let final_main_raw = if *is_bool8 {
+                eff_rows
+            } else {
+                eff_rows.div_ceil(8)
+            };
+            let init_main = next_power_of_two_duckdb(init_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow bool capacity overflow".to_string())?;
+            let final_main = next_power_of_two_duckdb(final_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow bool capacity overflow".to_string())?;
+            let main_realloc = if final_main > init_main { init_main } else { 0 };
+            let resident = final_val_cap
+                .checked_add(final_main)
+                .and_then(|v| v.checked_add(ARROW_NODE_OVERHEAD_BYTES))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow bool size overflow".to_string())?;
+            let transient = val_realloc.max(main_realloc);
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+        ColumnExportPlan::FixedWidth { elem_bytes } => {
+            let init_main_raw = init_cap
+                .checked_mul(*elem_bytes)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow fixed-width capacity overflow".to_string())?;
+            let final_main_raw = eff_rows
+                .checked_mul(*elem_bytes)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow fixed-width capacity overflow".to_string())?;
+            let init_main = next_power_of_two_duckdb(init_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow fixed-width capacity overflow".to_string())?;
+            let final_main = next_power_of_two_duckdb(final_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow fixed-width capacity overflow".to_string())?;
+            let main_realloc = if final_main > init_main { init_main } else { 0 };
+            let resident = final_val_cap
+                .checked_add(final_main)
+                .and_then(|v| v.checked_add(ARROW_NODE_OVERHEAD_BYTES))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow fixed-width size overflow".to_string())?;
+            let transient = val_realloc.max(main_realloc);
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+        ColumnExportPlan::VarBinary {
+            offset_bytes,
+            is_view,
+            is_geometry,
+        } => {
+            let (init_main_raw, final_main_raw, extra_buf_cap) = if *is_view {
+                (
+                    init_cap.checked_mul(16).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Arrow string-view main overflow".to_string()
+                    })?,
+                    eff_rows.checked_mul(16).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Arrow string-view main overflow".to_string()
+                    })?,
+                    next_power_of_two_duckdb(8).unwrap_or(8),
+                )
+            } else {
+                (
+                    init_cap
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(*offset_bytes))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: Arrow string offset overflow".to_string()
+                        })?,
+                    eff_rows
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(*offset_bytes))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: Arrow string offset overflow".to_string()
+                        })?,
+                    0usize,
+                )
+            };
+            let init_main = next_power_of_two_duckdb(init_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow string main capacity overflow".to_string())?;
+            let final_main = next_power_of_two_duckdb(final_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow string main capacity overflow".to_string())?;
+            let main_realloc = if final_main > init_main { init_main } else { 0 };
+            let mut sim_cap = next_power_of_two_duckdb(init_cap)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow string aux capacity overflow".to_string())?;
+            let mut running_off = 0usize;
+            let mut aux_realloc = 0usize;
+            let mut geom_temp_bytes = 0usize;
+
+            let fixed_base = final_val_cap
+                .checked_add(final_main)
+                .and_then(|v| v.checked_add(extra_buf_cap))
+                .and_then(|v| v.checked_add(ARROW_NODE_OVERHEAD_BYTES))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow string fixed base overflow".to_string())?;
+            check_export_budget_ceiling(
+                budget,
+                prior_resident,
+                fixed_base.saturating_add(sim_cap),
+                val_realloc.max(main_realloc),
+            )?;
+
+            if row_count > 0 {
+                let data_ptr = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
+                    as *const libduckdb_sys::duckdb_string_t;
+                if data_ptr.is_null() {
+                    return Err("Null string vector data pointer in Arrow pre-export admission".to_string());
+                }
+                let vec_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
+                selection.for_each_row(|idx| {
+                    if !all_valid_at(parent_validities, vec_validity, idx) {
+                        return Ok(());
+                    }
+                    let s = unsafe { *data_ptr.add(idx) };
+                    let slen = unsafe { libduckdb_sys::duckdb_string_t_length(s) } as usize;
+                    if *is_geometry {
+                        geom_temp_bytes = geom_temp_bytes
+                            .checked_add(slen.saturating_add(16))
+                            .ok_or_else(|| {
+                                "RESOURCE_EXHAUSTED: Geometry export temporary buffer overflow"
+                                    .to_string()
+                            })?;
+                    }
+                    if *is_view {
+                        // `ArrowVarcharToStringViewData::Append`: strings <= 12 bytes are inlined!
+                        if slen > 12 {
+                            running_off = running_off.checked_add(slen).ok_or_else(|| {
+                                "RESOURCE_EXHAUSTED: Arrow string-view aux overflow".to_string()
+                            })?;
+                            let needed = next_power_of_two_duckdb(running_off).ok_or_else(|| {
+                                "RESOURCE_EXHAUSTED: Arrow string-view aux capacity overflow"
+                                    .to_string()
+                            })?;
+                            if needed > sim_cap {
+                                aux_realloc = aux_realloc.max(sim_cap);
+                                sim_cap = needed;
+                            }
+                        }
+                    } else {
+                        running_off = running_off.checked_add(slen).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: Arrow string aux overflow".to_string()
+                        })?;
+                        if *offset_bytes == 4 && running_off > i32::MAX as usize {
+                            return Err(format!(
+                                "RESOURCE_EXHAUSTED: Regular Arrow string buffer exceeded 2 GiB offset limit ({running_off} bytes)"
+                            ));
+                        }
+                        // Exact match to `varchar_data.hpp:952`: `aux_buffer.resize(current_offset)`
+                        let needed = next_power_of_two_duckdb(running_off).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: Arrow string aux capacity overflow".to_string()
+                        })?;
+                        if needed > sim_cap {
+                            aux_realloc = aux_realloc.max(sim_cap);
+                            sim_cap = needed;
+                        }
+                    }
+                    check_export_budget_ceiling(
+                        budget,
+                        prior_resident,
+                        fixed_base.saturating_add(sim_cap),
+                        val_realloc
+                            .max(main_realloc)
+                            .max(aux_realloc)
+                            .saturating_add(geom_temp_bytes),
+                    )
+                })?;
+            }
+
+            let resident = fixed_base
+                .checked_add(sim_cap)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow string resident overflow".to_string())?;
+            let transient = val_realloc
+                .max(main_realloc)
+                .max(aux_realloc)
+                .checked_add(geom_temp_bytes)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow string transient overflow".to_string())?;
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+        ColumnExportPlan::UuidString { offset_bytes } => {
+            let init_main_raw = init_cap
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(*offset_bytes))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow UUID offset overflow".to_string())?;
+            let final_main_raw = eff_rows
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(*offset_bytes))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow UUID offset overflow".to_string())?;
+            let init_main = next_power_of_two_duckdb(init_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow UUID main capacity overflow".to_string())?;
+            let final_main = next_power_of_two_duckdb(final_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow UUID main capacity overflow".to_string())?;
+            let main_realloc = if final_main > init_main { init_main } else { 0 };
+            let mut sim_cap = next_power_of_two_duckdb(init_cap)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow UUID aux capacity overflow".to_string())?;
+            let mut running_off = 0usize;
+            let mut aux_realloc = 0usize;
+            let fixed_base = final_val_cap
+                .checked_add(final_main)
+                .and_then(|v| v.checked_add(ARROW_NODE_OVERHEAD_BYTES))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow UUID fixed base overflow".to_string())?;
+            if row_count > 0 {
+                let vec_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
+                selection.for_each_row(|idx| {
+                    if !all_valid_at(parent_validities, vec_validity, idx) {
+                        return Ok(());
+                    }
+                    // `UUID::STRING_SIZE == 36` (`varchar_data.hpp:882`)
+                    running_off = running_off.checked_add(36).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Arrow UUID aux overflow".to_string()
+                    })?;
+                    let needed = next_power_of_two_duckdb(running_off).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Arrow UUID aux capacity overflow".to_string()
+                    })?;
+                    if needed > sim_cap {
+                        aux_realloc = aux_realloc.max(sim_cap);
+                        sim_cap = needed;
+                    }
+                    check_export_budget_ceiling(
+                        budget,
+                        prior_resident,
+                        fixed_base.saturating_add(sim_cap),
+                        val_realloc.max(main_realloc).max(aux_realloc),
+                    )
+                })?;
+            }
+            let resident = fixed_base
+                .checked_add(sim_cap)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow UUID resident overflow".to_string())?;
+            let transient = val_realloc.max(main_realloc).max(aux_realloc);
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+        ColumnExportPlan::Enum {
+            index_bytes,
+            dict_resident_bytes,
+            dict_realloc_extra,
+        } => {
+            let init_main_raw = init_cap
+                .checked_mul(*index_bytes)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow ENUM index capacity overflow".to_string())?;
+            let final_main_raw = eff_rows
+                .checked_mul(*index_bytes)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow ENUM index capacity overflow".to_string())?;
+            let init_main = next_power_of_two_duckdb(init_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow ENUM index capacity overflow".to_string())?;
+            let final_main = next_power_of_two_duckdb(final_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow ENUM index capacity overflow".to_string())?;
+            let main_realloc = if final_main > init_main { init_main } else { 0 };
+            let resident = final_val_cap
+                .checked_add(final_main)
+                .and_then(|v| v.checked_add(*dict_resident_bytes))
+                .and_then(|v| v.checked_add(ARROW_NODE_OVERHEAD_BYTES))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow ENUM resident overflow".to_string())?;
+            let transient = val_realloc.max(main_realloc).max(*dict_realloc_extra);
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+        ColumnExportPlan::List {
+            offset_bytes,
+            is_view,
+            child,
+        } => {
+            let (init_main_raw, final_main_raw) = if *is_view {
+                (
+                    init_cap.checked_mul(*offset_bytes).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Arrow list-view offset overflow".to_string()
+                    })?,
+                    eff_rows.checked_mul(*offset_bytes).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Arrow list-view offset overflow".to_string()
+                    })?,
+                )
+            } else {
+                (
+                    init_cap
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(*offset_bytes))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: Arrow list offset overflow".to_string()
+                        })?,
+                    eff_rows
+                        .checked_add(1)
+                        .and_then(|n| n.checked_mul(*offset_bytes))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: Arrow list offset overflow".to_string()
+                        })?,
+                )
+            };
+            let init_main = next_power_of_two_duckdb(init_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow list main capacity overflow".to_string())?;
+            let final_main = next_power_of_two_duckdb(final_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow list main capacity overflow".to_string())?;
+            let main_realloc = if final_main > init_main { init_main } else { 0 };
+            // `ListView` holds both offsets (`main_buffer`) and sizes (`aux_buffer`) of equal width
+            let list_meta_bytes = if *is_view {
+                final_main.checked_mul(2).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: Arrow list-view metadata overflow".to_string()
+                })?
+            } else {
+                final_main
+            };
+            let parent_res = final_val_cap
+                .checked_add(list_meta_bytes)
+                .and_then(|v| v.checked_add(ARROW_NODE_OVERHEAD_BYTES))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow list parent overflow".to_string())?;
+
+            let child_vec = unsafe { libduckdb_sys::duckdb_list_vector_get_child(vec) };
+            let child_vec_size = unsafe { libduckdb_sys::duckdb_list_vector_get_size(vec) } as usize;
+            let vec_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
+
+            let mut total_child_rows = 0usize;
+            let mut non_empty_spans = 0usize;
+            let mut single_span = (0usize, 0usize);
+            if row_count > 0 {
+                let entries = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
+                    as *const libduckdb_sys::duckdb_list_entry;
+                if entries.is_null() {
+                    return Err("Null list vector data pointer in Arrow pre-export admission".to_string());
+                }
+                selection.for_each_row(|idx| {
+                    if !all_valid_at(parent_validities, vec_validity, idx) {
+                        return Ok(());
+                    }
+                    let e = unsafe { *entries.add(idx) };
+                    let off = usize::try_from(e.offset).map_err(|_| {
+                        "RESOURCE_EXHAUSTED: List offset exceeds usize".to_string()
+                    })?;
+                    let len = usize::try_from(e.length).map_err(|_| {
+                        "RESOURCE_EXHAUSTED: List length exceeds usize".to_string()
+                    })?;
+                    let end = off.checked_add(len).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: List child slice overflow".to_string()
+                    })?;
+                    if end > child_vec_size {
+                        return Err(format!(
+                            "Invalid DuckDB list entry slice [{off}..{end}) > child size {child_vec_size}"
+                        ));
+                    }
+                    total_child_rows = total_child_rows.checked_add(len).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Combined list child count overflow".to_string()
+                    })?;
+                    if *offset_bytes == 4 && total_child_rows > i32::MAX as usize {
+                        return Err(format!(
+                            "RESOURCE_EXHAUSTED: Regular Arrow list offset exceeded 2 GiB limit ({total_child_rows})"
+                        ));
+                    }
+                    if len > 0 {
+                        non_empty_spans += 1;
+                        single_span = (off, len);
+                    }
+                    Ok(())
+                })?;
+            }
+
+            // `ArrowListData::Append`: `vector<sel_t> child_indices` (4 B/elem, power-of-2 growth)
+            let sel_cap = if total_child_rows == 0 {
+                0usize
+            } else {
+                total_child_rows
+                    .checked_next_power_of_two()
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Arrow list child_indices capacity overflow".to_string()
+                    })?
+            };
+            let sel_push_peak = if sel_cap >= 8 {
+                sel_cap.saturating_add(sel_cap / 2)
+            } else {
+                sel_cap
+            };
+            check_export_budget_ceiling(
+                budget,
+                prior_resident,
+                parent_res,
+                val_realloc.max(main_realloc).max(sel_push_peak),
+            )?;
+
+            let child_prior = prior_resident
+                .checked_add(parent_res)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow list resident overflow".to_string())?;
+            let child_est = if non_empty_spans == 0 {
+                estimate_vector_arrow_export(
+                    child_vec,
+                    child,
+                    RowSelection::Range { start: 0, len: 0 },
+                    init_cap,
+                    &[],
+                    child_prior,
+                    budget,
+                )?
+            } else if non_empty_spans == 1 {
+                estimate_vector_arrow_export(
+                    child_vec,
+                    child,
+                    RowSelection::Range {
+                        start: single_span.0,
+                        len: single_span.1,
+                    },
+                    init_cap,
+                    &[],
+                    child_prior,
+                    budget,
+                )?
+            } else {
+                let spans_bytes = non_empty_spans
+                    .checked_mul(std::mem::size_of::<(usize, usize)>())
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: List spans allocation overflow".to_string())?;
+                let _spans_res = budget
+                    .try_reserve(spans_bytes)
+                    .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
+                let mut spans = Vec::with_capacity(non_empty_spans);
+                let entries = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
+                    as *const libduckdb_sys::duckdb_list_entry;
+                selection.for_each_row(|idx| {
+                    if !all_valid_at(parent_validities, vec_validity, idx) {
+                        return Ok(());
+                    }
+                    let e = unsafe { *entries.add(idx) };
+                    if e.length > 0 {
+                        spans.push((e.offset as usize, e.length as usize));
+                    }
+                    Ok(())
+                })?;
+                estimate_vector_arrow_export(
+                    child_vec,
+                    child,
+                    RowSelection::Spans(&spans),
+                    init_cap,
+                    &[],
+                    child_prior,
+                    budget,
+                )?
+            };
+
+            let resident = parent_res
+                .checked_add(child_est.resident)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow list resident overflow".to_string())?;
+            let during_child = sel_cap
+                .checked_add(child_est.transient)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow list transient overflow".to_string())?;
+            let transient = val_realloc
+                .max(main_realloc)
+                .max(sel_push_peak)
+                .max(during_child);
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+        ColumnExportPlan::FixedSizeList { array_size, child } => {
+            let parent_res = final_val_cap.saturating_add(ARROW_NODE_OVERHEAD_BYTES);
+            check_export_budget_ceiling(budget, prior_resident, parent_res, val_realloc)?;
+            let child_vec = unsafe { libduckdb_sys::duckdb_array_vector_get_child(vec) };
+            let child_init_cap = init_cap
+                .checked_mul(*array_size)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: FixedSizeList child capacity overflow".to_string())?;
+            let child_prior = prior_resident
+                .checked_add(parent_res)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: FixedSizeList resident overflow".to_string())?;
+            let child_est = match selection {
+                RowSelection::Range { start, len } => {
+                    let c_start = start.checked_mul(*array_size).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: FixedSizeList start overflow".to_string()
+                    })?;
+                    let c_len = len.checked_mul(*array_size).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: FixedSizeList len overflow".to_string()
+                    })?;
+                    estimate_vector_arrow_export(
+                        child_vec,
+                        child,
+                        RowSelection::Range {
+                            start: c_start,
+                            len: c_len,
+                        },
+                        child_init_cap,
+                        &[],
+                        child_prior,
+                        budget,
+                    )?
+                }
+                RowSelection::Spans(spans) => {
+                    let spans_bytes = spans
+                        .len()
+                        .checked_mul(std::mem::size_of::<(usize, usize)>())
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: FixedSizeList spans overflow".to_string()
+                        })?;
+                    let _spans_res = budget
+                        .try_reserve(spans_bytes)
+                        .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
+                    let mut expanded = Vec::with_capacity(spans.len());
+                    for &(off, len) in spans {
+                        let c_off = off.checked_mul(*array_size).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: FixedSizeList span start overflow".to_string()
+                        })?;
+                        let c_len = len.checked_mul(*array_size).ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: FixedSizeList span len overflow".to_string()
+                        })?;
+                        expanded.push((c_off, c_len));
+                    }
+                    estimate_vector_arrow_export(
+                        child_vec,
+                        child,
+                        RowSelection::Spans(&expanded),
+                        child_init_cap,
+                        &[],
+                        child_prior,
+                        budget,
+                    )?
+                }
+            };
+            let resident = parent_res
+                .checked_add(child_est.resident)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: FixedSizeList resident overflow".to_string())?;
+            let transient = val_realloc.max(child_est.transient);
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+        ColumnExportPlan::Struct { children } => {
+            let mut resident = final_val_cap.saturating_add(ARROW_NODE_OVERHEAD_BYTES);
+            let mut transient = val_realloc;
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            for (idx, child_plan) in children.iter().enumerate() {
+                let cvec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, idx as u64) };
+                let c_prior = prior_resident
+                    .checked_add(resident)
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: Struct resident overflow".to_string())?;
+                let c_est = estimate_vector_arrow_export(
+                    cvec,
+                    child_plan,
+                    selection,
+                    init_cap,
+                    parent_validities,
+                    c_prior,
+                    budget,
+                )?;
+                resident = resident
+                    .checked_add(c_est.resident)
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: Struct resident overflow".to_string())?;
+                transient = transient.max(c_est.transient);
+                check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            }
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+        ColumnExportPlan::Map { key, value } => {
+            let init_main_raw = init_cap
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow map offset overflow".to_string())?;
+            let final_main_raw = eff_rows
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow map offset overflow".to_string())?;
+            let init_main = next_power_of_two_duckdb(init_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow map offset capacity overflow".to_string())?;
+            let final_main = next_power_of_two_duckdb(final_main_raw)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow map offset capacity overflow".to_string())?;
+            let main_realloc = if final_main > init_main { init_main } else { 0 };
+            // Map wrapper + internal struct wrapper (`map_data.hpp:1188`)
+            let parent_res = final_val_cap
+                .checked_add(final_main)
+                .and_then(|v| v.checked_add(ARROW_NODE_OVERHEAD_BYTES * 2))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow map parent overflow".to_string())?;
+
+            let struct_child_vec = unsafe { libduckdb_sys::duckdb_list_vector_get_child(vec) };
+            let child_vec_size = unsafe { libduckdb_sys::duckdb_list_vector_get_size(vec) } as usize;
+            let vec_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
+
+            let mut total_child_rows = 0usize;
+            let mut non_empty_spans = 0usize;
+            let mut single_span = (0usize, 0usize);
+            if row_count > 0 {
+                let entries = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
+                    as *const libduckdb_sys::duckdb_list_entry;
+                if entries.is_null() {
+                    return Err("Null map vector data pointer in Arrow pre-export admission".to_string());
+                }
+                selection.for_each_row(|idx| {
+                    if !all_valid_at(parent_validities, vec_validity, idx) {
+                        return Ok(());
+                    }
+                    let e = unsafe { *entries.add(idx) };
+                    let off = usize::try_from(e.offset).map_err(|_| {
+                        "RESOURCE_EXHAUSTED: Map offset exceeds usize".to_string()
+                    })?;
+                    let len = usize::try_from(e.length).map_err(|_| {
+                        "RESOURCE_EXHAUSTED: Map length exceeds usize".to_string()
+                    })?;
+                    let end = off.checked_add(len).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Map child slice overflow".to_string()
+                    })?;
+                    if end > child_vec_size {
+                        return Err(format!(
+                            "Invalid DuckDB map entry slice [{off}..{end}) > child size {child_vec_size}"
+                        ));
+                    }
+                    total_child_rows = total_child_rows.checked_add(len).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Combined map entry count overflow".to_string()
+                    })?;
+                    if total_child_rows > i32::MAX as usize {
+                        return Err(format!(
+                            "RESOURCE_EXHAUSTED: Arrow map offset exceeded 2 GiB limit ({total_child_rows})"
+                        ));
+                    }
+                    if len > 0 {
+                        non_empty_spans += 1;
+                        single_span = (off, len);
+                    }
+                    Ok(())
+                })?;
+            }
+
+            let sel_cap = if total_child_rows == 0 {
+                0usize
+            } else {
+                total_child_rows
+                    .checked_next_power_of_two()
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: Arrow map child_indices capacity overflow".to_string()
+                    })?
+            };
+            let sel_push_peak = if sel_cap >= 8 {
+                sel_cap.saturating_add(sel_cap / 2)
+            } else {
+                sel_cap
+            };
+            check_export_budget_ceiling(
+                budget,
+                prior_resident,
+                parent_res,
+                val_realloc.max(main_realloc).max(sel_push_peak),
+            )?;
+
+            let key_vec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child_vec, 0) };
+            let val_vec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child_vec, 1) };
+
+            let mut spans_storage: Vec<(usize, usize)> = Vec::new();
+            let _spans_res = if non_empty_spans > 1 {
+                let spans_bytes = non_empty_spans
+                    .checked_mul(std::mem::size_of::<(usize, usize)>())
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: Map spans allocation overflow".to_string())?;
+                let guard = budget
+                    .try_reserve(spans_bytes)
+                    .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
+                spans_storage.reserve_exact(non_empty_spans);
+                let entries = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
+                    as *const libduckdb_sys::duckdb_list_entry;
+                selection.for_each_row(|idx| {
+                    if !all_valid_at(parent_validities, vec_validity, idx) {
+                        return Ok(());
+                    }
+                    let e = unsafe { *entries.add(idx) };
+                    if e.length > 0 {
+                        spans_storage.push((e.offset as usize, e.length as usize));
+                    }
+                    Ok(())
+                })?;
+                Some(guard)
+            } else {
+                None
+            };
+            let child_sel = if non_empty_spans == 0 {
+                RowSelection::Range { start: 0, len: 0 }
+            } else if non_empty_spans == 1 {
+                RowSelection::Range {
+                    start: single_span.0,
+                    len: single_span.1,
+                }
+            } else {
+                RowSelection::Spans(&spans_storage)
+            };
+
+            let key_prior = prior_resident
+                .checked_add(parent_res)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow map resident overflow".to_string())?;
+            let key_est =
+                estimate_vector_arrow_export(key_vec, key, child_sel, init_cap, &[], key_prior, budget)?;
+            let val_prior = key_prior
+                .checked_add(key_est.resident)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow map resident overflow".to_string())?;
+            let val_est = estimate_vector_arrow_export(
+                val_vec,
+                value,
+                child_sel,
+                init_cap,
+                &[],
+                val_prior,
+                budget,
+            )?;
+
+            let resident = parent_res
+                .checked_add(key_est.resident)
+                .and_then(|v| v.checked_add(val_est.resident))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow map resident overflow".to_string())?;
+            let during_children = sel_cap
+                .checked_add(key_est.transient.max(val_est.transient))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow map transient overflow".to_string())?;
+            let transient = val_realloc
+                .max(main_realloc)
+                .max(sel_push_peak)
+                .max(during_children);
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+        ColumnExportPlan::Union { members } => {
+            let init_main = next_power_of_two_duckdb(init_cap)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union tag capacity overflow".to_string())?;
+            let final_main = next_power_of_two_duckdb(eff_rows)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union tag capacity overflow".to_string())?;
+            let main_realloc = if final_main > init_main { init_main } else { 0 };
+            let parent_res = final_val_cap
+                .checked_add(final_main)
+                .and_then(|v| v.checked_add(ARROW_NODE_OVERHEAD_BYTES))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union parent overflow".to_string())?;
+
+            let union_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
+            let mut next_parents = Vec::with_capacity(parent_validities.len() + 1);
+            next_parents.extend_from_slice(parent_validities);
+            if !union_validity.is_null() {
+                next_parents.push(union_validity);
+            }
+
+            let mut member_resident_sum = 0usize;
+            let mut member_transient_max = 0usize;
+            for (idx, member_plan) in members.iter().enumerate() {
+                // `UnionVector::GetMember(vector, idx)` == `StructVector::GetEntries(vector)[idx + 1]`
+                let mvec =
+                    unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, (idx + 1) as u64) };
+                let m_prior = prior_resident
+                    .checked_add(parent_res)
+                    .and_then(|v| v.checked_add(member_resident_sum))
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union resident overflow".to_string())?;
+                let m_est = estimate_vector_arrow_export(
+                    mvec,
+                    member_plan,
+                    selection,
+                    init_cap,
+                    &next_parents,
+                    m_prior,
+                    budget,
+                )?;
+                member_resident_sum = member_resident_sum
+                    .checked_add(m_est.resident)
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union resident overflow".to_string())?;
+                member_transient_max = member_transient_max.max(m_est.transient);
+            }
+            let resident = parent_res
+                .checked_add(member_resident_sum)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union resident overflow".to_string())?;
+            // `union_data.cpp:799-826` materializes temporary `child_vectors` for all members
+            // before appending them into `child_data` -> add `member_resident_sum` as transient!
+            let transient = val_realloc
+                .max(main_realloc)
+                .checked_add(member_resident_sum)
+                .and_then(|v| v.checked_add(member_transient_max))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union transient overflow".to_string())?;
+            check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
+            Ok(VectorExportEstimate {
+                resident,
+                transient,
+            })
+        }
+    }
+}
+
+fn estimate_chunk_arrow_export(
+    chunk: libduckdb_sys::duckdb_data_chunk,
+    row_count: usize,
+    plans: &[ColumnExportPlan],
+    budget: &Arc<MemoryBudget>,
+) -> Result<VectorExportEstimate, String> {
+    let chunk_cols = unsafe { libduckdb_sys::duckdb_data_chunk_get_column_count(chunk) } as usize;
+    if chunk_cols != plans.len() {
+        return Err(format!(
+            "DuckDB chunk column count ({chunk_cols}) does not match schema ({})",
+            plans.len()
+        ));
+    }
+    let selection = RowSelection::Range {
+        start: 0,
+        len: row_count,
+    };
+    let mut resident = ARROW_NODE_OVERHEAD_BYTES;
+    let mut transient = 0usize;
+    for (col_idx, plan) in plans.iter().enumerate() {
+        let vec = unsafe { libduckdb_sys::duckdb_data_chunk_get_vector(chunk, col_idx as u64) };
+        let col_est = estimate_vector_arrow_export(
+            vec,
+            plan,
+            selection,
+            row_count,
+            &[],
+            resident,
+            budget,
+        )?;
+        resident = resident
+            .checked_add(col_est.resident)
+            .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow chunk resident overflow".to_string())?;
+        transient = transient.max(col_est.transient);
+        check_export_budget_ceiling(budget, 0, resident, transient)?;
+    }
+    Ok(VectorExportEstimate {
+        resident,
+        transient,
+    })
+}
+
 /// Streaming Arrow `RecordBatch` iterator backed by a `duckdb_result` from
-/// `duckdb_execute_prepared_streaming`. Propagates mid-stream errors explicitly (P0-05) and
+/// `duckdb_execute_prepared_streaming`. Propagates mid-stream errors explicitly (P0-05),
 /// shares ONE pre-imported `Arc<Schema>` + `DataType::Struct(Fields)` across every yielded batch
-/// via `from_ffi_and_data_type` (zero per-batch field-name copies, closes FA-P1-04 R11 §2!).
+/// via `from_ffi_and_data_type` (closes FA-P1-04 R11 §2), and enforces exact pre-export
+/// `NextPowerOfTwo` `ArrowBuffer` capacity admission BEFORE calling `duckdb_data_chunk_to_arrow`
+/// (closes FA-P1-04 R12 §2!).
 pub struct VerifiedArrowStream {
     arrow_options: ArrowOptionsGuard,
     result: DuckDbResultGuard,
     schema: Arc<Schema>,
     struct_data_type: DataType,
+    export_plans: Vec<ColumnExportPlan>,
+    memory_budget: Option<Arc<MemoryBudget>>,
     shared_schema_res: Option<Arc<MemoryReservation>>,
     exhausted: bool,
 }
@@ -1073,8 +2424,9 @@ impl VerifiedArrowStream {
             logical_types.push(guard);
         }
 
-        let schema = if col_count == 0 {
-            Arc::new(Schema::empty())
+        let budget_limit = memory_budget.map(|b| b.max_bytes());
+        let (schema, export_plans) = if col_count == 0 {
+            (Arc::new(Schema::empty()), Vec::new())
         } else {
             let raw_types: Vec<libduckdb_sys::duckdb_logical_type> =
                 logical_types.iter().map(|g| g.0).collect();
@@ -1085,12 +2437,20 @@ impl VerifiedArrowStream {
                 memory_budget,
             )?;
             // Drop C++ `FFI_ArrowSchema` (releasing DuckDB's 2x `owned_column_names` +
-            // `owned_type_names` immediately!) along with temporary `names`/`logical_types`.
-            // Per-batch imports use `from_ffi_and_data_type` with `struct_data_type` below!
+            // `owned_type_names` immediately!) and `names` right away.
             drop(ffi_schema);
             drop(names);
+            let mut plans = Vec::with_capacity(col_count);
+            for (i, lt_guard) in logical_types.iter().enumerate() {
+                plans.push(ColumnExportPlan::from_duckdb_and_arrow(
+                    lt_guard.0,
+                    schema.field(i).data_type(),
+                    0,
+                    budget_limit,
+                )?);
+            }
             drop(logical_types);
-            schema
+            (schema, plans)
         };
 
         // Only 1x resident Rust `Arc<Schema>` remains alive (shared via `Arc` across the stream
@@ -1107,6 +2467,8 @@ impl VerifiedArrowStream {
             result,
             schema,
             struct_data_type,
+            export_plans,
+            memory_budget: memory_budget.cloned(),
             shared_schema_res,
             exhausted: false,
         })
@@ -1125,39 +2487,83 @@ impl VerifiedArrowStream {
 }
 
 impl Iterator for VerifiedArrowStream {
-    type Item = Result<RecordBatch, String>;
+    type Item = Result<(RecordBatch, Option<MemoryReservation>), String>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.exhausted {
             return None;
         }
-        let mut chunk = unsafe { libduckdb_sys::duckdb_fetch_chunk(self.result.0) };
-        if chunk.is_null() {
+        let chunk_raw = unsafe { libduckdb_sys::duckdb_fetch_chunk(self.result.0) };
+        if chunk_raw.is_null() {
             self.exhausted = true;
             if let Some(err) = result_error_string(&mut self.result.0) {
                 return Some(Err(err));
             }
             return None;
         }
-        let size = unsafe { libduckdb_sys::duckdb_data_chunk_get_size(chunk) };
+        let chunk_guard = DataChunkGuard(chunk_raw);
+        let size = unsafe { libduckdb_sys::duckdb_data_chunk_get_size(chunk_guard.0) } as usize;
         if size == 0 {
-            unsafe { libduckdb_sys::duckdb_destroy_data_chunk(&mut chunk) };
+            drop(chunk_guard);
             self.exhausted = true;
             if let Some(err) = result_error_string(&mut self.result.0) {
                 return Some(Err(err));
             }
             return None;
+        }
+
+        // FA-P1-04 (R12 §2): Pre-export capacity admission STRICTLY BEFORE calling
+        // `duckdb_data_chunk_to_arrow` (exact DuckDB `NextPowerOfTwo` native ArrowBuffer
+        // capacity + transient realloc/selection peak). Oversized chunks fail closed with
+        // `RESOURCE_EXHAUSTED` before a single output byte is allocated or copied!
+        let mut pre_export_est: Option<VectorExportEstimate> = None;
+        let mut batch_res: Option<MemoryReservation> = None;
+        if let Some(ref budget) = self.memory_budget {
+            let est = match estimate_chunk_arrow_export(
+                chunk_guard.0,
+                size,
+                &self.export_plans,
+                budget,
+            ) {
+                Ok(e) => e,
+                Err(err) => {
+                    self.exhausted = true;
+                    return Some(Err(err));
+                }
+            };
+            let peak_bytes = match est.resident.checked_add(est.transient) {
+                Some(v) => v.max(64),
+                None => {
+                    self.exhausted = true;
+                    return Some(Err(
+                        "RESOURCE_EXHAUSTED: Arrow chunk export peak reservation overflow"
+                            .to_string(),
+                    ));
+                }
+            };
+            match budget.try_reserve(peak_bytes) {
+                Ok(r) => {
+                    batch_res = Some(r);
+                    pre_export_est = Some(est);
+                }
+                Err(msg) => {
+                    self.exhausted = true;
+                    return Some(Err(format!("RESOURCE_EXHAUSTED: {msg}")));
+                }
+            }
+            #[cfg(test)]
+            budget.record_arrow_chunk_export();
         }
 
         let mut ffi_array = FFI_ArrowArray::empty();
         let mut error_data = unsafe {
             libduckdb_sys::duckdb_data_chunk_to_arrow(
                 self.arrow_options.0,
-                chunk,
+                chunk_guard.0,
                 &mut ffi_array as *mut FFI_ArrowArray as *mut libduckdb_sys::ArrowArray,
             )
         };
-        unsafe { libduckdb_sys::duckdb_destroy_data_chunk(&mut chunk) };
+        drop(chunk_guard);
 
         if let Err(err) = check_error_data(&mut error_data, "duckdb_data_chunk_to_arrow failed") {
             self.exhausted = true;
@@ -1177,14 +2583,34 @@ impl Iterator for VerifiedArrowStream {
             };
         let struct_array = StructArray::from(array_data);
         let (_, columns, _) = struct_array.into_parts();
-        let options = RecordBatchOptions::new().with_row_count(Some(size as usize));
-        match RecordBatch::try_new_with_options(Arc::clone(&self.schema), columns, &options) {
-            Ok(batch) => Some(Ok(batch)),
+        let options = RecordBatchOptions::new().with_row_count(Some(size));
+        let batch = match RecordBatch::try_new_with_options(Arc::clone(&self.schema), columns, &options) {
+            Ok(b) => b,
             Err(e) => {
                 self.exhausted = true;
-                Some(Err(format!("Failed to construct DuckDB RecordBatch: {e}")))
+                return Some(Err(format!("Failed to construct DuckDB RecordBatch: {e}")));
+            }
+        };
+
+        // Release transient `realloc`/selection export slack while keeping the FULL resident native
+        // `ArrowBuffer` capacity (`NextPowerOfTwo`, never underestimated by Arrow's logical len!)
+        // plus shared `Arc<Schema>` reservation attached seamlessly to this batch!
+        if let (Some(ref mut res), Some(est)) = (batch_res.as_mut(), pre_export_est) {
+            let final_resident = est.resident.max(batch.get_array_memory_size()).max(64);
+            if final_resident > res.bytes() {
+                if let Err(msg) = res.reserve_more(final_resident - res.bytes()) {
+                    self.exhausted = true;
+                    return Some(Err(format!("RESOURCE_EXHAUSTED: {msg}")));
+                }
+            } else {
+                res.shrink_to(final_resident);
+            }
+            if let Some(ref s) = self.shared_schema_res {
+                res.attach_shared(Arc::clone(s));
             }
         }
+
+        Some(Ok((batch, batch_res)))
     }
 }
 
@@ -2719,7 +4145,7 @@ fn query_optional_scalar_i64_raw(
     }
     let stream = VerifiedArrowStream::from_result(raw, res_guard, None)?;
     for batch_res in stream {
-        let batch = batch_res?;
+        let (batch, _) = batch_res?;
         if batch.num_rows() > 0 && batch.num_columns() > 0 {
             let col = batch.column(0);
             if col.is_null(0) {
@@ -2773,7 +4199,7 @@ fn query_i64_pair_raw(
     }
     let stream = VerifiedArrowStream::from_result(raw, res_guard, None)?;
     for batch_res in stream {
-        let batch = batch_res?;
+        let (batch, _) = batch_res?;
         if batch.num_rows() > 0 && batch.num_columns() >= 2 {
             let read_col = |idx: usize| -> Result<i64, String> {
                 let col = batch.column(idx);
@@ -2833,7 +4259,7 @@ fn query_string_rows_raw(
     let stream = VerifiedArrowStream::from_result(raw, res_guard, None)?;
     let mut out = Vec::new();
     for batch_res in stream {
-        let batch = batch_res?;
+        let (batch, _) = batch_res?;
         for row_idx in 0..batch.num_rows() {
             let mut row = Vec::with_capacity(batch.num_columns());
             for col_idx in 0..batch.num_columns() {

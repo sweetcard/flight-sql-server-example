@@ -716,6 +716,31 @@ mod tests {
     }
 
     #[test]
+    fn wave1_replay_registers_installed_case_and_exact_definition() {
+        let engine = Engine::open(EngineConfig::default()).unwrap();
+        let conn = engine.open_dedicated_connection().unwrap();
+        let state = CatalogState::new();
+        let record = ViewRecord {
+            view_name: "FaLiveCase".into(),
+            view_sql: "CREATE VIEW falivecase AS SELECT 2 AS v".into(),
+            view_comment: None,
+            column_comments: BTreeMap::new(),
+            depends_on: vec![],
+            deleted: false,
+            revision: 1,
+        };
+        let report = reconcile_records(&conn, &[record], &state);
+        assert_eq!((report.applied_views, report.broken_views), (1, 0));
+        let installed = || conn.query_row(
+            "SELECT sql FROM duckdb_views() WHERE view_name='falivecase'", [],
+            |r| r.get::<_, String>(0),
+        ).unwrap();
+        assert!(state.managed_views.matches("memory", "FaLiveCase", &installed()));
+        conn.execute_batch("CREATE OR REPLACE VIEW falivecase AS SELECT 3 AS v").unwrap();
+        assert!(!state.managed_views.matches("memory", "falivecase", &installed()));
+    }
+
+    #[test]
     fn test_fa_p1_10_reconciler_no_mixed_case_stale_regression() {
         let engine = Engine::open(EngineConfig::default()).unwrap();
         let conn = engine.open_dedicated_connection().unwrap();

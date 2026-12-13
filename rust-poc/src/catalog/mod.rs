@@ -251,11 +251,14 @@ impl ManagedViews {
     pub fn refresh(&self, conn: &duckdb::Connection, name: &str) -> Result<(), String> {
         use sha2::{Digest, Sha256};
         self.revoke(name);
+        // Store display names may keep the original case after CREATE OR REPLACE.
+        // DuckDB identifiers fold ASCII only. SQL lower() would merge Unicode names.
         let (db, sql): (String, String) = conn.query_row(
             "SELECT database_name, sql FROM duckdb_views()
              WHERE database_name=current_database() AND schema_name='main'
-               AND NOT internal AND NOT temporary AND view_name=?",
-            [name], |r| Ok((r.get(0)?, r.get(1)?))
+               AND NOT internal AND NOT temporary
+               AND translate(view_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')=?",
+            [canonical_view_key(name)], |r| Ok((r.get(0)?, r.get(1)?))
         ).map_err(|_| "Cannot verify installed main view definition".to_string())?;
         self.0.insert(canonical_view_key(name), (db, Sha256::digest(sql.as_bytes()).into()));
         Ok(())

@@ -44,6 +44,8 @@ fn main() {
 #include "duckdb/common/arrow/appender/append_data.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
+#include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/common/identifier.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/coordinate_system_catalog_entry.hpp"
 
@@ -152,7 +154,8 @@ struct FlightYyjsonStrPoolSim {
 // ArrowSchemaMetadata::AddOption/SerializeMetadata + Rust Schema::try_from(&ffi_schema).
 static bool flight_bound_projjson_schema_meta(const char *data, uint64_t len,
                                               uint64_t converted_copy_bytes,
-                                              uint64_t *out_peak, uint64_t *out_resident) {
+                                              uint64_t *out_peak, uint64_t *out_resident,
+                                              uint64_t *out_str_pool_alloc = nullptr) {
     bool in_str = false;
     bool in_num = false;
     uint64_t cur_str_len = 0;
@@ -410,6 +413,9 @@ static bool flight_bound_projjson_schema_meta(const char *data, uint64_t len,
     }
     *out_peak = peak;
     *out_resident = resident;
+    if (out_str_pool_alloc) {
+        *out_str_pool_alloc = pool_sim.total_alloc;
+    }
     return true;
 }
 
@@ -784,6 +790,67 @@ extern "C" duckdb_error_data flight_duckdb_to_arrow_schema(duckdb_arrow_options 
         return err;
     }
     return duckdb_to_arrow_schema(arrow_options, types, names, column_count, out_schema);
+}
+
+// Zero-copy view into `PreparedStatement::GetNames()[col_idx].GetIdentifierName()` so prepared
+// schema introspection can inspect exact byte length and enforce `MemoryBudget` admission BEFORE
+// allocating ANY `strdup` / `CString` column-name copy (closes FA-P1-04 R21 §2).
+// Returns 0 on success; fails closed (-1) on null pointers, invalid/errored statement, or OOB index.
+extern "C" int32_t flight_duckdb_prepared_column_name_view(
+    duckdb_prepared_statement prepared_statement, idx_t col_idx, const char **out_data,
+    uint64_t *out_len) {
+    if (!prepared_statement || !out_data || !out_len) {
+        return -1;
+    }
+    *out_data = nullptr;
+    *out_len = 0;
+    try {
+        auto *wrapper =
+            reinterpret_cast<duckdb::PreparedStatementWrapper *>(prepared_statement);
+        if (!wrapper || !wrapper->statement || wrapper->statement->HasError()) {
+            return -1;
+        }
+        const auto &names = wrapper->statement->GetNames();
+        if (col_idx >= names.size()) {
+            return -1;
+        }
+        const auto &name = names[col_idx].GetIdentifierName();
+        *out_data = name.data();
+        *out_len = static_cast<uint64_t>(name.size());
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+// Direct raw-byte entry point into the exact production `flight_bound_projjson_schema_meta`
+// scanner so unit tests can directly cover RFC 8259 short/Unicode/surrogate escape decoding and
+// malformed rejection branches without DuckDB pre-normalizing `\uXXXX` escapes (closes R21-P2-01).
+extern "C" int32_t flight_duckdb_test_bound_projjson_raw(const char *data, uint64_t len,
+                                                         uint64_t *out_str_pool_alloc,
+                                                         uint64_t *out_export_peak,
+                                                         uint64_t *out_resident_bound) {
+    if ((!data && len > 0ULL) || !out_str_pool_alloc || !out_export_peak ||
+        !out_resident_bound) {
+        return -1;
+    }
+    *out_str_pool_alloc = 0;
+    *out_export_peak = 0;
+    *out_resident_bound = 0;
+    try {
+        uint64_t conv_copy = static_cast<uint64_t>(sizeof(duckdb::CoordinateReferenceSystem));
+        if (!flight_checked_add(conv_copy, len, &conv_copy) ||
+            !flight_checked_add(conv_copy, 64ULL, &conv_copy)) {
+            return -1;
+        }
+        return flight_bound_projjson_schema_meta(data ? data : "", len, conv_copy,
+                                                 out_export_peak, out_resident_bound,
+                                                 out_str_pool_alloc)
+                   ? 0
+                   : -1;
+    } catch (...) {
+        return -1;
+    }
 }
 "#;
 

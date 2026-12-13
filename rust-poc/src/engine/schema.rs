@@ -56,6 +56,26 @@ extern "C" {
         column_count: libduckdb_sys::idx_t,
         out_schema: *mut libduckdb_sys::ArrowSchema,
     ) -> libduckdb_sys::duckdb_error_data;
+
+    /// Zero-copy view into `PreparedStatement::GetNames()[col_idx].GetIdentifierName()` so
+    /// prepared schema introspection enforces `MemoryBudget` admission BEFORE copying column names.
+    fn flight_duckdb_prepared_column_name_view(
+        prepared_statement: libduckdb_sys::duckdb_prepared_statement,
+        col_idx: libduckdb_sys::idx_t,
+        out_data: *mut *const c_char,
+        out_len: *mut u64,
+    ) -> i32;
+
+    /// Direct test entry point into the production `flight_bound_projjson_schema_meta` scanner
+    /// so unit tests exercise RFC 8259 escape decoding directly on raw pre-normalized JSON bytes.
+    #[cfg(test)]
+    pub(crate) fn flight_duckdb_test_bound_projjson_raw(
+        data: *const c_char,
+        len: u64,
+        out_str_pool_alloc: *mut u64,
+        out_export_peak: *mut u64,
+        out_resident_bound: *mut u64,
+    ) -> i32;
 }
 
 /// Result of zero-side-effect C API statement introspection, coupled to its resident
@@ -335,6 +355,146 @@ pub(crate) fn reserve_duckdb_column_pre_export(
     name_base
         .checked_add(nested_b)
         .ok_or_else(|| "RESOURCE_EXHAUSTED: Column schema byte count overflow".to_string())
+}
+
+/// Zero-alloc exact byte length of `String::from_utf8_lossy(raw_bytes)`.
+fn utf8_lossy_byte_len(raw_bytes: &[u8]) -> Result<usize, String> {
+    let mut total = 0usize;
+    for chunk in raw_bytes.utf8_chunks() {
+        total = total
+            .checked_add(chunk.valid().len())
+            .ok_or_else(|| "RESOURCE_EXHAUSTED: Column schema byte count overflow".to_string())?;
+        if !chunk.invalid().is_empty() {
+            total = total.checked_add(3).ok_or_else(|| {
+                "RESOURCE_EXHAUSTED: Column schema byte count overflow".to_string()
+            })?;
+        }
+    }
+    Ok(total)
+}
+
+/// Zero-alloc decimal byte length of fallback column name `col{col_idx}`.
+fn fallback_col_name_len(col_idx: usize) -> usize {
+    let digits = col_idx
+        .checked_ilog10()
+        .map(|d| d as usize + 1)
+        .unwrap_or(1);
+    3 + digits
+}
+
+/// Enforce `MemoryBudget` admission on a borrowed (zero-copy) column name + `duckdb_logical_type`
+/// BEFORE allocating ANY Rust `CString`/`String` copy, reject unsupported `VARIANT` columns, and
+/// allocate the single post-admission `CString` for `flight_duckdb_to_arrow_schema`
+/// (closes FA-P1-04 R21 §2 across all prepared and executed schema extraction paths).
+pub(crate) fn admit_and_copy_borrowed_column_name(
+    raw_bytes: Option<&[u8]>,
+    col_idx: usize,
+    lt: libduckdb_sys::duckdb_logical_type,
+    arrow_opts: libduckdb_sys::duckdb_arrow_options,
+    export_res: Option<&mut MemoryReservation>,
+    #[cfg_attr(not(test), allow(unused_variables))] memory_budget: Option<&Arc<MemoryBudget>>,
+) -> Result<CString, String> {
+    // Mirror DuckDB's C-string `.c_str()` boundary without allocating: stop at first NUL if any.
+    let c_prefix = raw_bytes.map(|bytes| match bytes.iter().position(|&b| b == 0) {
+        Some(pos) => &bytes[..pos],
+        None => bytes,
+    });
+
+    let effective_len = match c_prefix {
+        Some(bytes) => utf8_lossy_byte_len(bytes)?,
+        None => fallback_col_name_len(col_idx).max(16),
+    };
+
+    if let Some(res) = export_res {
+        let _ = reserve_duckdb_column_pre_export(res, effective_len, lt, arrow_opts)?;
+    }
+
+    let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(lt) };
+    if type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_VARIANT {
+        let name_display = match c_prefix {
+            Some(bytes) => String::from_utf8_lossy(bytes),
+            None => std::borrow::Cow::Owned(format!("col{col_idx}")),
+        };
+        return Err(format!(
+            "VARIANT column '{name_display}' is not supported over Arrow Flight SQL; use CAST(\"{name_display}\" AS JSON) or CAST(\"{name_display}\" AS VARCHAR)"
+        ));
+    }
+
+    match c_prefix {
+        Some(bytes) => {
+            #[cfg(test)]
+            if let Some(budget) = memory_budget {
+                budget.record_schema_col_name_copy((effective_len.saturating_add(1)) as u64);
+            }
+            match std::str::from_utf8(bytes) {
+                Ok(_) => CString::new(bytes)
+                    .map_err(|_| format!("Interior NUL in column name at index {col_idx}")),
+                Err(_) => {
+                    let lossy = String::from_utf8_lossy(bytes).into_owned();
+                    CString::new(lossy)
+                        .map_err(|_| format!("Interior NUL in column name at index {col_idx}"))
+                }
+            }
+        }
+        None => {
+            let fallback = format!("col{col_idx}");
+            #[cfg(test)]
+            if let Some(budget) = memory_budget {
+                budget.record_schema_col_name_copy((fallback.len().saturating_add(1)) as u64);
+            }
+            CString::new(fallback)
+                .map_err(|_| format!("Interior NUL in fallback column name at index {col_idx}"))
+        }
+    }
+}
+
+/// Zero-copy inspect prepared statement column name via `flight_duckdb_prepared_column_name_view`,
+/// admit its exact byte footprint + logical type against `MemoryBudget` BEFORE any allocation or
+/// copy (eliminating `duckdb_prepared_statement_column_name` / `strdup`), and return the single
+/// post-admission `CString` (closes FA-P1-04 R21 §2).
+pub(crate) fn admit_and_copy_prepared_column_name(
+    prepared_ptr: libduckdb_sys::duckdb_prepared_statement,
+    col_idx: usize,
+    lt: libduckdb_sys::duckdb_logical_type,
+    arrow_opts: libduckdb_sys::duckdb_arrow_options,
+    export_res: &mut MemoryReservation,
+    memory_budget: &Arc<MemoryBudget>,
+) -> Result<CString, String> {
+    let mut raw_ptr: *const c_char = ptr::null();
+    let mut raw_len_u64: u64 = 0;
+    let rc = unsafe {
+        flight_duckdb_prepared_column_name_view(
+            prepared_ptr,
+            col_idx as libduckdb_sys::idx_t,
+            &mut raw_ptr,
+            &mut raw_len_u64,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "Failed to inspect prepared column name at index {col_idx}"
+        ));
+    }
+    let raw_len = usize::try_from(raw_len_u64)
+        .map_err(|_| "RESOURCE_EXHAUSTED: Prepared column name length overflow".to_string())?;
+    let raw_bytes: &[u8] = if raw_len == 0 {
+        &[]
+    } else {
+        if raw_ptr.is_null() {
+            return Err(format!(
+                "Null prepared column name pointer for non-empty column index {col_idx}"
+            ));
+        }
+        unsafe { std::slice::from_raw_parts(raw_ptr as *const u8, raw_len) }
+    };
+    admit_and_copy_borrowed_column_name(
+        Some(raw_bytes),
+        col_idx,
+        lt,
+        arrow_opts,
+        Some(export_res),
+        Some(memory_budget),
+    )
 }
 
 /// Compute the exact post-import resident byte footprint of an imported Arrow `Schema`, including
@@ -640,41 +800,15 @@ pub fn introspect_prepared_schemas(
                     return Err(format!("Null logical type for column index {i}"));
                 }
                 let guard = LogicalTypeGuard(lt);
-                let name_ptr = unsafe {
-                    libduckdb_sys::duckdb_prepared_statement_column_name(prepared_ptr, i as u64)
-                };
-                let name_len = if name_ptr.is_null() {
-                    16
-                } else {
-                    unsafe { CStr::from_ptr(name_ptr).to_bytes().len() }
-                };
-                // Admit simultaneous C++/yyjson/FFI/Rust footprint BEFORE copying `name_ptr` or
-                // calling `duckdb_to_arrow_schema`; frees `name_ptr` cleanly on rejection!
-                if let Err(e) = reserve_duckdb_column_pre_export(
-                    &mut export_res,
-                    name_len,
+                let c_name = admit_and_copy_prepared_column_name(
+                    prepared_ptr,
+                    i,
                     guard.0,
                     arrow_opts_ptr,
-                ) {
-                    if !name_ptr.is_null() {
-                        unsafe { libduckdb_sys::duckdb_free(name_ptr as *mut std::ffi::c_void) };
-                    }
-                    return Err(e);
-                }
-                let name_str = if name_ptr.is_null() {
-                    format!("col{i}")
-                } else {
-                    let s = unsafe { CStr::from_ptr(name_ptr).to_string_lossy().into_owned() };
-                    unsafe { libduckdb_sys::duckdb_free(name_ptr as *mut std::ffi::c_void) };
-                    s
-                };
-                let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(guard.0) };
-                if type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_VARIANT {
-                    return Err(format!(
-                        "VARIANT column '{name_str}' is not supported over Arrow Flight SQL; use CAST(\"{name_str}\" AS JSON) or CAST(\"{name_str}\" AS VARCHAR)"
-                    ));
-                }
-                names.push(CString::new(name_str).unwrap_or_else(|_| CString::new(format!("col{i}")).unwrap()));
+                    &mut export_res,
+                    memory_budget,
+                )?;
+                names.push(c_name);
                 logical_types.push(guard);
             }
 

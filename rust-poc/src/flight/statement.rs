@@ -10571,4 +10571,615 @@ mod tests {
             }
         }
     }
+
+    /// R22 FA-P1-04 + R21-P2-01 regression:
+    /// 1. Prepared & executed top-level column names are inspected ZERO-COPY via
+    ///    `flight_duckdb_prepared_column_name_view` (`PreparedStatement::GetNames()`) and admitted
+    ///    against `MemoryBudget` BEFORE ANY `CString`/`strdup` copy occurs:
+    ///    - Exact Codex R21 §2.2 SQL (`SELECT 1 AS "<2,097,152 'z's>"`) under 1 MiB rejects BEFORE
+    ///      copy across `introspect_prepared_schemas`, `VerifiedPreparedStmt::introspect_schemas`,
+    ///      `GetFlightInfo` (admin Pooled & readonly viewer), and view-swapped pooled `DoGet`,
+    ///      with `schema_col_name_copy_calls == 0` (or `+0`), `copied_bytes == 0`,
+    ///      `arrow_schema_export_calls == 0` (or `+0`), `arrow_chunk_export_calls == 0`, and
+    ///      `used_bytes == 0`.
+    ///    - Exact Codex R21 §2.2 tight-headroom fixture (`135,000 B` name with `960 KiB` held in
+    ///      1 MiB budget, leaving `65,536 B`) rejects `requested=675325` BEFORE copy on BOTH
+    ///      `introspect_prepared_schemas` and `VerifiedPreparedStmt::introspect_schemas`, keeping
+    ///      `schema_col_name_copy_calls == 0` and returning `used_bytes` to exact `983_040`.
+    ///    - Raised budget (`16 MiB`) direct introspection on both paths passes with exact verbatim
+    ///      2,097,152-byte field name, `schema_col_name_copy_calls == 1`,
+    ///      `schema_col_name_copied_bytes == 2_097_153`, and full refund to `0`.
+    ///    - Short 135,000-byte name under 1 MiB idle passes end-to-end `GetFlightInfo -> DoGet`
+    ///      for both admin and readonly viewer with exact column name fidelity.
+    /// 2. Direct raw-byte coverage of `flight_bound_projjson_schema_meta` via
+    ///    `flight_duckdb_test_bound_projjson_raw` (un-normalized by DuckDB):
+    ///    - All 8 RFC 8259 short escapes (`\" \\ \/ \b \f \n \r \t`), 1/2/3-byte BMP boundaries
+    ///      (`\u007F`/`\u0080`, `\u07FF`/`\u0800`, `\uFFFF`, mixed-case hex), 4-byte surrogate
+    ///      pairs (`\uD83D\uDE00`, `\uD800\uDC00`, `\uDBFF\uDFFF`) pinned to the exact 256 -> 768 B
+    ///      `yyjson_str_pool` chunk boundary (`215` vs `216` decoded bytes).
+    ///    - All malformed/truncated/lone-surrogate/bad-hex/bad-escape/raw-control/unclosed inputs
+    ///      and null-ptr non-zero-len fail closed (`-1`).
+    ///    - End-to-end live DuckDB `\u0001` PROJJSON (which DuckDB keeps escaped after
+    ///      `TryIdentify` normalization) preserves verbatim `"\u{0001}".repeat(255)` across all
+    ///      130 array elements and hits the exact `+131,072 B` jump between `65,515` and `65,516`!
+    #[tokio::test]
+    async fn test_r22_fa_p1_04_prepared_col_name_pre_admission_and_projjson_escape_decoder() {
+        use std::os::raw::c_char;
+
+        use arrow::array::{Array, Int32Array};
+        use arrow_flight::utils::flight_data_to_batches;
+        use futures::StreamExt;
+        use prost::Message;
+
+        use crate::engine::classify::classify_sql;
+        use crate::engine::readonly_exec::prepare_and_verify_readonly;
+        use crate::engine::schema::{
+            flight_duckdb_test_bound_projjson_raw, introspect_prepared_schemas,
+        };
+        use crate::engine::spool::MemoryBudget;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+
+        let long_col_name = "z".repeat(2_097_152);
+        let sql_2m_col = format!("SELECT 1 AS \"{long_col_name}\"");
+        let col_135k = "z".repeat(135_000);
+        let sql_135k_col = format!("SELECT 1 AS \"{col_135k}\"");
+
+        // --- Part 1A: Exact Codex R21 §2.2 2 MiB column name rejected BEFORE copy under 1 MiB ---
+        {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 1_048_576;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let admin_auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+            let viewer_auth = AuthResult {
+                username: "viewer".into(),
+                role: "readonly".into(),
+            };
+
+            // (1a) Direct `introspect_prepared_schemas`
+            {
+                let raw = engine.open_raw_connection().unwrap();
+                let cls = classify_sql(&sql_2m_col);
+                let direct_budget = Arc::new(MemoryBudget::new(1_048_576));
+                let err = introspect_prepared_schemas(&raw, &sql_2m_col, &cls, false, &direct_budget)
+                    .err()
+                    .expect("R21 §2.2 2 MiB column name must reject in introspect_prepared_schemas");
+                assert!(
+                    err.contains("RESOURCE_EXHAUSTED") && err.contains("requested=10486085"),
+                    "unexpected direct err: {err}"
+                );
+                assert_eq!(direct_budget.schema_col_name_copy_calls(), 0);
+                assert_eq!(direct_budget.schema_col_name_copied_bytes(), 0);
+                assert_eq!(direct_budget.arrow_schema_export_calls(), 0);
+                assert_eq!(direct_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(direct_budget.used_bytes(), 0);
+            }
+
+            // (1b) Direct `VerifiedPreparedStmt::introspect_schemas` (readonly verified path)
+            {
+                let raw = engine.open_raw_connection().unwrap();
+                let cls = classify_sql(&sql_2m_col);
+                let prep_budget = Arc::new(MemoryBudget::new(16 * 1024 * 1024));
+                let verified =
+                    prepare_and_verify_readonly(&raw, &sql_2m_col, &cls, None, &prep_budget)
+                        .expect("prepare_and_verify_readonly with 16 MiB AST budget");
+                let introspect_budget = Arc::new(MemoryBudget::new(1_048_576));
+                let err = verified
+                    .introspect_schemas(&introspect_budget)
+                    .err()
+                    .expect("R21 §2.2 2 MiB column name must reject in VerifiedPreparedStmt::introspect_schemas");
+                assert!(
+                    err.contains("RESOURCE_EXHAUSTED") && err.contains("requested=10486085"),
+                    "unexpected RO verified err: {err}"
+                );
+                assert_eq!(introspect_budget.schema_col_name_copy_calls(), 0);
+                assert_eq!(introspect_budget.schema_col_name_copied_bytes(), 0);
+                assert_eq!(introspect_budget.arrow_schema_export_calls(), 0);
+                assert_eq!(introspect_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(introspect_budget.used_bytes(), 0);
+                drop(verified);
+                assert_eq!(prep_budget.used_bytes(), 0);
+            }
+
+            // (1c) Full Flight `GetFlightInfo` (admin Pooled)
+            {
+                let mut fi_req = Request::new(FlightDescriptor::default());
+                fi_req.extensions_mut().insert(admin_auth.clone());
+                let st = get_flight_info_statement(
+                    &executor,
+                    &txns,
+                    &write_execs,
+                    &signer,
+                    CommandStatementQuery {
+                        query: sql_2m_col.clone(),
+                        transaction_id: None,
+                    },
+                    fi_req,
+                )
+                .await
+                .err()
+                .expect("R21 §2.2 admin GetFlightInfo must reject under 1 MiB");
+                assert_eq!(st.code(), tonic::Code::ResourceExhausted);
+                assert!(
+                    st.message().contains("requested=10486085"),
+                    "unexpected admin GetFlightInfo msg: {}",
+                    st.message()
+                );
+                assert_eq!(engine.memory_budget.schema_col_name_copy_calls(), 0);
+                assert_eq!(engine.memory_budget.schema_col_name_copied_bytes(), 0);
+                assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 0);
+                assert_eq!(engine.memory_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(engine.memory_budget.used_bytes(), 0);
+            }
+
+            // (1d) Full Flight `GetFlightInfo` (readonly viewer)
+            {
+                let mut fi_req = Request::new(FlightDescriptor::default());
+                fi_req.extensions_mut().insert(viewer_auth);
+                let st = get_flight_info_statement(
+                    &executor,
+                    &txns,
+                    &write_execs,
+                    &signer,
+                    CommandStatementQuery {
+                        query: sql_2m_col.clone(),
+                        transaction_id: None,
+                    },
+                    fi_req,
+                )
+                .await
+                .err()
+                .expect("R21 §2.2 readonly GetFlightInfo must reject under 1 MiB");
+                assert_eq!(st.code(), tonic::Code::ResourceExhausted);
+                assert_eq!(engine.memory_budget.schema_col_name_copy_calls(), 0);
+                assert_eq!(engine.memory_budget.schema_col_name_copied_bytes(), 0);
+                assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 0);
+                assert_eq!(engine.memory_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(engine.memory_budget.used_bytes(), 0);
+            }
+
+            // (1e) View-swapped pooled `DoGet` (`DuckDbArrowResultStream::new`) rejects BEFORE copy
+            {
+                {
+                    let conn = engine.open_dedicated_connection().unwrap();
+                    conn.execute_batch("CREATE VIEW v_r22_col_swap AS SELECT 1 AS g")
+                        .unwrap();
+                }
+                let mut fi_req = Request::new(FlightDescriptor::default());
+                fi_req.extensions_mut().insert(admin_auth.clone());
+                let fi = get_flight_info_statement(
+                    &executor,
+                    &txns,
+                    &write_execs,
+                    &signer,
+                    CommandStatementQuery {
+                        query: "SELECT * FROM v_r22_col_swap".into(),
+                        transaction_id: None,
+                    },
+                    fi_req,
+                )
+                .await
+                .unwrap()
+                .into_inner();
+                assert_eq!(engine.memory_budget.schema_col_name_copy_calls(), 1);
+                assert_eq!(engine.memory_budget.schema_col_name_copied_bytes(), 2);
+                assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 1);
+                {
+                    let conn = engine.open_dedicated_connection().unwrap();
+                    conn.execute_batch(&format!(
+                        "CREATE OR REPLACE VIEW v_r22_col_swap AS {sql_2m_col}"
+                    ))
+                    .unwrap();
+                }
+                let any = arrow_flight::sql::Any::decode(
+                    fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+                )
+                .unwrap();
+                let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+                let mut dg_req = Request::new(Ticket::default());
+                dg_req.extensions_mut().insert(admin_auth);
+                let st = do_get_statement(
+                    &executor,
+                    &txns,
+                    &write_execs,
+                    &signer,
+                    stmt_ticket,
+                    dg_req,
+                )
+                .await
+                .err()
+                .expect("R21 §2.2 view-swapped pooled DoGet must reject before column name copy");
+                assert_eq!(st.code(), tonic::Code::ResourceExhausted);
+                assert!(
+                    st.message().contains("Global execution memory budget exceeded"),
+                    "unexpected DoGet swap msg: {}",
+                    st.message()
+                );
+                assert_eq!(engine.memory_budget.schema_col_name_copy_calls(), 1);
+                assert_eq!(engine.memory_budget.schema_col_name_copied_bytes(), 2);
+                assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 1);
+                assert_eq!(engine.memory_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(engine.memory_budget.used_bytes(), 0);
+            }
+
+            // (1f) Direct `VerifiedArrowStream::from_result` (`bind_and_execute_streaming_checked`)
+            //      on 2 MiB column name rejects `requested=10486085` BEFORE copying column name!
+            {
+                let raw = engine.open_raw_connection().unwrap();
+                let cls = classify_sql(&sql_2m_col);
+                let prep_budget = Arc::new(MemoryBudget::new(16 * 1024 * 1024));
+                let verified =
+                    prepare_and_verify_readonly(&raw, &sql_2m_col, &cls, None, &prep_budget)
+                        .unwrap();
+                let stream_budget = Arc::new(MemoryBudget::new(1_048_576));
+                let err = verified
+                    .bind_and_execute_streaming_checked(&[], Some(&stream_budget), || Ok(()))
+                    .err()
+                    .expect("R21 §2.2 executed stream must reject before column name copy");
+                assert!(
+                    err.contains("RESOURCE_EXHAUSTED") && err.contains("requested=10486085"),
+                    "unexpected stream err: {err}"
+                );
+                assert_eq!(stream_budget.schema_col_name_copy_calls(), 0);
+                assert_eq!(stream_budget.schema_col_name_copied_bytes(), 0);
+                assert_eq!(stream_budget.arrow_schema_export_calls(), 0);
+                assert_eq!(stream_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(stream_budget.used_bytes(), 0);
+                drop(verified);
+                assert_eq!(prep_budget.used_bytes(), 0);
+            }
+        }
+
+        // --- Part 1B: Tight-headroom 135,000 B fixture (960 KiB pre-reserved in 1 MiB budget) ---
+        {
+            let engine = Engine::open(EngineConfig::default()).unwrap();
+            let raw = engine.open_raw_connection().unwrap();
+            let cls = classify_sql(&sql_135k_col);
+
+            // (2a) Direct `introspect_prepared_schemas`
+            {
+                let budget = Arc::new(MemoryBudget::new(1_048_576));
+                let held = budget.try_reserve(960 * 1024).unwrap();
+                assert_eq!(budget.used_bytes(), 983_040);
+                let err = introspect_prepared_schemas(&raw, &sql_135k_col, &cls, false, &budget)
+                    .err()
+                    .expect("135k col name with 64 KiB remaining must reject");
+                assert!(
+                    err.contains("RESOURCE_EXHAUSTED") && err.contains("requested=675325"),
+                    "unexpected 135k direct err: {err}"
+                );
+                assert_eq!(budget.schema_col_name_copy_calls(), 0);
+                assert_eq!(budget.schema_col_name_copied_bytes(), 0);
+                assert_eq!(budget.arrow_schema_export_calls(), 0);
+                assert_eq!(budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(budget.used_bytes(), 983_040);
+                drop(held);
+                assert_eq!(budget.used_bytes(), 0);
+            }
+
+            // (2b) Direct `VerifiedPreparedStmt::introspect_schemas`
+            {
+                let prep_budget = Arc::new(MemoryBudget::new(4 * 1024 * 1024));
+                let verified =
+                    prepare_and_verify_readonly(&raw, &sql_135k_col, &cls, None, &prep_budget)
+                        .unwrap();
+                let budget = Arc::new(MemoryBudget::new(1_048_576));
+                let held = budget.try_reserve(960 * 1024).unwrap();
+                assert_eq!(budget.used_bytes(), 983_040);
+                let err = verified
+                    .introspect_schemas(&budget)
+                    .err()
+                    .expect("135k col name with 64 KiB remaining must reject in RO verified path");
+                assert!(
+                    err.contains("RESOURCE_EXHAUSTED") && err.contains("requested=675325"),
+                    "unexpected 135k RO err: {err}"
+                );
+                assert_eq!(budget.schema_col_name_copy_calls(), 0);
+                assert_eq!(budget.schema_col_name_copied_bytes(), 0);
+                assert_eq!(budget.arrow_schema_export_calls(), 0);
+                assert_eq!(budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(budget.used_bytes(), 983_040);
+                drop(held);
+                assert_eq!(budget.used_bytes(), 0);
+                drop(verified);
+                assert_eq!(prep_budget.used_bytes(), 0);
+            }
+        }
+
+        // --- Part 1C: Raised budget (16 MiB) direct introspection preserves exact 2 MiB name ---
+        {
+            let engine = Engine::open(EngineConfig::default()).unwrap();
+            let raw = engine.open_raw_connection().unwrap();
+            let cls = classify_sql(&sql_2m_col);
+
+            // (3a) Direct `introspect_prepared_schemas`
+            {
+                let budget = Arc::new(MemoryBudget::new(16 * 1024 * 1024));
+                let info =
+                    introspect_prepared_schemas(&raw, &sql_2m_col, &cls, false, &budget).unwrap();
+                assert_eq!(info.dataset_schema.fields().len(), 1);
+                assert_eq!(info.dataset_schema.field(0).name(), &long_col_name);
+                assert_eq!(budget.schema_col_name_copy_calls(), 1);
+                assert_eq!(budget.schema_col_name_copied_bytes(), 2_097_153);
+                assert_eq!(budget.arrow_schema_export_calls(), 1);
+                assert!(budget.used_bytes() >= 2_097_152);
+                drop(info);
+                assert_eq!(budget.used_bytes(), 0);
+            }
+
+            // (3b) Direct `VerifiedPreparedStmt::introspect_schemas`
+            {
+                let budget = Arc::new(MemoryBudget::new(16 * 1024 * 1024));
+                let verified =
+                    prepare_and_verify_readonly(&raw, &sql_2m_col, &cls, None, &budget).unwrap();
+                let info = verified.introspect_schemas(&budget).unwrap();
+                assert_eq!(info.dataset_schema.fields().len(), 1);
+                assert_eq!(info.dataset_schema.field(0).name(), &long_col_name);
+                assert_eq!(budget.schema_col_name_copy_calls(), 1);
+                assert_eq!(budget.schema_col_name_copied_bytes(), 2_097_153);
+                assert_eq!(budget.arrow_schema_export_calls(), 1);
+                assert!(budget.used_bytes() >= 2_097_152);
+                drop(info);
+                drop(verified);
+                assert_eq!(budget.used_bytes(), 0);
+            }
+        }
+
+        // --- Part 1D: Idle 1 MiB short 135k column name passes full Flight flow (admin & viewer) ---
+        for (role_label, role) in [("admin", "admin"), ("readonly", "readonly")] {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 1_048_576;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: role_label.into(),
+                role: role.into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql_135k_col.clone(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(engine.memory_budget.schema_col_name_copy_calls(), 1);
+            assert_eq!(engine.memory_budget.schema_col_name_copied_bytes(), 135_001);
+
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let mut stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let mut frames = Vec::new();
+            while let Some(item) = stream.next().await {
+                frames.push(item.unwrap());
+            }
+            drop(stream);
+            let batches = flight_data_to_batches(&frames).unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].schema().field(0).name(), &col_135k);
+            let col0 = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(col0.len(), 1);
+            assert_eq!(col0.value(0), 1);
+            assert_eq!(engine.memory_budget.schema_col_name_copy_calls(), 2);
+            assert_eq!(engine.memory_budget.schema_col_name_copied_bytes(), 270_002);
+            assert_eq!(engine.memory_budget.used_bytes(), 0);
+        }
+
+        // --- Part 2A (R21-P2-01): Direct raw-byte tests on `flight_bound_projjson_schema_meta` ---
+        // For `{"k":"<payload>"}` inside `FlightYyjsonStrPoolSim`:
+        //   "crs_type"(8)+1 + "projjson"(8)+1 + "k"(1)+1 = 20 B used out of 240 B payload in Chunk 1
+        //   (256 B total, 16 B header) -> rem = 220 B before `<payload>`.
+        //   decoded_len == 215 -> rem = 4 B > 3 B -> trailing "crs" fits -> str_pool == 256 B.
+        //   decoded_len == 216 -> rem = 3 B <= 3 B -> trailing "crs" allocates Chunk 2 (512 B)
+        //   -> str_pool == 768 B! Every single byte of decoded UTF-8 length is pinned to +-1 B.
+        let scan_raw = |raw: &[u8]| -> Result<(u64, u64, u64), i32> {
+            let mut str_pool = 0u64;
+            let mut peak = 0u64;
+            let mut res = 0u64;
+            let rc = unsafe {
+                flight_duckdb_test_bound_projjson_raw(
+                    raw.as_ptr() as *const c_char,
+                    raw.len() as u64,
+                    &mut str_pool,
+                    &mut peak,
+                    &mut res,
+                )
+            };
+            if rc == 0 {
+                Ok((str_pool, peak, res))
+            } else {
+                Err(rc)
+            }
+        };
+
+        let make_raw_json = |payload: &str| format!("{{\"k\":\"{payload}\"}}");
+
+        // All 8 RFC 8259 short escapes (each 2 raw bytes -> 1 decoded byte)
+        let all_short_escapes = r#"\"\\\/\b\f\n\r\t"#;
+        let (sp_short_fit, _, _) =
+            scan_raw(make_raw_json(&format!("{}{}", "x".repeat(207), all_short_escapes)).as_bytes())
+                .expect("all 8 short escapes (215 decoded) must succeed");
+        let (sp_short_ovf, _, _) =
+            scan_raw(make_raw_json(&format!("{}{}", "x".repeat(208), all_short_escapes)).as_bytes())
+                .expect("all 8 short escapes (216 decoded) must succeed");
+        assert_eq!(sp_short_fit, 256, "8 short escapes must decode to 8 B (215 -> 256)");
+        assert_eq!(sp_short_ovf, 768, "8 short escapes + 208 'x' must decode to 216 -> 768");
+
+        // BMP 1-byte vs 2-byte boundary (U+007F -> 1 B, U+0080 -> 2 B; upper & lower hex)
+        for (lbl, pad, esc, expected_pool) in [
+            ("U+007F_upper_fit", 214usize, r"\u007F", 256u64),
+            ("U+007f_lower_fit", 214, r"\u007f", 256),
+            ("U+007F_ovf", 215, r"\u007F", 768),
+            ("U+0080_2B_ovf", 214, r"\u0080", 768),
+            ("U+0080_2B_fit", 213, r"\u0080", 256),
+            // BMP 2-byte vs 3-byte boundary (U+07FF -> 2 B, U+0800 -> 3 B, U+FFFF -> 3 B)
+            ("U+07FF_upper_fit", 213, r"\u07FF", 256),
+            ("U+07ff_lower_fit", 213, r"\u07ff", 256),
+            ("U+0800_3B_ovf", 213, r"\u0800", 768),
+            ("U+0800_3B_fit", 212, r"\u0800", 256),
+            ("U+FfFf_3B_fit", 212, r"\uFfFf", 256),
+            ("U+FfFf_3B_ovf", 213, r"\uFfFf", 768),
+            // Surrogate pairs (4 UTF-8 bytes!)
+            ("U+1F600_4B_fit", 211, r"\uD83D\uDE00", 256),
+            ("U+1F600_4B_ovf", 212, r"\uD83D\uDE00", 768),
+            ("U+10000_lower_4B_fit", 211, r"\ud800\udc00", 256),
+            ("U+10FFFF_max_4B_ovf", 212, r"\uDBFF\uDFFF", 768),
+        ] {
+            let raw = make_raw_json(&format!("{}{}", "x".repeat(pad), esc));
+            let (sp, peak, res) = scan_raw(raw.as_bytes())
+                .unwrap_or_else(|rc| panic!("{lbl} unexpectedly failed with rc={rc}"));
+            assert_eq!(sp, expected_pool, "{lbl}: str_pool mismatch (peak={peak}, res={res})");
+            assert!(peak > sp && res > 0, "{lbl}: peak={peak}, res={res}");
+        }
+
+        // Malformed / fail-closed rejection branches (every one MUST return -1)
+        let bad_cases: &[(&str, &[u8])] = &[
+            ("lone_high_end", br#"{"k":"\uD83D"}"#),
+            ("lone_high_ascii", br#"{"k":"\uD83Da"}"#),
+            ("lone_high_short_esc", br#"{"k":"\uD83D\n"}"#),
+            ("high_followed_by_bmp", br#"{"k":"\uD83D\u0041"}"#),
+            ("high_followed_by_high", br#"{"k":"\uD83D\uDBFF"}"#),
+            ("high_followed_by_e000", br#"{"k":"\uD83D\uE000"}"#),
+            ("lone_low_dc00", br#"{"k":"\uDC00"}"#),
+            ("lone_low_dfff", br#"{"k":"\uDFFF"}"#),
+            ("bad_hex_digit", br#"{"k":"\u00G0"}"#),
+            ("truncated_u_2hex", br#"{"k":"\u12"}"#),
+            ("truncated_low_surrogate", br#"{"k":"\uD83D\uDC"}"#),
+            ("invalid_short_escape", br#"{"k":"\q"}"#),
+            ("raw_ctrl_0x01", b"{\"k\":\"\x01\"}"),
+            ("raw_ctrl_lf", b"{\"k\":\"\n\"}"),
+            ("unclosed_string", br#"{"k":"abc"#),
+            ("trailing_backslash", br#"{"k":"abc\"#),
+        ];
+        for (lbl, raw) in bad_cases {
+            let res = scan_raw(raw);
+            assert_eq!(
+                res,
+                Err(-1),
+                "malformed raw PROJJSON case '{lbl}' must fail closed (-1), got {res:?}"
+            );
+        }
+        // Null pointer with non-zero length must fail closed (-1)
+        {
+            let mut sp = 0u64;
+            let mut pk = 0u64;
+            let mut rs = 0u64;
+            let rc = unsafe {
+                flight_duckdb_test_bound_projjson_raw(std::ptr::null(), 4, &mut sp, &mut pk, &mut rs)
+            };
+            assert_eq!(rc, -1, "null data with len>0 must fail closed");
+        }
+
+        // --- Part 2B (R21-P2-01): Live DuckDB end-to-end `\u0001` (stays escaped post-TryIdentify!) ---
+        {
+            let engine = Engine::open(EngineConfig::default()).unwrap();
+            let raw = engine.open_raw_connection().unwrap();
+            let expected_ctrl = "\u{0001}".repeat(255);
+            let sql_u0001_fit = "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, '{\"type\":\"GeographicCRS\",\"name\":\"R19Local\",\"extras\":[' || repeat('\"' || repeat('\\u0001', 255) || '\",', 129) || '\"' || repeat('\\u0001', 255) || '\"],\"remarks\":\"' || repeat('x', 65515) || '\"}') AS g";
+            let sql_u0001_ovf = "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, '{\"type\":\"GeographicCRS\",\"name\":\"R19Local\",\"extras\":[' || repeat('\"' || repeat('\\u0001', 255) || '\",', 129) || '\"' || repeat('\\u0001', 255) || '\"],\"remarks\":\"' || repeat('x', 65516) || '\"}') AS g";
+
+            let verify_u0001 = |schema: &Schema, expected_remarks_len: usize, tag: &str| {
+                assert_eq!(schema.fields().len(), 1, "{tag}");
+                let field = schema.field(0);
+                assert_eq!(field.name(), "g", "{tag}");
+                assert_eq!(
+                    field.metadata().get("ARROW:extension:name").map(|s| s.as_str()),
+                    Some("geoarrow.wkb"),
+                    "{tag}"
+                );
+                let ext_meta = field
+                    .metadata()
+                    .get("ARROW:extension:metadata")
+                    .expect("missing ARROW:extension:metadata");
+                let parsed: serde_json::Value = serde_json::from_str(ext_meta).unwrap();
+                assert_eq!(parsed["crs_type"].as_str(), Some("projjson"), "{tag}");
+                assert_eq!(parsed["crs"]["name"].as_str(), Some("R19Local"), "{tag}");
+                let extras = parsed["crs"]["extras"].as_array().unwrap();
+                assert_eq!(extras.len(), 130, "{tag}");
+                for (idx, item) in extras.iter().enumerate() {
+                    assert_eq!(item.as_str(), Some(expected_ctrl.as_str()), "{tag} extras[{idx}]");
+                }
+                let remarks = parsed["crs"]["remarks"].as_str().unwrap();
+                assert_eq!(remarks.len(), expected_remarks_len, "{tag}");
+                assert!(remarks.bytes().all(|b| b == b'x'), "{tag}");
+            };
+
+            let b_fit = Arc::new(MemoryBudget::new(4 * 1024 * 1024));
+            let info_fit = introspect_prepared_schemas(
+                &raw,
+                sql_u0001_fit,
+                &classify_sql(sql_u0001_fit),
+                false,
+                &b_fit,
+            )
+            .unwrap();
+            let peak_fit = b_fit.peak_used_bytes();
+            verify_u0001(info_fit.dataset_schema.as_ref(), 65_515, "R22_U0001_FIT");
+            drop(info_fit);
+            assert_eq!(b_fit.used_bytes(), 0);
+
+            let b_ovf = Arc::new(MemoryBudget::new(4 * 1024 * 1024));
+            let info_ovf = introspect_prepared_schemas(
+                &raw,
+                sql_u0001_ovf,
+                &classify_sql(sql_u0001_ovf),
+                false,
+                &b_ovf,
+            )
+            .unwrap();
+            let peak_ovf = b_ovf.peak_used_bytes();
+            verify_u0001(info_ovf.dataset_schema.as_ref(), 65_516, "R22_U0001_OVF");
+            drop(info_ovf);
+            assert_eq!(b_ovf.used_bytes(), 0);
+
+            let jump = peak_ovf.saturating_sub(peak_fit);
+            assert!(
+                jump >= 131_072 && jump <= 131_100,
+                "live \\u0001 must decode 6-byte \\u0001 to 1 B and hit exact +131,072 B jump from 65,515 -> 65,516, got peak_fit={peak_fit}, peak_ovf={peak_ovf}, jump={jump}"
+            );
+        }
+    }
 }

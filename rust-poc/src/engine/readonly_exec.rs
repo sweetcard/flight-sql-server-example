@@ -277,42 +277,15 @@ impl<'a> VerifiedPreparedStmt<'a> {
                     return Err(format!("Null logical type for column index {i}"));
                 }
                 let guard = LogicalTypeGuard(lt);
-                let name_ptr = unsafe {
-                    libduckdb_sys::duckdb_prepared_statement_column_name(prepared_ptr, i as u64)
-                };
-                let name_len = if name_ptr.is_null() {
-                    16
-                } else {
-                    unsafe { CStr::from_ptr(name_ptr).to_bytes().len() }
-                };
-                if let Err(e) = crate::engine::schema::reserve_duckdb_column_pre_export(
-                    &mut export_res,
-                    name_len,
+                let c_name = crate::engine::schema::admit_and_copy_prepared_column_name(
+                    prepared_ptr,
+                    i,
                     guard.0,
                     arrow_opts_ptr,
-                ) {
-                    if !name_ptr.is_null() {
-                        unsafe { libduckdb_sys::duckdb_free(name_ptr as *mut c_void) };
-                    }
-                    return Err(e);
-                }
-                let name_str = if name_ptr.is_null() {
-                    format!("col{i}")
-                } else {
-                    let s = unsafe { CStr::from_ptr(name_ptr).to_string_lossy().into_owned() };
-                    unsafe { libduckdb_sys::duckdb_free(name_ptr as *mut c_void) };
-                    s
-                };
-                let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(guard.0) };
-                if type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_VARIANT {
-                    return Err(format!(
-                        "VARIANT column '{name_str}' is not supported over Arrow Flight SQL; use CAST(\"{name_str}\" AS JSON) or CAST(\"{name_str}\" AS VARCHAR)"
-                    ));
-                }
-                names.push(
-                    CString::new(name_str)
-                        .unwrap_or_else(|_| CString::new(format!("col{i}")).unwrap()),
-                );
+                    &mut export_res,
+                    memory_budget,
+                )?;
+                names.push(c_name);
                 logical_types.push(guard);
             }
 
@@ -5245,34 +5218,20 @@ impl VerifiedArrowStream {
             }
             let guard = LogicalTypeGuard(lt);
             let name_ptr = unsafe { libduckdb_sys::duckdb_column_name(&mut result.0, i as u64) };
-            let name_len = if name_ptr.is_null() {
-                16
+            let raw_bytes = if name_ptr.is_null() {
+                None
             } else {
-                unsafe { CStr::from_ptr(name_ptr).to_bytes().len() }
+                Some(unsafe { CStr::from_ptr(name_ptr).to_bytes() })
             };
-            if let Some(ref mut r) = export_res {
-                let _ = crate::engine::schema::reserve_duckdb_column_pre_export(
-                    r,
-                    name_len,
-                    guard.0,
-                    arrow_options.0,
-                )?;
-            }
-            let name_str = if name_ptr.is_null() {
-                format!("col{i}")
-            } else {
-                unsafe { CStr::from_ptr(name_ptr).to_string_lossy().into_owned() }
-            };
-            let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(guard.0) };
-            if type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_VARIANT {
-                return Err(format!(
-                    "VARIANT column '{name_str}' is not supported over Arrow Flight SQL; use CAST(\"{name_str}\" AS JSON) or CAST(\"{name_str}\" AS VARCHAR)"
-                ));
-            }
-            names.push(
-                CString::new(name_str)
-                    .unwrap_or_else(|_| CString::new(format!("col{i}")).unwrap()),
-            );
+            let c_name = crate::engine::schema::admit_and_copy_borrowed_column_name(
+                raw_bytes,
+                i,
+                guard.0,
+                arrow_options.0,
+                export_res.as_mut(),
+                memory_budget,
+            )?;
+            names.push(c_name);
             logical_types.push(guard);
         }
 

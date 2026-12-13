@@ -27,6 +27,10 @@ pub struct MemoryBudget {
     param_lt_acquired: AtomicU64,
     #[cfg(test)]
     param_lt_destroyed: AtomicU64,
+    #[cfg(test)]
+    schema_col_name_copy_calls: AtomicU64,
+    #[cfg(test)]
+    schema_col_name_copied_bytes: AtomicU64,
 }
 
 impl MemoryBudget {
@@ -48,6 +52,10 @@ impl MemoryBudget {
             param_lt_acquired: AtomicU64::new(0),
             #[cfg(test)]
             param_lt_destroyed: AtomicU64::new(0),
+            #[cfg(test)]
+            schema_col_name_copy_calls: AtomicU64::new(0),
+            #[cfg(test)]
+            schema_col_name_copied_bytes: AtomicU64::new(0),
         }
     }
 
@@ -123,6 +131,26 @@ impl MemoryBudget {
     #[cfg(test)]
     pub fn param_lt_destroyed(&self) -> u64 {
         self.param_lt_destroyed.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn record_schema_col_name_copy(&self, copied_bytes: u64) {
+        self.schema_col_name_copy_calls
+            .fetch_add(1, Ordering::AcqRel);
+        if copied_bytes > 0 {
+            self.schema_col_name_copied_bytes
+                .fetch_add(copied_bytes, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn schema_col_name_copy_calls(&self) -> u64 {
+        self.schema_col_name_copy_calls.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn schema_col_name_copied_bytes(&self) -> u64 {
+        self.schema_col_name_copied_bytes.load(Ordering::Acquire)
     }
 
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<MemoryReservation, String> {

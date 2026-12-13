@@ -320,8 +320,12 @@ impl<'a> VerifiedPreparedStmt<'a> {
                 logical_types.push(guard);
             }
 
-            let (schema, _ffi_schema) =
-                export_logical_types_to_arrow_schema(arrow_opts_ptr, &logical_types, &names)?;
+            let (schema, _ffi_schema) = export_logical_types_to_arrow_schema(
+                arrow_opts_ptr,
+                &logical_types,
+                &names,
+                Some(memory_budget),
+            )?;
             drop(names);
             drop(logical_types);
             schema
@@ -354,8 +358,12 @@ impl<'a> VerifiedPreparedStmt<'a> {
                         DataType::Utf8
                     } else {
                         let cname = CString::new(field_name.clone()).unwrap();
-                        match export_logical_types_to_arrow_schema(arrow_opts_ptr, &[guard], &[cname])
-                        {
+                        match export_logical_types_to_arrow_schema(
+                            arrow_opts_ptr,
+                            &[guard],
+                            &[cname],
+                            Some(memory_budget),
+                        ) {
                             Ok((s, _)) if !s.fields().is_empty() => s.field(0).data_type().clone(),
                             _ => DataType::Utf8,
                         }
@@ -1061,7 +1069,12 @@ impl VerifiedArrowStream {
         let (schema, ffi_schema) = if col_count == 0 {
             (Arc::new(Schema::empty()), FFI_ArrowSchema::empty())
         } else {
-            let pair = export_logical_types_to_arrow_schema(arrow_options.0, &logical_types, &names)?;
+            let pair = export_logical_types_to_arrow_schema(
+                arrow_options.0,
+                &logical_types,
+                &names,
+                memory_budget,
+            )?;
             drop(names);
             drop(logical_types);
             pair
@@ -2952,6 +2965,7 @@ fn export_logical_types_to_arrow_schema(
     arrow_opts_ptr: libduckdb_sys::duckdb_arrow_options,
     logical_types: &[LogicalTypeGuard],
     names: &[CString],
+    memory_budget: Option<&Arc<MemoryBudget>>,
 ) -> Result<(Arc<Schema>, FFI_ArrowSchema), String> {
     let mut type_ptrs: Vec<libduckdb_sys::duckdb_logical_type> =
         logical_types.iter().map(|g| g.0).collect();
@@ -2960,7 +2974,11 @@ fn export_logical_types_to_arrow_schema(
     let mut ffi_schema = FFI_ArrowSchema::empty();
 
     #[cfg(test)]
-    crate::engine::schema::ARROW_SCHEMA_EXPORT_CALLS.fetch_add(1, Ordering::AcqRel);
+    if let Some(b) = memory_budget {
+        b.record_arrow_schema_export();
+    }
+    #[cfg(not(test))]
+    let _ = memory_budget;
 
     let mut error_data = unsafe {
         libduckdb_sys::duckdb_to_arrow_schema(

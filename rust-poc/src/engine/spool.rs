@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,6 +13,8 @@ use arrow_schema::Schema;
 pub struct MemoryBudget {
     used: AtomicUsize,
     max_bytes: usize,
+    #[cfg(test)]
+    arrow_schema_export_calls: AtomicU64,
 }
 
 impl MemoryBudget {
@@ -18,6 +22,8 @@ impl MemoryBudget {
         Self {
             used: AtomicUsize::new(0),
             max_bytes: max_bytes.max(1024),
+            #[cfg(test)]
+            arrow_schema_export_calls: AtomicU64::new(0),
         }
     }
 
@@ -29,6 +35,16 @@ impl MemoryBudget {
     #[cfg(test)]
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn record_arrow_schema_export(&self) {
+        self.arrow_schema_export_calls.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub fn arrow_schema_export_calls(&self) -> u64 {
+        self.arrow_schema_export_calls.load(Ordering::Acquire)
     }
 
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<MemoryReservation, String> {

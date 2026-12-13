@@ -1,8 +1,6 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arrow::ffi::FFI_ArrowSchema;
@@ -17,14 +15,6 @@ use crate::engine::readonly_exec::{prepare_and_verify_readonly, ReadOnlyTxnRollb
 use crate::engine::readonly_exec::{prepare_and_verify_readonly_with_cache, ReadOnlySnapshotCache};
 use crate::engine::spool::{MemoryBudget, MemoryReservation};
 use crate::engine::{quote_ident, RawConn};
-
-#[cfg(test)]
-pub static ARROW_SCHEMA_EXPORT_CALLS: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(test)]
-pub fn arrow_schema_export_call_count() -> u64 {
-    ARROW_SCHEMA_EXPORT_CALLS.load(Ordering::Acquire)
-}
 
 /// Result of zero-side-effect C API statement introspection, coupled to its resident
 /// `MemoryReservation` (FA-P1-04).
@@ -434,7 +424,12 @@ pub fn introspect_prepared_schemas(
                 logical_types.push(guard);
             }
 
-            let schema = export_logical_types_to_arrow_schema(arrow_opts_ptr, &logical_types, &names)?;
+            let schema = export_logical_types_to_arrow_schema(
+                arrow_opts_ptr,
+                &logical_types,
+                &names,
+                Some(memory_budget),
+            )?;
             drop(names);
             drop(logical_types);
             schema
@@ -468,6 +463,7 @@ pub fn introspect_prepared_schemas(
                         arrow_opts_ptr,
                         &[guard],
                         &[cname],
+                        Some(memory_budget),
                     ) {
                         Ok(s) if !s.fields().is_empty() => s.field(0).data_type().clone(),
                         _ => DataType::Utf8,
@@ -494,6 +490,7 @@ fn export_logical_types_to_arrow_schema(
     arrow_opts_ptr: libduckdb_sys::duckdb_arrow_options,
     logical_types: &[LogicalTypeGuard],
     names: &[CString],
+    memory_budget: Option<&Arc<MemoryBudget>>,
 ) -> Result<Arc<Schema>, String> {
     let mut type_ptrs: Vec<libduckdb_sys::duckdb_logical_type> =
         logical_types.iter().map(|g| g.0).collect();
@@ -502,7 +499,11 @@ fn export_logical_types_to_arrow_schema(
     let mut ffi_schema = FFI_ArrowSchema::empty();
 
     #[cfg(test)]
-    ARROW_SCHEMA_EXPORT_CALLS.fetch_add(1, Ordering::AcqRel);
+    if let Some(b) = memory_budget {
+        b.record_arrow_schema_export();
+    }
+    #[cfg(not(test))]
+    let _ = memory_budget;
 
     let mut error_data = unsafe {
         libduckdb_sys::duckdb_to_arrow_schema(

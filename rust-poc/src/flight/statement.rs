@@ -5109,11 +5109,10 @@ mod tests {
         }
         // FlightInfo pre-export admission check on real DuckDB 2.0.1 SQL with 80 x 8,192 B names:
         // 1. Under 1 MiB budget: MUST reject BEFORE calling `duckdb_to_arrow_schema`
-        //    (`arrow_schema_export_call_count()` delta == 0!) and refund to 0!
-        // 2. Under 4 MiB budget: MUST succeed (export count delta == 1), preserve all 80 exact
+        //    (`engine_1m.memory_budget.arrow_schema_export_calls()` stays `0 -> 0`!) and refund to 0!
+        // 2. Under 4 MiB budget: MUST succeed (export count `0 -> 1`), preserve all 80 exact
         //    8,192+ B field names, and refund budget to 0!
         {
-            use crate::engine::schema::arrow_schema_export_call_count;
             use crate::engine::{Engine, EngineConfig};
             use crate::middleware::query_gate::QueryGate;
 
@@ -5141,7 +5140,7 @@ mod tests {
                 username: "admin".into(),
                 role: "admin".into(),
             });
-            let exports_before = arrow_schema_export_call_count();
+            assert_eq!(engine_1m.memory_budget.arrow_schema_export_calls(), 0);
             let err = get_flight_info_statement(
                 &executor_1m,
                 &txns_1m,
@@ -5155,15 +5154,15 @@ mod tests {
             )
             .await
             .unwrap_err();
-            let exports_after = arrow_schema_export_call_count();
             assert_eq!(
                 err.code(),
                 tonic::Code::ResourceExhausted,
                 "GetFlightInfoStatement must reject 80x8KiB Schema under 1 MiB budget: {err}"
             );
             assert_eq!(
-                exports_after, exports_before,
-                "FA-P1-04 VIOLATED: duckdb_to_arrow_schema was invoked ({exports_before} -> {exports_after}) before pre-export admission rejected 80x8KiB Schema!"
+                engine_1m.memory_budget.arrow_schema_export_calls(),
+                0,
+                "FA-P1-04 VIOLATED: duckdb_to_arrow_schema was invoked before pre-export admission rejected 80x8KiB Schema!"
             );
             assert_eq!(engine_1m.memory_budget.used_bytes(), 0);
 
@@ -5182,7 +5181,7 @@ mod tests {
                 username: "admin".into(),
                 role: "admin".into(),
             });
-            let exports_4m_before = arrow_schema_export_call_count();
+            assert_eq!(engine_4m.memory_budget.arrow_schema_export_calls(), 0);
             let fi_4m = get_flight_info_statement(
                 &executor_4m,
                 &txns_4m,
@@ -5197,9 +5196,10 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-            assert!(
-                arrow_schema_export_call_count() > exports_4m_before,
-                "Expected duckdb_to_arrow_schema to run under 4 MiB budget"
+            assert_eq!(
+                engine_4m.memory_budget.arrow_schema_export_calls(),
+                1,
+                "Expected duckdb_to_arrow_schema to run exactly once under 4 MiB budget"
             );
             let fi_schema = fi_4m.try_decode_schema().unwrap();
             assert_eq!(fi_schema.fields().len(), 80);

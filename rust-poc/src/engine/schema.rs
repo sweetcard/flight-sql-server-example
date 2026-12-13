@@ -9,12 +9,54 @@ use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
 use crate::engine::classify::{
     c_stmt_type_is_query, c_stmt_type_is_strictly_readonly, SqlClassification, StatementKind,
 };
-use crate::engine::params::MAX_SCHEMA_NESTING_DEPTH;
+use crate::engine::params::{validate_schema_nesting_and_bytes, MAX_SCHEMA_NESTING_DEPTH};
 #[cfg(test)]
 use crate::engine::readonly_exec::{prepare_and_verify_readonly, ReadOnlyTxnRollbackGuard};
 use crate::engine::readonly_exec::{prepare_and_verify_readonly_with_cache, ReadOnlySnapshotCache};
 use crate::engine::spool::{MemoryBudget, MemoryReservation};
 use crate::engine::{quote_ident, RawConn};
+
+extern "C" {
+    /// Zero-copy byte length of `duckdb::StructType::GetChildName(lt, index)` (`u64::MAX` on error).
+    fn flight_duckdb_struct_child_name_len(
+        logical_type: libduckdb_sys::duckdb_logical_type,
+        index: u64,
+    ) -> u64;
+
+    /// Zero-copy byte length of `duckdb::UnionType::GetMemberName(lt, index)` (`u64::MAX` on error).
+    fn flight_duckdb_union_member_name_len(
+        logical_type: libduckdb_sys::duckdb_logical_type,
+        index: u64,
+    ) -> u64;
+
+    /// Zero-alloc byte length of `crs.GetIdentifier()` when `WriteCRS` will query the system
+    /// catalog (non-PROJJSON CRS), or `0` for no-CRS / complete PROJJSON. Returns `0` on success.
+    fn flight_duckdb_geometry_catalog_ident_len(
+        logical_type: libduckdb_sys::duckdb_logical_type,
+        out_ident_len: *mut u64,
+    ) -> i32;
+
+    /// Fail-closed pre-export Arrow schema metadata bound for `GEOMETRY` (including catalog CRS
+    /// expansion, `yyjson` read/copy/minify `6*str_len+16` write buffer, `ArrowSchemaMetadata`
+    /// serialization, and Rust `Schema::try_from` import). Returns `0` on success, `-1` on error.
+    fn flight_duckdb_geometry_schema_meta_bound(
+        logical_type: libduckdb_sys::duckdb_logical_type,
+        arrow_options: libduckdb_sys::duckdb_arrow_options,
+        out_export_peak: *mut u64,
+        out_resident_bound: *mut u64,
+    ) -> i32;
+
+    /// Transaction-safe wrapper over `duckdb_to_arrow_schema` that opens a temporary autocommit
+    /// transaction only when `!HasActiveTransaction() && IsAutoCommit()`, allowing `WriteCRS`
+    /// system-catalog lookups (e.g. `OGC:CRS84`, `WKT2`) during autocommit introspection.
+    pub(crate) fn flight_duckdb_to_arrow_schema(
+        arrow_options: libduckdb_sys::duckdb_arrow_options,
+        types: *mut libduckdb_sys::duckdb_logical_type,
+        names: *mut *const c_char,
+        column_count: libduckdb_sys::idx_t,
+        out_schema: *mut libduckdb_sys::ArrowSchema,
+    ) -> libduckdb_sys::duckdb_error_data;
+}
 
 /// Result of zero-side-effect C API statement introspection, coupled to its resident
 /// `MemoryReservation` (FA-P1-04).
@@ -24,11 +66,15 @@ pub struct IntrospectedSchema {
     pub schema_reservation: MemoryReservation,
 }
 
-/// Recursively bound the Arrow schema byte footprint (field names + per-node metadata) of a DuckDB
-/// `duckdb_logical_type` BEFORE calling `duckdb_to_arrow_schema`, while enforcing
-/// `MAX_SCHEMA_NESTING_DEPTH` (closes FA-P1-04 pre-export schema admission!).
-pub(crate) fn estimate_duckdb_logical_type_schema_bytes(
+/// Recursively reserve the simultaneous Arrow schema export peak of a DuckDB `duckdb_logical_type`
+/// incrementally on `export_res` BEFORE calling `duckdb_to_arrow_schema`, while enforcing
+/// `MAX_SCHEMA_NESTING_DEPTH`, using zero-copy struct/union child name inspection and fail-closed
+/// `GEOMETRY` CRS metadata bounds (closes FA-P1-04 R19 §2!).
+/// Returns this node's approximate 1x resident byte footprint.
+pub(crate) fn reserve_duckdb_logical_type_schema_pre_export(
+    export_res: &mut MemoryReservation,
     lt: libduckdb_sys::duckdb_logical_type,
+    arrow_opts: libduckdb_sys::duckdb_arrow_options,
     depth: usize,
 ) -> Result<usize, String> {
     if depth > MAX_SCHEMA_NESTING_DEPTH {
@@ -37,31 +83,52 @@ pub(crate) fn estimate_duckdb_logical_type_schema_bytes(
         ));
     }
     if lt.is_null() {
+        export_res
+            .reserve_more(32 * 5)
+            .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
         return Ok(32);
     }
     let type_id = unsafe { libduckdb_sys::duckdb_get_type_id(lt) };
     match type_id {
         libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_STRUCT => {
             let count = unsafe { libduckdb_sys::duckdb_struct_type_child_count(lt) } as usize;
+            export_res
+                .reserve_more(64 * 5)
+                .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
             let mut sum = 64usize;
             for i in 0..count {
-                let cname_ptr =
-                    unsafe { libduckdb_sys::duckdb_struct_type_child_name(lt, i as u64) };
-                let cname_len = if cname_ptr.is_null() {
-                    0usize
-                } else {
-                    let n = unsafe { CStr::from_ptr(cname_ptr).to_bytes().len() };
-                    unsafe { libduckdb_sys::duckdb_free(cname_ptr as *mut std::ffi::c_void) };
-                    n
-                };
+                let raw_len = unsafe { flight_duckdb_struct_child_name_len(lt, i as u64) };
+                if raw_len == u64::MAX {
+                    return Err(
+                        "RESOURCE_EXHAUSTED: Failed to inspect STRUCT child field name length"
+                            .to_string(),
+                    );
+                }
+                // Unnamed TUPLE maps to DUCKDB_TYPE_STRUCT with empty C++ child name, while
+                // ArrowConverter synthesizes `"element{i+1}"` (`arrow_converter.cpp:82`).
+                let cname_len = usize::try_from(raw_len)
+                    .map_err(|_| "RESOURCE_EXHAUSTED: Struct child name length overflow".to_string())?
+                    .max(16);
+                let field_base = cname_len
+                    .checked_add(96)
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: Struct schema size overflow".to_string())?;
+                let field_peak = field_base.checked_mul(5).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: Struct schema export reservation overflow".to_string()
+                })?;
+                export_res
+                    .reserve_more(field_peak)
+                    .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
                 let child_lt =
                     unsafe { libduckdb_sys::duckdb_struct_type_child_type(lt, i as u64) };
                 let child_guard = LogicalTypeGuard(child_lt);
-                let child_b =
-                    estimate_duckdb_logical_type_schema_bytes(child_guard.0, depth + 1)?;
+                let child_b = reserve_duckdb_logical_type_schema_pre_export(
+                    export_res,
+                    child_guard.0,
+                    arrow_opts,
+                    depth + 1,
+                )?;
                 sum = sum
-                    .checked_add(cname_len)
-                    .and_then(|v| v.checked_add(96))
+                    .checked_add(field_base)
                     .and_then(|v| v.checked_add(child_b))
                     .ok_or_else(|| "RESOURCE_EXHAUSTED: Struct schema size overflow".to_string())?;
             }
@@ -69,86 +136,233 @@ pub(crate) fn estimate_duckdb_logical_type_schema_bytes(
         }
         libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UNION => {
             let count = unsafe { libduckdb_sys::duckdb_union_type_member_count(lt) } as usize;
+            export_res
+                .reserve_more(64 * 5)
+                .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
             let mut sum = 64usize;
             for i in 0..count {
-                let mname_ptr =
-                    unsafe { libduckdb_sys::duckdb_union_type_member_name(lt, i as u64) };
-                let mname_len = if mname_ptr.is_null() {
-                    0usize
-                } else {
-                    let n = unsafe { CStr::from_ptr(mname_ptr).to_bytes().len() };
-                    unsafe { libduckdb_sys::duckdb_free(mname_ptr as *mut std::ffi::c_void) };
-                    n
-                };
+                let raw_len = unsafe { flight_duckdb_union_member_name_len(lt, i as u64) };
+                if raw_len == u64::MAX {
+                    return Err(
+                        "RESOURCE_EXHAUSTED: Failed to inspect UNION member name length"
+                            .to_string(),
+                    );
+                }
+                let mname_len = usize::try_from(raw_len)
+                    .map_err(|_| "RESOURCE_EXHAUSTED: Union member name length overflow".to_string())?;
+                let member_base = mname_len
+                    .checked_add(96)
+                    .ok_or_else(|| "RESOURCE_EXHAUSTED: Union schema size overflow".to_string())?;
+                let member_peak = member_base.checked_mul(5).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: Union schema export reservation overflow".to_string()
+                })?;
+                export_res
+                    .reserve_more(member_peak)
+                    .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
                 let member_lt =
                     unsafe { libduckdb_sys::duckdb_union_type_member_type(lt, i as u64) };
                 let member_guard = LogicalTypeGuard(member_lt);
-                let member_b =
-                    estimate_duckdb_logical_type_schema_bytes(member_guard.0, depth + 1)?;
+                let member_b = reserve_duckdb_logical_type_schema_pre_export(
+                    export_res,
+                    member_guard.0,
+                    arrow_opts,
+                    depth + 1,
+                )?;
                 sum = sum
-                    .checked_add(mname_len)
-                    .and_then(|v| v.checked_add(96))
+                    .checked_add(member_base)
                     .and_then(|v| v.checked_add(member_b))
                     .ok_or_else(|| "RESOURCE_EXHAUSTED: Union schema size overflow".to_string())?;
             }
             Ok(sum)
         }
         libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_LIST => {
+            export_res
+                .reserve_more(64 * 5)
+                .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
             let child_lt = unsafe { libduckdb_sys::duckdb_list_type_child_type(lt) };
             let child_guard = LogicalTypeGuard(child_lt);
-            let child_b = estimate_duckdb_logical_type_schema_bytes(child_guard.0, depth + 1)?;
+            let child_b = reserve_duckdb_logical_type_schema_pre_export(
+                export_res,
+                child_guard.0,
+                arrow_opts,
+                depth + 1,
+            )?;
             child_b
                 .checked_add(64)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: List schema size overflow".to_string())
         }
         libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_ARRAY => {
+            export_res
+                .reserve_more(64 * 5)
+                .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
             let child_lt = unsafe { libduckdb_sys::duckdb_array_type_child_type(lt) };
             let child_guard = LogicalTypeGuard(child_lt);
-            let child_b = estimate_duckdb_logical_type_schema_bytes(child_guard.0, depth + 1)?;
+            let child_b = reserve_duckdb_logical_type_schema_pre_export(
+                export_res,
+                child_guard.0,
+                arrow_opts,
+                depth + 1,
+            )?;
             child_b
                 .checked_add(64)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: Array schema size overflow".to_string())
         }
         libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_MAP => {
+            export_res
+                .reserve_more(128 * 5)
+                .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
             let key_guard = LogicalTypeGuard(unsafe { libduckdb_sys::duckdb_map_type_key_type(lt) });
             let val_guard =
                 LogicalTypeGuard(unsafe { libduckdb_sys::duckdb_map_type_value_type(lt) });
-            let kb = estimate_duckdb_logical_type_schema_bytes(key_guard.0, depth + 1)?;
-            let vb = estimate_duckdb_logical_type_schema_bytes(val_guard.0, depth + 1)?;
+            let kb = reserve_duckdb_logical_type_schema_pre_export(
+                export_res,
+                key_guard.0,
+                arrow_opts,
+                depth + 1,
+            )?;
+            let vb = reserve_duckdb_logical_type_schema_pre_export(
+                export_res,
+                val_guard.0,
+                arrow_opts,
+                depth + 1,
+            )?;
             kb.checked_add(vb)
                 .and_then(|v| v.checked_add(128))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: Map schema size overflow".to_string())
         }
-        _ => Ok(32),
+        libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_GEOMETRY => {
+            // Step 1: Zero-alloc check for non-PROJJSON CRS identifier length so `4 * ident_len`
+            // (covering `Identifier` + `QualifiedName` + `EntryLookupInfo` copies inside
+            // `Catalog::GetSystemCatalog::GetEntry`) is atomically reserved BEFORE any C++ lookup!
+            let mut ident_len_u64 = 0u64;
+            let ident_rc = unsafe {
+                flight_duckdb_geometry_catalog_ident_len(lt, &mut ident_len_u64)
+            };
+            if ident_rc != 0 {
+                return Err(
+                    "RESOURCE_EXHAUSTED: Failed to inspect GEOMETRY CRS identifier length"
+                        .to_string(),
+                );
+            }
+            let ident_lookup_bytes = usize::try_from(ident_len_u64)
+                .ok()
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: GEOMETRY CRS identifier lookup size overflow".to_string()
+                })?;
+            if ident_lookup_bytes > 0 {
+                export_res
+                    .reserve_more(ident_lookup_bytes)
+                    .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
+            }
+
+            // Step 2: Compute exact simultaneous export peak & resident bound (mirroring WriteCRS).
+            let mut export_peak_u64 = 0u64;
+            let mut resident_u64 = 0u64;
+            let rc = unsafe {
+                flight_duckdb_geometry_schema_meta_bound(
+                    lt,
+                    arrow_opts,
+                    &mut export_peak_u64,
+                    &mut resident_u64,
+                )
+            };
+            if rc != 0 {
+                return Err(
+                    "RESOURCE_EXHAUSTED: Failed to bound GEOMETRY CRS Arrow schema metadata"
+                        .to_string(),
+                );
+            }
+            let export_peak = usize::try_from(export_peak_u64)
+                .map_err(|_| {
+                    "RESOURCE_EXHAUSTED: GEOMETRY CRS schema export peak overflow".to_string()
+                })?
+                .max(2048);
+            let resident = usize::try_from(resident_u64)
+                .map_err(|_| {
+                    "RESOURCE_EXHAUSTED: GEOMETRY CRS schema resident size overflow".to_string()
+                })?
+                .max(256);
+            let extra_peak = export_peak.saturating_sub(ident_lookup_bytes);
+            if extra_peak > 0 {
+                export_res
+                    .reserve_more(extra_peak)
+                    .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
+            }
+            Ok(resident)
+        }
+        libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UUID
+        | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_HUGEINT
+        | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_UHUGEINT
+        | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_TIME_TZ
+        | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_BIT
+        | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_BIGNUM => {
+            export_res
+                .reserve_more(64 * 5)
+                .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
+            Ok(64)
+        }
+        _ => {
+            export_res
+                .reserve_more(32 * 5)
+                .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
+            Ok(32)
+        }
     }
 }
 
-/// Incrementally reserve the simultaneous 5x C++/FFI/Rust Arrow schema export footprint for one
-/// column BEFORE pushing its `CString` or calling `duckdb_to_arrow_schema`:
-/// - 1x Rust `names: Vec<CString>`
-/// - 1x DuckDB `arrow-c.cpp` `schema_names` copy
-/// - 1x DuckDB `arrow_converter.cpp` `owned_column_names`
-/// - 1x DuckDB `arrow_converter.cpp` `owned_type_names`
-/// - 1x Rust `Schema::try_from(&ffi_schema)` `Field::name` allocation
-/// Returns this column's base resident byte footprint (`col_base`).
+/// Incrementally reserve the simultaneous C++/FFI/Rust Arrow schema export footprint for one
+/// column (5x column name/node copies + recursive child fields & `GEOMETRY` CRS metadata peak)
+/// BEFORE pushing its `CString` or calling `duckdb_to_arrow_schema`.
+/// Returns this column's approximate 1x resident byte footprint (`col_base`).
 pub(crate) fn reserve_duckdb_column_pre_export(
     export_res: &mut MemoryReservation,
     name_len: usize,
     lt: libduckdb_sys::duckdb_logical_type,
+    arrow_opts: libduckdb_sys::duckdb_arrow_options,
 ) -> Result<usize, String> {
-    let nested_b = estimate_duckdb_logical_type_schema_bytes(lt, 0)?;
-    let col_base = name_len
+    let name_base = name_len
         .checked_add(1)
         .and_then(|v| v.checked_add(64))
-        .and_then(|v| v.checked_add(nested_b))
         .ok_or_else(|| "RESOURCE_EXHAUSTED: Column schema byte count overflow".to_string())?;
-    let export_peak = col_base
+    let name_peak = name_base
         .checked_mul(5)
         .ok_or_else(|| "RESOURCE_EXHAUSTED: Column schema export reservation overflow".to_string())?;
     export_res
-        .reserve_more(export_peak)
+        .reserve_more(name_peak)
         .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
-    Ok(col_base)
+    let nested_b = reserve_duckdb_logical_type_schema_pre_export(export_res, lt, arrow_opts, 0)?;
+    name_base
+        .checked_add(nested_b)
+        .ok_or_else(|| "RESOURCE_EXHAUSTED: Column schema byte count overflow".to_string())
+}
+
+/// Compute the exact post-import resident byte footprint of an imported Arrow `Schema`, including
+/// ALL schema-level and nested `Field::metadata` entries (such as `geoarrow.wkb` PROJJSON/WKT2 CRS
+/// metadata; closes FA-P1-04 R19 §2 post-import retention gap!).
+pub(crate) fn actual_arrow_schema_resident_bytes(schema: &Schema) -> Result<usize, String> {
+    if schema.fields().is_empty() && schema.metadata().is_empty() {
+        return Ok(0);
+    }
+    validate_schema_nesting_and_bytes(schema).map_err(|e| format!("INVALID_ARGUMENT: {e}"))
+}
+
+/// Adjust a post-export `MemoryReservation` to retain the EXACT imported resident byte footprint
+/// (shrinking excess transient C++/yyjson export scratch, or reserving the delta if actual
+/// resident metadata exceeds current reservation).
+pub(crate) fn adjust_schema_reservation_after_import(
+    export_res: &mut MemoryReservation,
+    actual_resident: usize,
+) -> Result<(), String> {
+    let current = export_res.bytes();
+    if actual_resident > current {
+        export_res
+            .reserve_more(actual_resident - current)
+            .map_err(|msg| format!("RESOURCE_EXHAUSTED: {msg}"))?;
+    } else {
+        export_res.shrink_to(actual_resident);
+    }
+    Ok(())
 }
 
 struct ExtractedGuard(libduckdb_sys::duckdb_extracted_statements);
@@ -393,7 +607,6 @@ pub fn introspect_prepared_schemas(
     // Step 3: Build dataset_schema via duckdb_to_arrow_schema with incremental pre-export
     // `MemoryBudget` admission on EVERY column BEFORE copying names or invoking C API (FA-P1-04).
     let mut export_res = MemoryReservation::empty(memory_budget.clone());
-    let mut resident_bytes = 64usize;
     let is_query_type = c_stmt_type_is_query(c_stmt_type) || cls.has_returning;
     let dataset_schema = if skip_dataset_schema || (!is_query_type && !cls.is_read_only_unpreparable_candidate) {
         Arc::new(Schema::empty())
@@ -433,18 +646,19 @@ pub fn introspect_prepared_schemas(
                 } else {
                     unsafe { CStr::from_ptr(name_ptr).to_bytes().len() }
                 };
-                // Admit 5x C++/FFI/Rust simultaneous footprint BEFORE copying `name_ptr` or calling
-                // `duckdb_to_arrow_schema`; frees `name_ptr` cleanly on rejection!
-                let col_base = match reserve_duckdb_column_pre_export(&mut export_res, name_len, guard.0) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        if !name_ptr.is_null() {
-                            unsafe { libduckdb_sys::duckdb_free(name_ptr as *mut std::ffi::c_void) };
-                        }
-                        return Err(e);
+                // Admit simultaneous C++/yyjson/FFI/Rust footprint BEFORE copying `name_ptr` or
+                // calling `duckdb_to_arrow_schema`; frees `name_ptr` cleanly on rejection!
+                if let Err(e) = reserve_duckdb_column_pre_export(
+                    &mut export_res,
+                    name_len,
+                    guard.0,
+                    arrow_opts_ptr,
+                ) {
+                    if !name_ptr.is_null() {
+                        unsafe { libduckdb_sys::duckdb_free(name_ptr as *mut std::ffi::c_void) };
                     }
-                };
-                resident_bytes = resident_bytes.saturating_add(col_base);
+                    return Err(e);
+                }
                 let name_str = if name_ptr.is_null() {
                     format!("col{i}")
                 } else {
@@ -476,9 +690,14 @@ pub fn introspect_prepared_schemas(
         }
     };
 
+    let ds_resident = actual_arrow_schema_resident_bytes(&dataset_schema)?;
     // Step 4: Build parameter_schema (incrementally budgeted; RAII guard constructed IMMEDIATELY
     // upon acquiring `duckdb_param_logical_type` so budget/depth errors NEVER leak native handles!)
     let param_count = unsafe { libduckdb_sys::duckdb_nparams(prepared_ptr) } as usize;
+    if param_count > 0 {
+        // Release already-freed dataset_schema C++ scratch before reserving parameter export peak.
+        adjust_schema_reservation_after_import(&mut export_res, ds_resident)?;
+    }
     let parameter_schema = if param_count == 0 {
         Arc::new(Schema::empty())
     } else {
@@ -489,9 +708,12 @@ pub fn introspect_prepared_schemas(
                 unsafe { libduckdb_sys::duckdb_param_logical_type(prepared_ptr, (i + 1) as u64) },
                 memory_budget,
             );
-            let p_base =
-                reserve_duckdb_column_pre_export(&mut export_res, field_name.len(), lt_guard.ptr)?;
-            resident_bytes = resident_bytes.saturating_add(p_base);
+            let _ = reserve_duckdb_column_pre_export(
+                &mut export_res,
+                field_name.len(),
+                lt_guard.ptr,
+                arrow_opts_ptr,
+            )?;
             let arrow_type = if lt_guard.ptr.is_null() {
                 DataType::Utf8
             } else {
@@ -519,8 +741,13 @@ pub fn introspect_prepared_schemas(
         Arc::new(Schema::new(fields))
     };
 
-    // Release transient C++/FFI export scratch, retaining 1x resident footprint for live `Arc<Schema>`
-    export_res.shrink_to(resident_bytes);
+    // Release transient C++/yyjson/FFI export scratch, retaining exact resident footprint of BOTH
+    // live `Arc<Schema>`s including full `Field::metadata` (e.g. `geoarrow.wkb` CRS)!
+    let ps_resident = actual_arrow_schema_resident_bytes(&parameter_schema)?;
+    let total_resident = ds_resident
+        .checked_add(ps_resident)
+        .ok_or_else(|| "RESOURCE_EXHAUSTED: Schema resident size overflow".to_string())?;
+    adjust_schema_reservation_after_import(&mut export_res, total_resident)?;
 
     Ok(IntrospectedSchema {
         dataset_schema,
@@ -549,7 +776,7 @@ fn export_logical_types_to_arrow_schema(
     let _ = memory_budget;
 
     let mut error_data = unsafe {
-        libduckdb_sys::duckdb_to_arrow_schema(
+        flight_duckdb_to_arrow_schema(
             arrow_opts_ptr,
             type_ptrs.as_mut_ptr(),
             name_ptrs.as_mut_ptr(),
@@ -643,6 +870,7 @@ fn hydrate_field_for_flight(field: &FieldRef) -> Field {
                 .map(|(type_id, f)| (type_id, hydrate_field_for_flight(f)))
                 .unzip();
             Field::new_union(field.name(), type_ids, new_fields, *mode)
+                .with_metadata(field.metadata().clone())
         }
         DataType::Dictionary(_, value_type) => {
             let value_field = Field::new(

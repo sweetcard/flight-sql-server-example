@@ -255,7 +255,6 @@ impl<'a> VerifiedPreparedStmt<'a> {
 
         let prepared_ptr = self.prepared.0;
         let mut export_res = MemoryReservation::empty(memory_budget.clone());
-        let mut resident_bytes = 64usize;
         let col_count =
             unsafe { libduckdb_sys::duckdb_prepared_statement_column_count(prepared_ptr) } as usize;
         let dataset_schema = if col_count == 0 {
@@ -286,20 +285,17 @@ impl<'a> VerifiedPreparedStmt<'a> {
                 } else {
                     unsafe { CStr::from_ptr(name_ptr).to_bytes().len() }
                 };
-                let col_base = match crate::engine::schema::reserve_duckdb_column_pre_export(
+                if let Err(e) = crate::engine::schema::reserve_duckdb_column_pre_export(
                     &mut export_res,
                     name_len,
                     guard.0,
+                    arrow_opts_ptr,
                 ) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        if !name_ptr.is_null() {
-                            unsafe { libduckdb_sys::duckdb_free(name_ptr as *mut c_void) };
-                        }
-                        return Err(e);
+                    if !name_ptr.is_null() {
+                        unsafe { libduckdb_sys::duckdb_free(name_ptr as *mut c_void) };
                     }
-                };
-                resident_bytes = resident_bytes.saturating_add(col_base);
+                    return Err(e);
+                }
                 let name_str = if name_ptr.is_null() {
                     format!("col{i}")
                 } else {
@@ -333,7 +329,15 @@ impl<'a> VerifiedPreparedStmt<'a> {
             schema
         };
 
+        let ds_resident =
+            crate::engine::schema::actual_arrow_schema_resident_bytes(&dataset_schema)?;
         let param_count = unsafe { libduckdb_sys::duckdb_nparams(prepared_ptr) } as usize;
+        if param_count > 0 {
+            crate::engine::schema::adjust_schema_reservation_after_import(
+                &mut export_res,
+                ds_resident,
+            )?;
+        }
         let parameter_schema = if param_count == 0 {
             Arc::new(Schema::empty())
         } else {
@@ -346,12 +350,12 @@ impl<'a> VerifiedPreparedStmt<'a> {
                     },
                     memory_budget,
                 );
-                let p_base = crate::engine::schema::reserve_duckdb_column_pre_export(
+                let _ = crate::engine::schema::reserve_duckdb_column_pre_export(
                     &mut export_res,
                     field_name.len(),
                     lt_guard.ptr,
+                    arrow_opts_ptr,
                 )?;
-                resident_bytes = resident_bytes.saturating_add(p_base);
                 let arrow_type = if lt_guard.ptr.is_null() {
                     DataType::Utf8
                 } else {
@@ -379,7 +383,15 @@ impl<'a> VerifiedPreparedStmt<'a> {
             Arc::new(Schema::new(fields))
         };
 
-        export_res.shrink_to(resident_bytes);
+        let ps_resident =
+            crate::engine::schema::actual_arrow_schema_resident_bytes(&parameter_schema)?;
+        let total_resident = ds_resident
+            .checked_add(ps_resident)
+            .ok_or_else(|| "RESOURCE_EXHAUSTED: Schema resident size overflow".to_string())?;
+        crate::engine::schema::adjust_schema_reservation_after_import(
+            &mut export_res,
+            total_resident,
+        )?;
 
         Ok(IntrospectedSchema {
             dataset_schema,
@@ -1045,10 +1057,12 @@ extern "C" {
         index: u64,
     ) -> u64;
 
-    /// Zero-copy per-`Value` `GeoTypeInfo` + CRS string byte cost for `GEOMETRY` with CRS (`0` if none).
+    /// Zero-copy per-`Value` `GeoTypeInfo` + CRS string byte cost for `GEOMETRY` with CRS.
+    /// Returns `0` on success (`*out_bytes == 0` when no CRS), `-1` on error/overflow (fail-closed).
     fn flight_duckdb_geometry_crs_bytes(
         logical_type: libduckdb_sys::duckdb_logical_type,
-    ) -> u64;
+        out_bytes: *mut u64,
+    ) -> i32;
 }
 
 /// ABI-calibrated per-node retained native C++ + Rust memory overhead on `linux/amd64`
@@ -1300,7 +1314,15 @@ impl ColumnExportPlan {
             | libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_GEOMETRY => {
                 let is_geometry = type_id == libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_GEOMETRY;
                 let geometry_crs_type_info_bytes = if is_geometry {
-                    usize::try_from(unsafe { flight_duckdb_geometry_crs_bytes(lt) })
+                    let mut crs_bytes_u64 = 0u64;
+                    let rc = unsafe { flight_duckdb_geometry_crs_bytes(lt, &mut crs_bytes_u64) };
+                    if rc != 0 {
+                        return Err(
+                            "RESOURCE_EXHAUSTED: Failed to inspect GEOMETRY CRS metadata size"
+                                .to_string(),
+                        );
+                    }
+                    usize::try_from(crs_bytes_u64)
                         .map_err(|_| "RESOURCE_EXHAUSTED: GEOMETRY CRS size overflow".to_string())?
                 } else {
                     0
@@ -5206,7 +5228,6 @@ impl VerifiedArrowStream {
         let arrow_options = ArrowOptionsGuard(arrow_opts_ptr);
 
         let mut export_res = memory_budget.map(|b| MemoryReservation::empty(b.clone()));
-        let mut resident_bytes = 64usize;
         let col_count = unsafe { libduckdb_sys::duckdb_column_count(&mut result.0) } as usize;
         if col_count > 0 {
             if let Some(ref mut r) = export_res {
@@ -5230,9 +5251,12 @@ impl VerifiedArrowStream {
                 unsafe { CStr::from_ptr(name_ptr).to_bytes().len() }
             };
             if let Some(ref mut r) = export_res {
-                let col_base =
-                    crate::engine::schema::reserve_duckdb_column_pre_export(r, name_len, guard.0)?;
-                resident_bytes = resident_bytes.saturating_add(col_base);
+                let _ = crate::engine::schema::reserve_duckdb_column_pre_export(
+                    r,
+                    name_len,
+                    guard.0,
+                    arrow_options.0,
+                )?;
             }
             let name_str = if name_ptr.is_null() {
                 format!("col{i}")
@@ -5264,7 +5288,7 @@ impl VerifiedArrowStream {
                 memory_budget,
             )?;
             // Drop C++ `FFI_ArrowSchema` (releasing DuckDB's 2x `owned_column_names` +
-            // `owned_type_names` immediately!) and `names` right away.
+            // `owned_type_names` + `metadata_info` immediately!) and `names` right away.
             drop(ffi_schema);
             drop(names);
             let mut plans = Vec::with_capacity(col_count);
@@ -5280,13 +5304,24 @@ impl VerifiedArrowStream {
             (schema, plans)
         };
 
-        // Only 1x resident Rust `Arc<Schema>` remains alive (shared via `Arc` across the stream
-        // header, every yielded `RecordBatch`, queued channel items, and any spool entry!).
-        let shared_schema_res = export_res.map(|mut r| {
-            let stream_resident = if col_count == 0 { 0 } else { resident_bytes };
-            r.shrink_to(stream_resident);
-            Arc::new(r)
-        });
+        // Only 1x resident Rust `Arc<Schema>` (including full `Field::metadata` such as
+        // `geoarrow.wkb` CRS!) remains alive, shared via `Arc` across the stream header, every
+        // yielded `RecordBatch`, queued channel items, and any spool entry.
+        let shared_schema_res = match export_res {
+            Some(mut r) => {
+                let stream_resident = if col_count == 0 {
+                    0
+                } else {
+                    crate::engine::schema::actual_arrow_schema_resident_bytes(&schema)?
+                };
+                crate::engine::schema::adjust_schema_reservation_after_import(
+                    &mut r,
+                    stream_resident,
+                )?;
+                Some(Arc::new(r))
+            }
+            None => None,
+        };
         let struct_data_type = DataType::Struct(schema.fields().clone());
 
         Ok(Self {
@@ -7263,7 +7298,7 @@ fn export_logical_types_to_arrow_schema(
     let _ = memory_budget;
 
     let mut error_data = unsafe {
-        libduckdb_sys::duckdb_to_arrow_schema(
+        crate::engine::schema::flight_duckdb_to_arrow_schema(
             arrow_opts_ptr,
             type_ptrs.as_mut_ptr(),
             name_ptrs.as_mut_ptr(),

@@ -9099,6 +9099,7 @@ mod tests {
         assert_eq!(kr1_fsl.len(), 1);
         assert_eq!(kr1_fsl.value_length(), 128);
         let kr1_i64 = kr1_fsl.values().as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(kr1_i64.null_count(), 0);
         for j in 0..128usize {
             assert_eq!(kr1_i64.value(j), j as i64);
         }
@@ -9106,10 +9107,12 @@ mod tests {
         let vr0 = vr.value(0);
         let vr0_i8 = vr0.as_any().downcast_ref::<Int8Array>().unwrap();
         assert_eq!(vr0_i8.len(), 1);
+        assert_eq!(vr0_i8.null_count(), 0);
         assert_eq!(vr0_i8.value(0), 1);
         let vr1 = vr.value(1);
         let vr1_i8 = vr1.as_any().downcast_ref::<Int8Array>().unwrap();
         assert_eq!(vr1_i8.len(), 16_384);
+        assert_eq!(vr1_i8.null_count(), 0);
         for i in 0..16_384usize {
             assert_eq!(vr1_i8.value(i), (i % 2) as i8);
         }
@@ -9454,6 +9457,7 @@ mod tests {
         assert_eq!(fa.value_length(), 16_384);
         let fa_dec = fa.values().as_any().downcast_ref::<Decimal128Array>().unwrap();
         assert_eq!(fa_dec.data_type(), &DataType::Decimal128(38, 0));
+        assert_eq!(fa_dec.null_count(), 0);
         for i in 0..16_384usize {
             assert_eq!(fa_dec.value(i), (i % 2) as i128);
         }
@@ -9471,9 +9475,599 @@ mod tests {
         let vd = ekv.column(1).as_any().downcast_ref::<Decimal128Array>().unwrap();
         assert_eq!(kd.data_type(), &DataType::Decimal128(9, 2));
         assert_eq!(vd.data_type(), &DataType::Decimal128(9, 2));
+        assert_eq!(kd.null_count(), 0);
+        assert_eq!(vd.null_count(), 0);
         for i in 0..128usize {
             assert_eq!(kd.value(i), (i as i128) * 100);
             assert_eq!(vd.value(i), (i as i128) * 200);
         }
+    }
+
+    /// Regression test for FA-P1-04 (Codex R19 §2):
+    /// `ArrowGeometry::PopulateSchema` -> `WriteCRS` (`arrow_type_extension.cpp:440-518`) writes
+    /// `ARROW:extension:metadata` holding full PROJJSON / WKT2 / catalog CRS definitions, with
+    /// simultaneous native buffers across `CoordinateReferenceSystem::TryConvert`, `yyjson_read_opts`,
+    /// `JSONWriter` (`yyjson_mut_doc`), `yyjson_mut_write_minify` (`6*str_len+16` reserve),
+    /// `ArrowSchemaMetadata::SerializeMetadata()`, and Rust `Schema::try_from(&ffi_schema)`.
+    /// 1. Exact Codex R19 §2.1 SQL (1 MiB PROJJSON `remarks`):
+    ///    - Under 1 MiB: rejects BEFORE native `duckdb_to_arrow_schema` (`arrow_schema_export_calls`
+    ///      delta == 0, balance == 0) across direct `introspect_prepared_schemas`, `GetFlightInfo`,
+    ///      `CreatePreparedStatement`, AND widened pooled `DoGet` (`VerifiedArrowStream::from_result`).
+    ///    - Under 16 MiB: direct introspection retains full `Field::metadata` (`>= 1 MiB`) and
+    ///      refunds to 0 on drop; `GetFlightInfo` -> `DoGet` and `CreatePreparedStatement` ->
+    ///      `ClosePreparedStatement` pass, verifying `"geoarrow.wkb"`, verbatim 1 MiB `remarks`,
+    ///      and exact `POINT(1 2)` WKB bytes.
+    /// 2. Small catalog CRS (`EPSG:4326`) & no-CRS (`'POINT(1 2)'::GEOMETRY`) pass under 1 MiB.
+    /// 3. Nested `GEOMETRY(1 MiB CRS)` inside `LIST<STRUCT<geom: GEOMETRY>>` rejects pre-export at
+    ///    1 MiB (`arrow_schema_export_calls == 0`) and passes end-to-end at 16 MiB.
+    /// 4. WKT2 CRS with JSON-escaped characters (`\n`, `\`) rejects pre-export at 1 MiB and passes
+    ///    at 16 MiB, verifying `"crs_type":"wkt2:2019"`, exact WKT2 text, and WKB `POINT(1 2)`.
+    #[tokio::test]
+    async fn test_r20_fa_p1_04_geometry_crs_schema_pre_export_admission() {
+        use arrow::array::{Array, BinaryArray, ListArray, StructArray};
+        use arrow::datatypes::DataType;
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_flight::error::FlightError;
+        use crate::engine::classify::classify_sql;
+        use crate::engine::schema::introspect_prepared_schemas;
+        use crate::engine::spool::MemoryBudget;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use futures::TryStreamExt;
+        use prost::Message as ProstMessage;
+
+        fn assert_wkb_point_1_2(wkb: &[u8], label: &str) {
+            assert_eq!(wkb.len(), 21, "{label}: expected 21-byte WKB Point, got {}", wkb.len());
+            let (geom_type, x, y) = match wkb[0] {
+                1 => (
+                    u32::from_le_bytes(wkb[1..5].try_into().unwrap()),
+                    f64::from_le_bytes(wkb[5..13].try_into().unwrap()),
+                    f64::from_le_bytes(wkb[13..21].try_into().unwrap()),
+                ),
+                0 => (
+                    u32::from_be_bytes(wkb[1..5].try_into().unwrap()),
+                    f64::from_be_bytes(wkb[5..13].try_into().unwrap()),
+                    f64::from_be_bytes(wkb[13..21].try_into().unwrap()),
+                ),
+                other => panic!("{label}: invalid WKB byte order {other}"),
+            };
+            assert_eq!(geom_type, 1, "{label}: expected WKB Point type 1");
+            assert_eq!(x, 1.0, "{label}: expected x == 1.0");
+            assert_eq!(y, 2.0, "{label}: expected y == 2.0");
+        }
+
+        async fn run_expect_schema_pre_export_reject(label: &str, sql: &str, budget_bytes: usize) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let prepared_store =
+                PreparedStore::new(60, engine.memory_budget.clone(), ms.metrics.clone());
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            // (a) Direct introspect_prepared_schemas
+            {
+                let raw = engine.open_raw_connection().unwrap();
+                let cls = classify_sql(sql);
+                let direct_budget = Arc::new(MemoryBudget::new(budget_bytes));
+                let before = direct_budget.arrow_schema_export_calls();
+                let err = introspect_prepared_schemas(&raw, sql, &cls, false, &direct_budget)
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("{label}/direct: expected pre-export rejection under {budget_bytes} B!")
+                    });
+                assert!(
+                    err.contains("RESOURCE_EXHAUSTED")
+                        && err.contains("Global execution memory budget exceeded"),
+                    "{label}/direct: unexpected error: {err}"
+                );
+                assert_eq!(
+                    direct_budget.arrow_schema_export_calls() - before,
+                    0,
+                    "{label}/direct: FA-P1-04 VIOLATED: duckdb_to_arrow_schema ran before reject!"
+                );
+                assert_eq!(direct_budget.used_bytes(), 0, "{label}/direct: leaked budget");
+            }
+
+            // (b) GetFlightInfo (CommandStatementQuery)
+            {
+                let before = engine.memory_budget.arrow_schema_export_calls();
+                let mut fi_req = Request::new(FlightDescriptor::default());
+                fi_req.extensions_mut().insert(auth.clone());
+                let st = get_flight_info_statement(
+                    &executor,
+                    &txns,
+                    &write_execs,
+                    &signer,
+                    CommandStatementQuery {
+                        query: sql.to_string(),
+                        transaction_id: None,
+                    },
+                    fi_req,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("{label}/GetFlightInfo: expected RESOURCE_EXHAUSTED under {budget_bytes} B!")
+                });
+                assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{label}/GetFlightInfo: {st:?}");
+                assert!(
+                    st.message().contains("Global execution memory budget exceeded"),
+                    "{label}/GetFlightInfo: unexpected message: {}",
+                    st.message()
+                );
+                assert_eq!(
+                    engine.memory_budget.arrow_schema_export_calls() - before,
+                    0,
+                    "{label}/GetFlightInfo: FA-P1-04 VIOLATED: duckdb_to_arrow_schema ran!"
+                );
+                assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}/GetFlightInfo: leaked budget");
+            }
+
+            // (c) CreatePreparedStatement
+            {
+                let before = engine.memory_budget.arrow_schema_export_calls();
+                let mut cp_req = Request::new(Action::default());
+                cp_req.extensions_mut().insert(auth);
+                let st = do_action_create_prepared_statement(
+                    &executor,
+                    &txns,
+                    &prepared_store,
+                    &signer,
+                    ActionCreatePreparedStatementRequest {
+                        query: sql.to_string(),
+                        transaction_id: None,
+                    },
+                    cp_req,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("{label}/CreatePrepared: expected RESOURCE_EXHAUSTED under {budget_bytes} B!")
+                });
+                assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{label}/CreatePrepared: {st:?}");
+                assert!(
+                    st.message().contains("Global execution memory budget exceeded"),
+                    "{label}/CreatePrepared: unexpected message: {}",
+                    st.message()
+                );
+                assert_eq!(
+                    engine.memory_budget.arrow_schema_export_calls() - before,
+                    0,
+                    "{label}/CreatePrepared: FA-P1-04 VIOLATED: duckdb_to_arrow_schema ran!"
+                );
+                assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}/CreatePrepared: leaked budget");
+            }
+        }
+
+        async fn run_expect_flight_ok(
+            label: &str,
+            sql: &str,
+            budget_bytes: usize,
+        ) -> (Vec<RecordBatch>, usize) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}/GetFlightInfo failed: {e:?}"))
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}/DoGet failed: {e:?}"))
+            .into_inner();
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                stream.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap_or_else(|e| panic!("{label}/stream decode failed: {e:?}"));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let peak = engine.memory_budget.peak_used_bytes();
+            assert!(
+                engine.memory_budget.arrow_schema_export_calls() >= 2,
+                "{label}: expected >= 2 schema exports"
+            );
+            assert!(
+                engine.memory_budget.arrow_chunk_export_calls() >= 1,
+                "{label}: expected >= 1 chunk export"
+            );
+            assert!(peak <= budget_bytes, "{label}: peak {peak} > {budget_bytes}");
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: leaked budget");
+            assert!(
+                ms.encode()
+                    .lines()
+                    .any(|l| l.trim() == "flight_sql_requests_total{method=\"DoGet\",status=\"OK\"} 1"),
+                "{label}: expected DoGet OK == 1"
+            );
+            (batches, peak)
+        }
+
+        // 1. Exact Codex R19 §2.1 SQL (1 MiB PROJJSON CRS remarks)
+        let sql_r19_geo = "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, '{\"type\":\"GeographicCRS\",\"name\":\"R19Local\",\"remarks\":\"' || repeat('x', 1048576) || '\"}') AS g";
+        run_expect_schema_pre_export_reject("R20_GEO_1M_CRS_1MiB", sql_r19_geo, 1_048_576).await;
+
+        // 1d. Direct introspect_prepared_schemas under 16 MiB: verifies exact post-import Field
+        //     metadata retention (>= 1 MiB, NOT 162 B!) and complete refund on drop.
+        {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 16 * 1024 * 1024;
+            let engine = Engine::open(cfg).unwrap();
+            let raw = engine.open_raw_connection().unwrap();
+            let cls = classify_sql(sql_r19_geo);
+            let direct_budget = Arc::new(MemoryBudget::new(16 * 1024 * 1024));
+            let info = introspect_prepared_schemas(&raw, sql_r19_geo, &cls, false, &direct_budget)
+                .unwrap();
+            assert_eq!(direct_budget.arrow_schema_export_calls(), 1);
+            let retained = info.schema_reservation.bytes();
+            assert!(
+                retained >= 1_048_576 && retained <= 1_100_000,
+                "expected post-import Field::metadata retention ~1 MiB, got {retained}"
+            );
+            assert_eq!(direct_budget.used_bytes(), retained);
+            let field = info.dataset_schema.field(0);
+            assert_eq!(field.name(), "g");
+            assert_eq!(
+                field.metadata().get("ARROW:extension:name").map(String::as_str),
+                Some("geoarrow.wkb")
+            );
+            let meta_raw = field.metadata().get("ARROW:extension:metadata").unwrap();
+            let meta_json: serde_json::Value = serde_json::from_str(meta_raw).unwrap();
+            assert_eq!(meta_json["crs_type"], "projjson");
+            assert_eq!(meta_json["crs"]["name"], "R19Local");
+            let remarks = meta_json["crs"]["remarks"].as_str().unwrap();
+            assert_eq!(remarks.len(), 1_048_576);
+            assert!(remarks.bytes().all(|b| b == b'x'));
+            drop(info);
+            assert_eq!(direct_budget.used_bytes(), 0);
+        }
+
+        // 1e. Full GetFlightInfo -> DoGet under 16 MiB
+        let (b_geo, p_geo) =
+            run_expect_flight_ok("R20_GEO_1M_CRS_16MiB", sql_r19_geo, 16 * 1024 * 1024).await;
+        assert!(p_geo > 1_048_576 && p_geo <= 16 * 1024 * 1024, "geo peak={p_geo}");
+        assert_eq!(b_geo.len(), 1);
+        let schema_geo = b_geo[0].schema();
+        let g_field = schema_geo.field(0);
+        assert_eq!(g_field.name(), "g");
+        assert_eq!(
+            g_field.metadata().get("ARROW:extension:name").map(String::as_str),
+            Some("geoarrow.wkb")
+        );
+        let g_meta: serde_json::Value =
+            serde_json::from_str(g_field.metadata().get("ARROW:extension:metadata").unwrap())
+                .unwrap();
+        assert_eq!(g_meta["crs_type"], "projjson");
+        assert_eq!(g_meta["crs"]["name"], "R19Local");
+        let g_remarks = g_meta["crs"]["remarks"].as_str().unwrap();
+        assert_eq!(g_remarks.len(), 1_048_576);
+        assert!(g_remarks.bytes().all(|b| b == b'x'));
+        let g_bin = b_geo[0].column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(g_bin.len(), 1);
+        assert_eq!(g_bin.null_count(), 0);
+        assert_wkb_point_1_2(g_bin.value(0), "R20_GEO_1M_CRS_16MiB");
+
+        // 1f. CreatePreparedStatement -> ClosePreparedStatement under 16 MiB retains metadata
+        //     while open and refunds cleanly to 0 on close.
+        {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 16 * 1024 * 1024;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let prepared_store =
+                PreparedStore::new(60, engine.memory_budget.clone(), ms.metrics.clone());
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+            let mut cp_req = Request::new(Action::default());
+            cp_req.extensions_mut().insert(auth.clone());
+            let res = do_action_create_prepared_statement(
+                &executor,
+                &txns,
+                &prepared_store,
+                &signer,
+                ActionCreatePreparedStatementRequest {
+                    query: sql_r19_geo.to_string(),
+                    transaction_id: None,
+                },
+                cp_req,
+            )
+            .await
+            .unwrap();
+            assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 1);
+            assert!(
+                engine.memory_budget.used_bytes() >= 1_048_576,
+                "PreparedStore must retain GEOMETRY CRS metadata reservation while open"
+            );
+            let mut close_req = Request::new(Action::default());
+            close_req.extensions_mut().insert(auth);
+            do_action_close_prepared_statement(
+                &executor,
+                &prepared_store,
+                &signer,
+                ActionClosePreparedStatementRequest {
+                    prepared_statement_handle: res.prepared_statement_handle,
+                },
+                close_req,
+            )
+            .await
+            .unwrap();
+            assert_eq!(engine.memory_budget.used_bytes(), 0);
+        }
+
+        // 1g. Widened pooled DoGet (`VerifiedArrowStream::from_result`): GetFlightInfo runs on a
+        //     tiny view (`SELECT 1 AS g`, export_calls 0 -> 1), then the view is swapped to the
+        //     1 MiB GEOMETRY CRS before DoGet -> DoGet MUST reject BEFORE `duckdb_to_arrow_schema`
+        //     (export_calls stays 1 -> 1, chunk_exports == 0, balance == 0)!
+        {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 1_048_576;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+            {
+                let conn = engine.open_dedicated_connection().unwrap();
+                conn.execute_batch("CREATE VIEW v_r20_geo_swap AS SELECT 1 AS g").unwrap();
+            }
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: "SELECT * FROM v_r20_geo_swap".into(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 1);
+            {
+                let conn = engine.open_dedicated_connection().unwrap();
+                conn.execute_batch(&format!("CREATE OR REPLACE VIEW v_r20_geo_swap AS {sql_r19_geo}"))
+                    .unwrap();
+            }
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let st = match do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            {
+                Err(st) => st,
+                Ok(resp) => {
+                    let mut stream = resp.into_inner();
+                    let mut first_err = None;
+                    let mut data_frames = 0usize;
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(fd) => {
+                                if !fd.data_body.is_empty() {
+                                    data_frames += 1;
+                                }
+                            }
+                            Err(st) => {
+                                first_err = Some(st);
+                                break;
+                            }
+                        }
+                    }
+                    drop(stream);
+                    assert_eq!(data_frames, 0);
+                    first_err.expect("widened GEOMETRY DoGet must reject under 1 MiB!")
+                }
+            };
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{st:?}");
+            assert!(st.message().contains("Global execution memory budget exceeded"));
+            assert_eq!(
+                engine.memory_budget.arrow_schema_export_calls(),
+                1,
+                "FA-P1-04 VIOLATED: DoGet called duckdb_to_arrow_schema on widened GEOMETRY CRS!"
+            );
+            assert_eq!(engine.memory_budget.arrow_chunk_export_calls(), 0);
+            assert_eq!(engine.memory_budget.used_bytes(), 0);
+        }
+
+        // 2a. Built-in system catalog CRS (`OGC:CRS84` -> expands via system catalog to PROJJSON)
+        //     AND unregistered authority code (`EPSG:4326` -> `authority_code`) under 1 MiB!
+        let sql_crs84 = "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, 'OGC:CRS84') AS g";
+        let (b_crs84, p_crs84) =
+            run_expect_flight_ok("R20_OGC_CRS84_1MiB", sql_crs84, 1_048_576).await;
+        assert!(p_crs84 <= 1_048_576, "crs84 peak={p_crs84}");
+        let crs84_schema = b_crs84[0].schema();
+        let crs84_field = crs84_schema.field(0);
+        assert_eq!(
+            crs84_field.metadata().get("ARROW:extension:name").map(String::as_str),
+            Some("geoarrow.wkb")
+        );
+        let crs84_meta: serde_json::Value =
+            serde_json::from_str(crs84_field.metadata().get("ARROW:extension:metadata").unwrap())
+                .unwrap();
+        assert_eq!(crs84_meta["crs_type"], "projjson");
+        assert_eq!(crs84_meta["crs"]["name"], "WGS 84 (CRS84)");
+        let crs84_bin = b_crs84[0].column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(crs84_bin.len(), 1);
+        assert_eq!(crs84_bin.null_count(), 0);
+        assert_wkb_point_1_2(crs84_bin.value(0), "R20_OGC_CRS84_1MiB");
+
+        let sql_epsg = "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, 'EPSG:4326') AS g";
+        let (b_epsg, p_epsg) = run_expect_flight_ok("R20_EPSG4326_1MiB", sql_epsg, 1_048_576).await;
+        assert!(p_epsg <= 1_048_576, "epsg peak={p_epsg}");
+        let epsg_schema = b_epsg[0].schema();
+        let epsg_field = epsg_schema.field(0);
+        assert_eq!(
+            epsg_field.metadata().get("ARROW:extension:name").map(String::as_str),
+            Some("geoarrow.wkb")
+        );
+        let epsg_meta: serde_json::Value =
+            serde_json::from_str(epsg_field.metadata().get("ARROW:extension:metadata").unwrap())
+                .unwrap();
+        assert_eq!(epsg_meta["crs_type"], "authority_code");
+        assert_eq!(epsg_meta["crs"], "EPSG:4326");
+        let epsg_bin = b_epsg[0].column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(epsg_bin.len(), 1);
+        assert_eq!(epsg_bin.null_count(), 0);
+        assert_wkb_point_1_2(epsg_bin.value(0), "R20_EPSG4326_1MiB");
+
+        // 2b. No-CRS GEOMETRY positive control under 1 MiB
+        let sql_nocrs = "SELECT 'POINT(1 2)'::GEOMETRY AS g";
+        let (b_no, p_no) = run_expect_flight_ok("R20_NOCRS_1MiB", sql_nocrs, 1_048_576).await;
+        assert!(p_no <= 1_048_576, "nocrs peak={p_no}");
+        let no_schema = b_no[0].schema();
+        let no_field = no_schema.field(0);
+        assert_eq!(
+            no_field.metadata().get("ARROW:extension:name").map(String::as_str),
+            Some("geoarrow.wkb")
+        );
+        assert_eq!(
+            no_field.metadata().get("ARROW:extension:metadata").map(String::as_str),
+            Some("{}")
+        );
+        let no_bin = b_no[0].column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(no_bin.len(), 1);
+        assert_eq!(no_bin.null_count(), 0);
+        assert_wkb_point_1_2(no_bin.value(0), "R20_NOCRS_1MiB");
+
+        // 3. Nested GEOMETRY(1 MiB CRS) inside LIST<STRUCT<geom: GEOMETRY>>
+        let sql_nested = "SELECT [struct_pack(geom := ST_SetCRS('POINT(1 2)'::GEOMETRY, '{\"type\":\"GeographicCRS\",\"name\":\"R19Local\",\"remarks\":\"' || repeat('x', 1048576) || '\"}'))] AS s";
+        run_expect_schema_pre_export_reject("R20_NESTED_GEO_1MiB", sql_nested, 1_048_576).await;
+        let (b_nest, p_nest) =
+            run_expect_flight_ok("R20_NESTED_GEO_16MiB", sql_nested, 16 * 1024 * 1024).await;
+        assert!(p_nest > 1_048_576 && p_nest <= 16 * 1024 * 1024, "nested peak={p_nest}");
+        let s_schema = b_nest[0].schema();
+        let DataType::List(list_item) = s_schema.field(0).data_type() else {
+            panic!("expected List, got {:?}", s_schema.field(0).data_type());
+        };
+        let DataType::Struct(struct_fields) = list_item.data_type() else {
+            panic!("expected Struct, got {:?}", list_item.data_type());
+        };
+        let nested_geo_field = &struct_fields[0];
+        assert_eq!(nested_geo_field.name(), "geom");
+        assert_eq!(
+            nested_geo_field.metadata().get("ARROW:extension:name").map(String::as_str),
+            Some("geoarrow.wkb")
+        );
+        let nested_meta: serde_json::Value = serde_json::from_str(
+            nested_geo_field.metadata().get("ARROW:extension:metadata").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(nested_meta["crs_type"], "projjson");
+        assert_eq!(nested_meta["crs"]["remarks"].as_str().unwrap().len(), 1_048_576);
+        let list_arr = b_nest[0].column(0).as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(list_arr.len(), 1);
+        assert_eq!(list_arr.null_count(), 0);
+        let elem = list_arr.value(0);
+        let st_arr = elem.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(st_arr.len(), 1);
+        assert_eq!(st_arr.null_count(), 0);
+        let st_bin = st_arr.column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(st_bin.len(), 1);
+        assert_eq!(st_bin.null_count(), 0);
+        assert_wkb_point_1_2(st_bin.value(0), "R20_NESTED_GEO_16MiB");
+
+        // 4. WKT2:2019 CRS with JSON-escaped characters (`\n`, `\`): rejects pre-export at 1 MiB,
+        //    passes at 16 MiB verifying `"crs_type":"wkt2:2019"`, exact WKT2 text, and WKB Point.
+        let sql_wkt2 = "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, 'GEOGCRS[\"R20Wkt\",DATUM[\"World Geodetic System 1984\",ELLIPSOID[\"WGS 84\",6378137,298.257223563]],CS[ellipsoidal,2],AXIS[\"lat\",north],AXIS[\"lon\",east],REMARK[\"' || repeat('a\\' || chr(10), 131072) || '\"]]') AS g";
+        run_expect_schema_pre_export_reject("R20_WKT2_GEO_1MiB", sql_wkt2, 1_048_576).await;
+        let (b_wkt, p_wkt) =
+            run_expect_flight_ok("R20_WKT2_GEO_16MiB", sql_wkt2, 16 * 1024 * 1024).await;
+        assert!(p_wkt > 1_048_576 && p_wkt <= 16 * 1024 * 1024, "wkt peak={p_wkt}");
+        let wkt_schema = b_wkt[0].schema();
+        let wkt_field = wkt_schema.field(0);
+        assert_eq!(
+            wkt_field.metadata().get("ARROW:extension:name").map(String::as_str),
+            Some("geoarrow.wkb")
+        );
+        let wkt_meta: serde_json::Value =
+            serde_json::from_str(wkt_field.metadata().get("ARROW:extension:metadata").unwrap())
+                .unwrap();
+        assert_eq!(wkt_meta["crs_type"], "wkt2:2019");
+        let wkt_str = wkt_meta["crs"].as_str().unwrap();
+        assert!(wkt_str.starts_with("GEOGCRS[\"R20Wkt\""));
+        assert!(wkt_str.contains(&"a\\\n".repeat(131_072)));
+        let wkt_bin = b_wkt[0].column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(wkt_bin.len(), 1);
+        assert_eq!(wkt_bin.null_count(), 0);
+        assert_wkb_point_1_2(wkt_bin.value(0), "R20_WKT2_GEO_16MiB");
     }
 }

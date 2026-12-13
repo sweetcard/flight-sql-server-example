@@ -392,8 +392,6 @@ pub async fn do_get_tables(
                                 Status::deadline_exceeded("GetTables exceeded metadata timeout")
                             } else if e == "INTERRUPT_CANCELLED" {
                                 Status::cancelled("GetTables interrupted")
-                            } else if let Some(rest) = e.strip_prefix("RESOURCE_EXHAUSTED:") {
-                                Status::resource_exhausted(sanitize_error_message(rest.trim()))
                             } else {
                                 Status::internal(sanitize_error_message(&e))
                             }
@@ -401,15 +399,13 @@ pub async fn do_get_tables(
 
                     let mut table_rows: Vec<(String, String, String, String)> = Vec::new();
                     for batch_res in &mut list_stream {
-                        let (batch, _batch_mem_res) = batch_res.map_err(|e| {
+                        let batch = batch_res.map_err(|e| {
                             if e.contains("INTERRUPT") || e.contains("Interrupted") {
                                 if cancel_ctx.timed_out.load(std::sync::atomic::Ordering::Acquire) {
                                     Status::deadline_exceeded("GetTables exceeded metadata timeout")
                                 } else {
                                     Status::cancelled("GetTables interrupted")
                                 }
-                            } else if let Some(rest) = e.strip_prefix("RESOURCE_EXHAUSTED:") {
-                                Status::resource_exhausted(sanitize_error_message(rest.trim()))
                             } else {
                                 Status::internal(sanitize_error_message(&e))
                             }

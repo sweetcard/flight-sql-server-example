@@ -15,9 +15,8 @@ RUN mkdir -p src && \
     rm -rf src
 
 # Copy actual source and build with --locked (invalidate dummy-main fingerprint & binary)
-COPY rust-poc/build.rs ./
 COPY rust-poc/src/ src/
-RUN touch src/main.rs build.rs && \
+RUN touch src/main.rs && \
     rm -rf target/release/flight_sql_server target/release/deps/flight_sql_* target/release/.fingerprint/flight-sql-poc-* && \
     cargo build --locked --release --bin flight_sql_server
 

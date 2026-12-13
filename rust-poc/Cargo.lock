@@ -927,7 +927,6 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "bytes",
- "cc",
  "clap",
  "dashmap",
  "deadpool",

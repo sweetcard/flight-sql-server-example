@@ -87,57 +87,168 @@ static inline bool flight_checked_mul(uint64_t a, uint64_t b, uint64_t *out) {
     return true;
 }
 
+static inline bool flight_parse_hex4(const char *p, uint64_t avail, uint32_t *out) {
+    if (avail < 4ULL) {
+        return false;
+    }
+    uint32_t v = 0;
+    for (uint64_t k = 0; k < 4ULL; ++k) {
+        const unsigned char c = static_cast<unsigned char>(p[k]);
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9') {
+            d = static_cast<uint32_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = static_cast<uint32_t>(10 + (c - 'a'));
+        } else if (c >= 'A' && c <= 'F') {
+            d = static_cast<uint32_t>(10 + (c - 'A'));
+        } else {
+            return false;
+        }
+        v = (v << 4U) | d;
+    }
+    *out = v;
+    return true;
+}
+
+// Exact constant-space simulator of yyjson_str_pool (`yyjson.hpp:5332-5345`, `yyjson.cpp:310-311`,
+// `1344-1368`, `1430-1431`), tracking next planned chunk size, remaining capacity in current chunk,
+// and total allocated chunk bytes across the exact string sequence written by
+// `ArrowGeometry::PopulateSchema -> WriteCRS(PROJJSON)`.
+struct FlightYyjsonStrPoolSim {
+    static constexpr uint64_t INIT_CHUNK = 0x100ULL;
+    static constexpr uint64_t MAX_CHUNK = 0x10000000ULL;
+    static constexpr uint64_t CHUNK_HDR = 16ULL;
+    uint64_t chunk_size = INIT_CHUNK;
+    uint64_t rem = 0;
+    uint64_t total_alloc = 0;
+
+    bool alloc_str(uint64_t decoded_len) {
+        uint64_t need = 0;
+        if (!flight_checked_add(decoded_len, 1ULL, &need)) {
+            return false;
+        }
+        // Exact mirror of `unsafe_yyjson_mut_str_alc`: `(size_t)(pool->end - pool->cur) <= len`.
+        if (rem <= decoded_len) {
+            uint64_t req_chunk = 0;
+            if (!flight_checked_add(need, CHUNK_HDR, &req_chunk)) {
+                return false;
+            }
+            uint64_t sz = std::max<uint64_t>(chunk_size, req_chunk);
+            if (!flight_checked_add(total_alloc, sz, &total_alloc)) {
+                return false;
+            }
+            rem = sz - CHUNK_HDR;
+            chunk_size = (chunk_size >= MAX_CHUNK / 2ULL) ? MAX_CHUNK : (chunk_size * 2ULL);
+        }
+        rem -= need;
+        return true;
+    }
+};
+
 // Zero-alloc upper bound for ArrowGeometry::PopulateSchema -> WriteCRS(PROJJSON) +
-// JSONDocument::TryParse (yyjson_read_opts) + JSONWriter::CreateCopy (yyjson_val_mut_copy) +
+// JSONDocument::TryParse (yyjson_read_opts) + JSONWriter::CreateCopy (yyjson_val_mut_copy with
+// exact str_pool chunk simulation & 3-chunk val_pool upper bound) +
 // JSONWriter::ToString (yyjson_mut_write_minify with 6*str_len+16 reserve + std::string copy) +
 // ArrowSchemaMetadata::AddOption/SerializeMetadata + Rust Schema::try_from(&ffi_schema).
 static bool flight_bound_projjson_schema_meta(const char *data, uint64_t len,
                                               uint64_t converted_copy_bytes,
                                               uint64_t *out_peak, uint64_t *out_resident) {
     bool in_str = false;
-    bool escaped = false;
     bool in_num = false;
     uint64_t cur_str_len = 0;
     uint64_t max_str_len = 0;
     uint64_t second_max_str_len = 0;
-    uint64_t total_str_bytes = 0;
-    uint64_t num_strings = 0;
     uint64_t num_numbers = 0;
     uint64_t struct_chars = 0;
     uint64_t depth = 0;
     uint64_t max_depth = 0;
 
-    auto record_str = [&](uint64_t slen) {
-        num_strings++;
-        total_str_bytes += slen;
-        if (slen >= max_str_len) {
-            second_max_str_len = max_str_len;
-            max_str_len = slen;
-        } else if (slen > second_max_str_len) {
-            second_max_str_len = slen;
+    // Exact string allocation order in `WriteCRS(PROJJSON)` (`arrow_type_extension.cpp:465-466`):
+    // 1. `root.AddString("crs_type", "projjson")` -> "crs_type" (8), "projjson" (8)
+    // 2. `writer.CreateCopy(projjson_doc->GetRoot())` -> all PROJJSON strings in document order
+    // 3. `root.Add("crs", copy)` -> "crs" (3) AFTER `CreateCopy` completes!
+    FlightYyjsonStrPoolSim pool_sim;
+    if (!pool_sim.alloc_str(8ULL) || !pool_sim.alloc_str(8ULL)) {
+        return false;
+    }
+
+    auto record_str = [&](uint64_t decoded_len) -> bool {
+        if (!pool_sim.alloc_str(decoded_len)) {
+            return false;
         }
+        if (decoded_len >= max_str_len) {
+            second_max_str_len = max_str_len;
+            max_str_len = decoded_len;
+        } else if (decoded_len > second_max_str_len) {
+            second_max_str_len = decoded_len;
+        }
+        return true;
     };
 
     for (uint64_t i = 0; i < len; ++i) {
         const unsigned char c = static_cast<unsigned char>(data[i]);
         if (in_str) {
-            if (escaped) {
-                escaped = false;
-                cur_str_len++;
-            } else if (c == '\\') {
-                escaped = true;
-                cur_str_len++;
+            if (c == '\\') {
+                if (i + 1ULL >= len) {
+                    return false;
+                }
+                ++i;
+                const unsigned char esc = static_cast<unsigned char>(data[i]);
+                if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' ||
+                    esc == 'n' || esc == 'r' || esc == 't') {
+                    if (!flight_checked_add(cur_str_len, 1ULL, &cur_str_len)) {
+                        return false;
+                    }
+                } else if (esc == 'u') {
+                    uint32_t u1 = 0;
+                    if (!flight_parse_hex4(data + i + 1ULL, len - i - 1ULL, &u1)) {
+                        return false;
+                    }
+                    i += 4ULL;
+                    uint64_t utf8_bytes = 0;
+                    if (u1 >= 0xD800U && u1 <= 0xDBFFU) {
+                        if (len - i - 1ULL < 6ULL || data[i + 1ULL] != '\\' ||
+                            data[i + 2ULL] != 'u') {
+                            return false;
+                        }
+                        uint32_t u2 = 0;
+                        if (!flight_parse_hex4(data + i + 3ULL, len - i - 3ULL, &u2) ||
+                            u2 < 0xDC00U || u2 > 0xDFFFU) {
+                            return false;
+                        }
+                        i += 6ULL;
+                        utf8_bytes = 4ULL;
+                    } else if (u1 >= 0xDC00U && u1 <= 0xDFFFU) {
+                        return false;
+                    } else if (u1 <= 0x007FU) {
+                        utf8_bytes = 1ULL;
+                    } else if (u1 <= 0x07FFU) {
+                        utf8_bytes = 2ULL;
+                    } else {
+                        utf8_bytes = 3ULL;
+                    }
+                    if (!flight_checked_add(cur_str_len, utf8_bytes, &cur_str_len)) {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
             } else if (c == '"') {
                 in_str = false;
-                record_str(cur_str_len);
+                if (!record_str(cur_str_len)) {
+                    return false;
+                }
                 cur_str_len = 0;
+            } else if (c < 0x20U) {
+                return false;
             } else {
-                cur_str_len++;
+                if (!flight_checked_add(cur_str_len, 1ULL, &cur_str_len)) {
+                    return false;
+                }
             }
         } else {
             if (c == '"') {
                 in_str = true;
-                escaped = false;
                 in_num = false;
                 cur_str_len = 0;
             } else if (c == '{' || c == '[') {
@@ -167,7 +278,11 @@ static bool flight_bound_projjson_schema_meta(const char *data, uint64_t len,
         }
     }
     if (in_str) {
-        record_str(cur_str_len);
+        return false;
+    }
+    // Final outer key `"crs"` copied by `root.Add("crs", copy)` AFTER `CreateCopy` completes!
+    if (!pool_sim.alloc_str(3ULL)) {
+        return false;
     }
 
     uint64_t val_bound = 0, val_needed = 0, num_expand = 0, ser_len = 0;
@@ -192,23 +307,23 @@ static bool flight_bound_projjson_schema_meta(const char *data, uint64_t len,
     }
     uint64_t val_hdr_peak = (val_needed <= init_pretty_alc)
                                 ? init_val_bytes
-                                : std::max(init_val_bytes, grow_val_bytes);
+                                : std::max<uint64_t>(init_val_bytes, grow_val_bytes);
     if (!flight_checked_add(read_hdr_bytes, val_hdr_peak, &yyjson_read_peak)) {
         return false;
     }
 
-    // 2. JSONWriter (yyjson_mut_doc): str_pool (doubling chunks) + val_pool (24 B/mut_val).
-    uint64_t other_str_bytes = total_str_bytes - max_str_len;
-    uint64_t other_str_2x = 0, str_meta = 0, str_pool_peak = 0;
-    uint64_t val_pool_body = 0, val_pool_peak = 0, writer_peak = 0;
-    if (!flight_checked_mul(other_str_bytes, 2ULL, &other_str_2x) ||
-        !flight_checked_mul(num_strings, 24ULL, &str_meta) ||
-        !flight_checked_add(max_str_len, other_str_2x, &str_pool_peak) ||
-        !flight_checked_add(str_pool_peak, str_meta, &str_pool_peak) ||
-        !flight_checked_add(str_pool_peak, 512ULL, &str_pool_peak) ||
-        !flight_checked_mul(val_needed, 24ULL, &val_pool_body) ||
-        !flight_checked_add(val_pool_body, 448ULL, &val_pool_peak) ||
-        !flight_checked_add(str_pool_peak, val_pool_peak, &writer_peak) ||
+    // 2. JSONWriter (yyjson_mut_doc):
+    //    - str_pool: exact chunk sum from `FlightYyjsonStrPoolSim`
+    //    - val_pool: Chunk 1 (384 B, 16*24) + Chunk 2 (`CreateCopy` contiguous block, min 768 B) +
+    //      Chunk 3 (1536 B when trailing `"crs"` key overflows Chunk 2)
+    uint64_t val_plus_one = 0, val_chunk2_raw = 0, val_pool_peak = 0, writer_peak = 0;
+    if (!flight_checked_add(val_needed, 1ULL, &val_plus_one) ||
+        !flight_checked_mul(val_plus_one, 24ULL, &val_chunk2_raw)) {
+        return false;
+    }
+    uint64_t val_chunk2 = std::max<uint64_t>(768ULL, val_chunk2_raw);
+    if (!flight_checked_add(384ULL + 1536ULL, val_chunk2, &val_pool_peak) ||
+        !flight_checked_add(pool_sim.total_alloc, val_pool_peak, &writer_peak) ||
         !flight_checked_add(writer_peak, 512ULL, &writer_peak)) {
         return false;
     }
@@ -220,10 +335,15 @@ static bool flight_bound_projjson_schema_meta(const char *data, uint64_t len,
         return false;
     }
 
-    // Phase 2 & 3: yyjson_mut_write_minify (yyjson.cpp:8963-9036) + std::string result(json, len).
-    uint64_t write_init = 0, depth_plus = 0, ctx_bytes = 0;
+    // Phase 2 & 3: yyjson_mut_write_minify (yyjson.cpp:8923-9036) + std::string result(json, len).
+    // `yyjson_mut_doc_estimated_val_num` sums Chunk 1 (15) + Chunk 2 (max(31, n)) + Chunk 3 (1).
+    uint64_t est_val_plus = 0, write_init = 0, depth_plus = 0, ctx_bytes = 0;
     uint64_t ext_max = 0, ext_second = 0;
-    if (!flight_checked_mul(val_needed, 18ULL, &write_init) ||
+    if (!flight_checked_add(val_needed, 16ULL, &est_val_plus)) {
+        return false;
+    }
+    uint64_t est_val_upper = std::max<uint64_t>(48ULL, est_val_plus);
+    if (!flight_checked_mul(est_val_upper, 18ULL, &write_init) ||
         !flight_checked_add(write_init, 128ULL, &write_init) ||
         !flight_checked_add(max_depth, 4ULL, &depth_plus) ||
         !flight_checked_mul(depth_plus, 32ULL, &ctx_bytes) ||
@@ -237,8 +357,11 @@ static bool flight_bound_projjson_schema_meta(const char *data, uint64_t len,
     uint64_t other_out = (ser_len > max_str_len) ? (ser_len - max_str_len) : 0ULL;
     uint64_t pre_base = 0, pre_old_scaled = 0, after_1 = 0, b_post = 0;
     if (!flight_checked_add(other_out, ext_second, &pre_base) ||
-        !flight_checked_add(pre_base, ctx_bytes, &pre_base) ||
-        !flight_checked_add(pre_base, pre_base / 2ULL, &pre_old_scaled) ||
+        !flight_checked_add(pre_base, ctx_bytes, &pre_base)) {
+        return false;
+    }
+    uint64_t pre_inc = std::max<uint64_t>(pre_base / 2ULL, ext_second);
+    if (!flight_checked_add(pre_base, pre_inc, &pre_old_scaled) ||
         !flight_checked_add(pre_old_scaled, 64ULL, &pre_old_scaled)) {
         return false;
     }
@@ -264,7 +387,7 @@ static bool flight_bound_projjson_schema_meta(const char *data, uint64_t len,
             return false;
         }
         write_final_cap = post_new;
-        write_realloc_peak = std::max(write_realloc_peak, post_pair);
+        write_realloc_peak = std::max<uint64_t>(write_realloc_peak, post_pair);
     }
 
     uint64_t phase2 = 0, phase3 = 0, ser_2x = 0, phase4 = 0, phase5 = 0;
@@ -322,7 +445,7 @@ static bool flight_bound_string_crs_schema_meta(const char *p1, uint64_t n1,
     if (!flight_checked_add(n1, n2, &total_len) ||
         !flight_checked_add(total_len, extra_sep, &total_len) ||
         !flight_checked_add(escaped_len, 96ULL, &ser_len) ||
-        !flight_checked_add(total_len, 1024ULL, &writer_peak) ||
+        !flight_checked_add(total_len, 2048ULL, &writer_peak) ||
         !flight_checked_mul(total_len, 6ULL, &write_buf_cap) ||
         !flight_checked_add(write_buf_cap, 384ULL, &write_buf_cap) ||
         !flight_checked_add(converted_copy_bytes, writer_peak, &phase_copy) ||
@@ -585,7 +708,7 @@ extern "C" int32_t flight_duckdb_geometry_schema_meta_bound(const void *logical_
 
             // 2e. Catalog SRID expansion (`name.GetIdentifierName()`).
             if (crs_entry) {
-                const std::string srid_name = crs_entry->name.GetIdentifierName();
+                const auto &srid_name = crs_entry->name.GetIdentifierName();
                 uint64_t s_len = static_cast<uint64_t>(srid_name.size());
                 uint64_t conv_copy =
                     static_cast<uint64_t>(sizeof(duckdb::CoordinateReferenceSystem));

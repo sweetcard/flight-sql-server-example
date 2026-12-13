@@ -9575,6 +9575,7 @@ mod tests {
                     0,
                     "{label}/direct: FA-P1-04 VIOLATED: duckdb_to_arrow_schema ran before reject!"
                 );
+                assert_eq!(direct_budget.arrow_chunk_export_calls(), 0, "{label}/direct: chunk export ran");
                 assert_eq!(direct_budget.used_bytes(), 0, "{label}/direct: leaked budget");
             }
 
@@ -9610,6 +9611,7 @@ mod tests {
                     0,
                     "{label}/GetFlightInfo: FA-P1-04 VIOLATED: duckdb_to_arrow_schema ran!"
                 );
+                assert_eq!(engine.memory_budget.arrow_chunk_export_calls(), 0, "{label}/GetFlightInfo: chunk export ran");
                 assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}/GetFlightInfo: leaked budget");
             }
 
@@ -9645,6 +9647,7 @@ mod tests {
                     0,
                     "{label}/CreatePrepared: FA-P1-04 VIOLATED: duckdb_to_arrow_schema ran!"
                 );
+                assert_eq!(engine.memory_budget.arrow_chunk_export_calls(), 0, "{label}/CreatePrepared: chunk export ran");
                 assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}/CreatePrepared: leaked budget");
             }
         }
@@ -9833,6 +9836,23 @@ mod tests {
                 engine.memory_budget.used_bytes() >= 1_048_576,
                 "PreparedStore must retain GEOMETRY CRS metadata reservation while open"
             );
+            // R20-P2-01: Decode `res.dataset_schema` IPC response and verify full verbatim metadata!
+            let prep_schema =
+                Schema::try_from(IpcMessage(res.dataset_schema.clone())).unwrap();
+            let prep_field = prep_schema.field(0);
+            assert_eq!(prep_field.name(), "g");
+            assert_eq!(
+                prep_field.metadata().get("ARROW:extension:name").map(String::as_str),
+                Some("geoarrow.wkb")
+            );
+            let prep_meta: serde_json::Value = serde_json::from_str(
+                prep_field.metadata().get("ARROW:extension:metadata").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(prep_meta["crs_type"], "projjson");
+            assert_eq!(prep_meta["crs"]["name"], "R19Local");
+            let expected_1m_x = "x".repeat(1_048_576);
+            assert_eq!(prep_meta["crs"]["remarks"].as_str(), Some(expected_1m_x.as_str()));
             let mut close_req = Request::new(Action::default());
             close_req.extensions_mut().insert(auth);
             do_action_close_prepared_statement(
@@ -10008,6 +10028,50 @@ mod tests {
         assert_eq!(no_bin.null_count(), 0);
         assert_wkb_point_1_2(no_bin.value(0), "R20_NOCRS_1MiB");
 
+        // R20-P2-01 verbatim metadata helpers + negative self-tests (same-length byte swap & tail truncation)
+        fn verify_projjson_remarks_verbatim(
+            meta_json: &serde_json::Value,
+            expected_name: &str,
+            expected_remarks: &str,
+        ) -> Result<(), String> {
+            if meta_json["crs_type"] != "projjson" {
+                return Err(format!("expected projjson, got {}", meta_json["crs_type"]));
+            }
+            if meta_json["crs"]["name"] != expected_name {
+                return Err(format!("expected name {expected_name}, got {}", meta_json["crs"]["name"]));
+            }
+            let actual = meta_json["crs"]["remarks"]
+                .as_str()
+                .ok_or_else(|| "missing remarks string".to_string())?;
+            if actual != expected_remarks {
+                return Err(format!(
+                    "remarks mismatch (actual len {}, expected len {})",
+                    actual.len(),
+                    expected_remarks.len()
+                ));
+            }
+            Ok(())
+        }
+        fn verify_wkt2_verbatim(
+            meta_json: &serde_json::Value,
+            expected_wkt2: &str,
+        ) -> Result<(), String> {
+            if meta_json["crs_type"] != "wkt2:2019" {
+                return Err(format!("expected wkt2:2019, got {}", meta_json["crs_type"]));
+            }
+            let actual = meta_json["crs"]
+                .as_str()
+                .ok_or_else(|| "missing wkt2 string".to_string())?;
+            if actual != expected_wkt2 {
+                return Err(format!(
+                    "wkt2 mismatch (actual len {}, expected len {})",
+                    actual.len(),
+                    expected_wkt2.len()
+                ));
+            }
+            Ok(())
+        }
+
         // 3. Nested GEOMETRY(1 MiB CRS) inside LIST<STRUCT<geom: GEOMETRY>>
         let sql_nested = "SELECT [struct_pack(geom := ST_SetCRS('POINT(1 2)'::GEOMETRY, '{\"type\":\"GeographicCRS\",\"name\":\"R19Local\",\"remarks\":\"' || repeat('x', 1048576) || '\"}'))] AS s";
         run_expect_schema_pre_export_reject("R20_NESTED_GEO_1MiB", sql_nested, 1_048_576).await;
@@ -10031,8 +10095,17 @@ mod tests {
             nested_geo_field.metadata().get("ARROW:extension:metadata").unwrap(),
         )
         .unwrap();
-        assert_eq!(nested_meta["crs_type"], "projjson");
-        assert_eq!(nested_meta["crs"]["remarks"].as_str().unwrap().len(), 1_048_576);
+        let expected_nested_remarks = "x".repeat(1_048_576);
+        verify_projjson_remarks_verbatim(&nested_meta, "R19Local", &expected_nested_remarks)
+            .unwrap();
+        // Negative verifier self-test: same-length single-byte swap ('x' -> 'y') MUST fail!
+        let mut swapped_remarks = expected_nested_remarks.clone();
+        swapped_remarks.replace_range(524_288..524_289, "y");
+        assert_eq!(swapped_remarks.len(), expected_nested_remarks.len());
+        assert!(
+            verify_projjson_remarks_verbatim(&nested_meta, "R19Local", &swapped_remarks).is_err(),
+            "R20-P2-01 verifier must reject same-length byte substitution"
+        );
         let list_arr = b_nest[0].column(0).as_any().downcast_ref::<ListArray>().unwrap();
         assert_eq!(list_arr.len(), 1);
         assert_eq!(list_arr.null_count(), 0);
@@ -10046,7 +10119,7 @@ mod tests {
         assert_wkb_point_1_2(st_bin.value(0), "R20_NESTED_GEO_16MiB");
 
         // 4. WKT2:2019 CRS with JSON-escaped characters (`\n`, `\`): rejects pre-export at 1 MiB,
-        //    passes at 16 MiB verifying `"crs_type":"wkt2:2019"`, exact WKT2 text, and WKB Point.
+        //    passes at 16 MiB verifying `"crs_type":"wkt2:2019"`, exact full WKT2 text, and WKB Point.
         let sql_wkt2 = "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, 'GEOGCRS[\"R20Wkt\",DATUM[\"World Geodetic System 1984\",ELLIPSOID[\"WGS 84\",6378137,298.257223563]],CS[ellipsoidal,2],AXIS[\"lat\",north],AXIS[\"lon\",east],REMARK[\"' || repeat('a\\' || chr(10), 131072) || '\"]]') AS g";
         run_expect_schema_pre_export_reject("R20_WKT2_GEO_1MiB", sql_wkt2, 1_048_576).await;
         let (b_wkt, p_wkt) =
@@ -10061,13 +10134,441 @@ mod tests {
         let wkt_meta: serde_json::Value =
             serde_json::from_str(wkt_field.metadata().get("ARROW:extension:metadata").unwrap())
                 .unwrap();
-        assert_eq!(wkt_meta["crs_type"], "wkt2:2019");
-        let wkt_str = wkt_meta["crs"].as_str().unwrap();
-        assert!(wkt_str.starts_with("GEOGCRS[\"R20Wkt\""));
-        assert!(wkt_str.contains(&"a\\\n".repeat(131_072)));
+        let expected_wkt2 = format!(
+            "GEOGCRS[\"R20Wkt\",DATUM[\"World Geodetic System 1984\",ELLIPSOID[\"WGS 84\",6378137,298.257223563]],CS[ellipsoidal,2],AXIS[\"lat\",north],AXIS[\"lon\",east],REMARK[\"{}\"]]",
+            "a\\\n".repeat(131_072)
+        );
+        verify_wkt2_verbatim(&wkt_meta, &expected_wkt2).unwrap();
+        // Negative verifier self-test: trailing-byte truncation MUST fail!
+        let truncated_wkt2 = &expected_wkt2[..expected_wkt2.len() - 1];
+        assert!(
+            verify_wkt2_verbatim(&wkt_meta, truncated_wkt2).is_err(),
+            "R20-P2-01 verifier must reject trailing WKT2 truncation"
+        );
         let wkt_bin = b_wkt[0].column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
         assert_eq!(wkt_bin.len(), 1);
         assert_eq!(wkt_bin.null_count(), 0);
         assert_wkb_point_1_2(wkt_bin.value(0), "R20_WKT2_GEO_16MiB");
+    }
+
+    /// Regression test for FA-P1-04 (Codex R20 §2):
+    /// Exact constant-space `yyjson_str_pool` chunk simulation & 3-chunk `val_pool` upper bound
+    /// in `build.rs` (`FlightYyjsonStrPoolSim`):
+    /// 1. Exact Codex R20 §2.1 SQL (130 x 255 B `'a'` + trailing 110,000 B `'x'`, where trailing
+    ///    outer `"crs"` key forces a fresh 131,072 B chunk for total 306,369 B `str_pool`):
+    ///    - Under 1 MiB: rejected BEFORE `duckdb_to_arrow_schema` across direct introspection,
+    ///      `GetFlightInfo`, `CreatePreparedStatement`, and view-swapped pooled `DoGet`
+    ///      (schema export delta == 0, chunk exports == 0, balance == 0).
+    ///    - Under 2 MiB: passes `GetFlightInfo -> DoGet` and `CreatePreparedStatement -> Close`,
+    ///      verifying decoded IPC `dataset_schema`, all 130 `'a'*255` items, verbatim 110,000 `'x'`,
+    ///      21 B WKB `POINT(1 2)`, and complete refund to 0 on close.
+    /// 2. Order-sensitive control: moving the 110,000 B `'x'` string BEFORE the 130 x 255 B array
+    ///    avoids the trailing 131,072 B chunk (`str_pool` 174,785 B vs 306,369 B) and passes
+    ///    end-to-end at 1 MiB with full verbatim content verification!
+    /// 3. Exact 1-byte chunk remainder boundary: 65,515 B trailing string leaves 4 B remaining
+    ///    so `"crs"` (3 B + NUL) fits in chunk 9, whereas 65,516 B leaves 3 B and jumps by
+    ///    `>= 131,072 B` to allocate chunk 10 — verified on BOTH plain ASCII and `\u0041`-escaped
+    ///    strings (proving RFC 8259 decoded-length simulation)!
+    #[tokio::test]
+    async fn test_r21_fa_p1_04_projjson_str_pool_chunk_boundaries() {
+        use arrow::array::{Array, BinaryArray};
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_flight::error::FlightError;
+        use crate::engine::classify::classify_sql;
+        use crate::engine::schema::introspect_prepared_schemas;
+        use crate::engine::spool::MemoryBudget;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use futures::TryStreamExt;
+        use prost::Message as ProstMessage;
+
+        fn assert_wkb_point_1_2(wkb: &[u8], label: &str) {
+            assert_eq!(wkb.len(), 21, "{label}: expected 21B WKB, got {}", wkb.len());
+            let (gtype, x, y) = match wkb[0] {
+                1 => (
+                    u32::from_le_bytes(wkb[1..5].try_into().unwrap()),
+                    f64::from_le_bytes(wkb[5..13].try_into().unwrap()),
+                    f64::from_le_bytes(wkb[13..21].try_into().unwrap()),
+                ),
+                0 => (
+                    u32::from_be_bytes(wkb[1..5].try_into().unwrap()),
+                    f64::from_be_bytes(wkb[5..13].try_into().unwrap()),
+                    f64::from_be_bytes(wkb[13..21].try_into().unwrap()),
+                ),
+                other => panic!("{label}: invalid WKB byte order {other}"),
+            };
+            assert_eq!((gtype, x, y), (1, 1.0, 2.0), "{label}: unexpected WKB point");
+        }
+
+        fn verify_r20_crs_metadata(
+            schema: &Schema,
+            expected_extra_elem: &str,
+            expected_remarks_len: usize,
+            label: &str,
+        ) {
+            let f = schema.field(0);
+            assert_eq!(f.name(), "g", "{label}");
+            assert_eq!(
+                f.metadata().get("ARROW:extension:name").map(String::as_str),
+                Some("geoarrow.wkb"),
+                "{label}"
+            );
+            let meta: serde_json::Value =
+                serde_json::from_str(f.metadata().get("ARROW:extension:metadata").unwrap())
+                    .unwrap();
+            assert_eq!(meta["crs_type"], "projjson", "{label}");
+            assert_eq!(meta["crs"]["name"], "R19Local", "{label}");
+            let extras = meta["crs"]["extras"].as_array().unwrap();
+            assert_eq!(extras.len(), 130, "{label}: expected 130 extras");
+            for (idx, item) in extras.iter().enumerate() {
+                assert_eq!(
+                    item.as_str(),
+                    Some(expected_extra_elem),
+                    "{label}: extras[{idx}] mismatch"
+                );
+            }
+            let expected_remarks = "x".repeat(expected_remarks_len);
+            assert_eq!(
+                meta["crs"]["remarks"].as_str(),
+                Some(expected_remarks.as_str()),
+                "{label}: remarks mismatch"
+            );
+        }
+
+        async fn run_flight_ok(label: &str, sql: &str, budget_bytes: usize) -> (Vec<RecordBatch>, usize) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}/GetFlightInfo failed: {e:?}"))
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}/DoGet failed: {e:?}"))
+            .into_inner();
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                stream.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap_or_else(|e| panic!("{label}/stream failed: {e:?}"));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let peak = engine.memory_budget.peak_used_bytes();
+            assert!(peak <= budget_bytes, "{label}: peak {peak} > {budget_bytes}");
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: leaked budget");
+            (batches, peak)
+        }
+
+        // 1. Exact Codex R20 §2.1 SQL (130 x 255 B 'a' + trailing 110,000 B 'x')
+        let sql_r20_trailing = "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, '{\"type\":\"GeographicCRS\",\"name\":\"R19Local\",\"extras\":[' || repeat('\"' || repeat('a', 255) || '\",', 129) || '\"' || repeat('a', 255) || '\"],\"remarks\":\"' || repeat('x', 110000) || '\"}') AS g";
+
+        // 1a..1d: ALL FOUR entry points MUST reject under 1 MiB BEFORE duckdb_to_arrow_schema!
+        {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 1_048_576;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let prepared_store =
+                PreparedStore::new(60, engine.memory_budget.clone(), ms.metrics.clone());
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            // (1a) Direct introspect_prepared_schemas
+            {
+                let raw = engine.open_raw_connection().unwrap();
+                let cls = classify_sql(sql_r20_trailing);
+                let direct_budget = Arc::new(MemoryBudget::new(1_048_576));
+                let err = introspect_prepared_schemas(&raw, sql_r20_trailing, &cls, false, &direct_budget)
+                    .err()
+                    .expect("R20 §2.1 direct introspection must reject under 1 MiB!");
+                assert!(err.contains("RESOURCE_EXHAUSTED") && err.contains("Global execution memory budget exceeded"), "{err}");
+                assert_eq!(direct_budget.arrow_schema_export_calls(), 0);
+                assert_eq!(direct_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(direct_budget.used_bytes(), 0);
+            }
+
+            // (1b) GetFlightInfo
+            {
+                let mut fi_req = Request::new(FlightDescriptor::default());
+                fi_req.extensions_mut().insert(auth.clone());
+                let st = get_flight_info_statement(
+                    &executor,
+                    &txns,
+                    &write_execs,
+                    &signer,
+                    CommandStatementQuery {
+                        query: sql_r20_trailing.to_string(),
+                        transaction_id: None,
+                    },
+                    fi_req,
+                )
+                .await
+                .err()
+                .expect("R20 §2.1 GetFlightInfo must reject under 1 MiB!");
+                assert_eq!(st.code(), tonic::Code::ResourceExhausted);
+                assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 0);
+                assert_eq!(engine.memory_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(engine.memory_budget.used_bytes(), 0);
+            }
+
+            // (1c) CreatePreparedStatement
+            {
+                let mut cp_req = Request::new(Action::default());
+                cp_req.extensions_mut().insert(auth.clone());
+                let st = do_action_create_prepared_statement(
+                    &executor,
+                    &txns,
+                    &prepared_store,
+                    &signer,
+                    ActionCreatePreparedStatementRequest {
+                        query: sql_r20_trailing.to_string(),
+                        transaction_id: None,
+                    },
+                    cp_req,
+                )
+                .await
+                .err()
+                .expect("R20 §2.1 CreatePreparedStatement must reject under 1 MiB!");
+                assert_eq!(st.code(), tonic::Code::ResourceExhausted);
+                assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 0);
+                assert_eq!(engine.memory_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(engine.memory_budget.used_bytes(), 0);
+            }
+
+            // (1d) View-swapped pooled DoGet (`VerifiedArrowStream::from_result`)
+            {
+                {
+                    let conn = engine.open_dedicated_connection().unwrap();
+                    conn.execute_batch("CREATE VIEW v_r21_pool_swap AS SELECT 1 AS g").unwrap();
+                }
+                let mut fi_req = Request::new(FlightDescriptor::default());
+                fi_req.extensions_mut().insert(auth.clone());
+                let fi = get_flight_info_statement(
+                    &executor,
+                    &txns,
+                    &write_execs,
+                    &signer,
+                    CommandStatementQuery {
+                        query: "SELECT * FROM v_r21_pool_swap".into(),
+                        transaction_id: None,
+                    },
+                    fi_req,
+                )
+                .await
+                .unwrap()
+                .into_inner();
+                assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 1);
+                {
+                    let conn = engine.open_dedicated_connection().unwrap();
+                    conn.execute_batch(&format!(
+                        "CREATE OR REPLACE VIEW v_r21_pool_swap AS {sql_r20_trailing}"
+                    ))
+                    .unwrap();
+                }
+                let any = arrow_flight::sql::Any::decode(
+                    fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+                )
+                .unwrap();
+                let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+                let mut dg_req = Request::new(Ticket::default());
+                dg_req.extensions_mut().insert(auth);
+                let st = do_get_statement(
+                    &executor,
+                    &txns,
+                    &write_execs,
+                    &signer,
+                    stmt_ticket,
+                    dg_req,
+                )
+                .await
+                .err()
+                .expect("R20 §2.1 view-swapped pooled DoGet must reject before native export!");
+                assert_eq!(st.code(), tonic::Code::ResourceExhausted);
+                assert_eq!(engine.memory_budget.arrow_schema_export_calls(), 1);
+                assert_eq!(engine.memory_budget.arrow_chunk_export_calls(), 0);
+                assert_eq!(engine.memory_budget.used_bytes(), 0);
+            }
+        }
+
+        // 1e. Raised budget (2 MiB): full GetFlightInfo -> DoGet + CreatePreparedStatement -> Close
+        let expected_a255 = "a".repeat(255);
+        let (b_2m, p_2m) =
+            run_flight_ok("R21_TRAILING_2MiB", sql_r20_trailing, 2 * 1024 * 1024).await;
+        assert!(p_2m > 1_048_576 && p_2m <= 2 * 1024 * 1024, "trailing peak={p_2m}");
+        verify_r20_crs_metadata(b_2m[0].schema().as_ref(), &expected_a255, 110_000, "R21_TRAILING_2MiB");
+        let bin_2m = b_2m[0].column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(bin_2m.len(), 1);
+        assert_eq!(bin_2m.null_count(), 0);
+        assert_wkb_point_1_2(bin_2m.value(0), "R21_TRAILING_2MiB");
+
+        {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = 2 * 1024 * 1024;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let prepared_store =
+                PreparedStore::new(60, engine.memory_budget.clone(), ms.metrics.clone());
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+            let mut cp_req = Request::new(Action::default());
+            cp_req.extensions_mut().insert(auth.clone());
+            let res = do_action_create_prepared_statement(
+                &executor,
+                &txns,
+                &prepared_store,
+                &signer,
+                ActionCreatePreparedStatementRequest {
+                    query: sql_r20_trailing.to_string(),
+                    transaction_id: None,
+                },
+                cp_req,
+            )
+            .await
+            .unwrap();
+            let prep_schema = Schema::try_from(IpcMessage(res.dataset_schema.clone())).unwrap();
+            verify_r20_crs_metadata(&prep_schema, &expected_a255, 110_000, "R21_TRAILING_PREPARED");
+            assert!(engine.memory_budget.used_bytes() >= 143_600);
+            let mut close_req = Request::new(Action::default());
+            close_req.extensions_mut().insert(auth);
+            do_action_close_prepared_statement(
+                &executor,
+                &prepared_store,
+                &signer,
+                ActionClosePreparedStatementRequest {
+                    prepared_statement_handle: res.prepared_statement_handle,
+                },
+                close_req,
+            )
+            .await
+            .unwrap();
+            assert_eq!(engine.memory_budget.used_bytes(), 0);
+        }
+
+        // 2. Order-sensitive control: moving the 110,000 B 'x' string BEFORE the 130 x 255 B array
+        //    avoids the trailing 131,072 B "crs" overflow chunk and passes at 1 MiB!
+        let sql_r20_leading = "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, '{\"type\":\"GeographicCRS\",\"name\":\"R19Local\",\"remarks\":\"' || repeat('x', 110000) || '\",\"extras\":[' || repeat('\"' || repeat('a', 255) || '\",', 129) || '\"' || repeat('a', 255) || '\"]}') AS g";
+        let (b_lead, p_lead) = run_flight_ok("R21_LEADING_1MiB", sql_r20_leading, 1_048_576).await;
+        assert!(p_lead <= 1_048_576, "leading peak={p_lead} exceeded 1 MiB");
+        verify_r20_crs_metadata(b_lead[0].schema().as_ref(), &expected_a255, 110_000, "R21_LEADING_1MiB");
+        let bin_lead = b_lead[0].column(0).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(bin_lead.len(), 1);
+        assert_eq!(bin_lead.null_count(), 0);
+        assert_wkb_point_1_2(bin_lead.value(0), "R21_LEADING_1MiB");
+
+        // 3. Exact 1-byte chunk remainder boundary (65,515 B leaves 4 B so "crs" fits vs 65,516 B
+        //    leaves 3 B and allocates a fresh 131,072 B chunk) on BOTH plain ASCII and `\u0041`-escaped!
+        {
+            let engine = Engine::open(EngineConfig::default()).unwrap();
+            let raw = engine.open_raw_connection().unwrap();
+
+            for (case_lbl, elem_expr, expected_elem) in [
+                ("ASCII", "repeat('a', 255)", "a".repeat(255)),
+                ("ESCAPED_U0041", "repeat('\\u0041', 255)", "A".repeat(255)),
+            ] {
+                let sql_fit = format!(
+                    "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, '{{\"type\":\"GeographicCRS\",\"name\":\"R19Local\",\"extras\":[' || repeat('\"' || {elem_expr} || '\",', 129) || '\"' || {elem_expr} || '\"],\"remarks\":\"' || repeat('x', 65515) || '\"}}') AS g"
+                );
+                let sql_overflow = format!(
+                    "SELECT ST_SetCRS('POINT(1 2)'::GEOMETRY, '{{\"type\":\"GeographicCRS\",\"name\":\"R19Local\",\"extras\":[' || repeat('\"' || {elem_expr} || '\",', 129) || '\"' || {elem_expr} || '\"],\"remarks\":\"' || repeat('x', 65516) || '\"}}') AS g"
+                );
+                let b_fit = Arc::new(MemoryBudget::new(4 * 1024 * 1024));
+                let info_fit = introspect_prepared_schemas(
+                    &raw,
+                    &sql_fit,
+                    &classify_sql(&sql_fit),
+                    false,
+                    &b_fit,
+                )
+                .unwrap();
+                let peak_fit = b_fit.peak_used_bytes();
+                verify_r20_crs_metadata(
+                    info_fit.dataset_schema.as_ref(),
+                    &expected_elem,
+                    65_515,
+                    &format!("R21_{case_lbl}_FIT_65515"),
+                );
+                drop(info_fit);
+                assert_eq!(b_fit.used_bytes(), 0);
+
+                let b_ovf = Arc::new(MemoryBudget::new(4 * 1024 * 1024));
+                let info_ovf = introspect_prepared_schemas(
+                    &raw,
+                    &sql_overflow,
+                    &classify_sql(&sql_overflow),
+                    false,
+                    &b_ovf,
+                )
+                .unwrap();
+                let peak_ovf = b_ovf.peak_used_bytes();
+                verify_r20_crs_metadata(
+                    info_ovf.dataset_schema.as_ref(),
+                    &expected_elem,
+                    65_516,
+                    &format!("R21_{case_lbl}_OVF_65516"),
+                );
+                drop(info_ovf);
+                assert_eq!(b_ovf.used_bytes(), 0);
+
+                let jump = peak_ovf.saturating_sub(peak_fit);
+                assert!(
+                    jump >= 131_072 && jump <= 131_100,
+                    "{case_lbl}: expected exact +131,072 B chunk jump from 65,515 -> 65,516, got peak_fit={peak_fit}, peak_ovf={peak_ovf}, jump={jump}"
+                );
+            }
+        }
     }
 }

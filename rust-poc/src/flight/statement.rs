@@ -7132,7 +7132,7 @@ mod tests {
     ///    accounting, pass with all 1,002 columns verified under 4 MiB!
     /// 4. R13 §2.4: 2 MiB `ENUM` label (`CREATE TYPE e_r14_2m AS ENUM ('a', '<2,097,152 x>')`) —
     ///    reject BEFORE `duckdb_data_chunk_to_arrow` under 1 MiB with `enum_dict_length_reads == 2`
-    ///    and `enum_dict_copied_bytes == 0` (ZERO `strdup` copy!), pass under 8 MiB with value &
+    ///    and `enum_dict_copied_bytes == 0` (ZERO `strdup` copy!), pass under 16 MiB with value &
     ///    NULL verification and `enum_dict_copied_bytes == 0`!
     #[tokio::test]
     async fn test_r14_fa_p1_04_list_array_union_wide_node_and_zerocopy_enum() {
@@ -7612,5 +7612,433 @@ mod tests {
             g_peak >= 32 * 1024 && g_peak <= 1024 * 1024,
             "GEOMETRY export must reserve internal BLOB vector >= 32 KiB, got peak={g_peak}"
         );
+    }
+
+    /// Codex R14 §2 + R14-P2-01 closure verification:
+    /// 1. R14 §2.1: `SELECT CAST(NULL AS UNION(a BOOLEAN[96][][4097])) AS u` (recursive NULL
+    ///    `SetValue` placeholder doubling + second-level `VectorArrayBuffer::ReserveInternal`
+    ///    rounding), plus exact `2048/2049` and `4096/4097` boundaries AND empty-list vs NULL-list
+    ///    semantic distinction!
+    /// 2. R14 §2.2: `LIST` of 1,024 32-member `UNION`s (and nested multi-member `UNION` with long
+    ///    member names) — reject BEFORE `duckdb_data_chunk_to_arrow` under 1 MiB, verify all 1,024
+    ///    tags & values under 16 MiB!
+    /// 3. R14 §2.3: `UNION` containing `MAP` of 2,460 `SMALLINT -> SMALLINT` pairs — reject BEFORE
+    ///    `duckdb_data_chunk_to_arrow` under 1 MiB, verify all 2,460 key-value pairs under 8 MiB!
+    /// 4. R14-P2-01: ODR-clean `DEP_DUCKDB_INCLUDE` ENUM bridge regression across long label, NULL,
+    ///    and multi-batch streaming!
+    #[tokio::test]
+    async fn test_r15_fa_p1_04_union_null_reserve_nested_union_map_and_odr_bridge() {
+        use arrow::array::{
+            Array, Int16Array, Int8Array, ListArray, MapArray, StringArray, UnionArray,
+        };
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_flight::error::FlightError;
+        use arrow_schema::DataType;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use futures::TryStreamExt;
+        use prost::Message as ProstMessage;
+
+        async fn run_expect_pre_export_reject(
+            label: &str,
+            sql: &str,
+            budget_bytes: usize,
+        ) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let mut stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+            let mut data_frames = 0usize;
+            let mut err_status: Option<Status> = None;
+            while let Some(frame) = stream.next().await {
+                match frame {
+                    Ok(fd) => {
+                        if !fd.data_body.is_empty() {
+                            data_frames += 1;
+                        }
+                    }
+                    Err(st) => {
+                        err_status = Some(st);
+                        break;
+                    }
+                }
+            }
+            drop(stream);
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let st = err_status.unwrap_or_else(|| {
+                panic!("{label}: expected RESOURCE_EXHAUSTED error, but stream completed OK")
+            });
+            assert_eq!(
+                st.code(),
+                tonic::Code::ResourceExhausted,
+                "{label}: expected ResourceExhausted, got {st:?}"
+            );
+            assert!(
+                st.message().contains("Global execution memory budget exceeded"),
+                "{label}: unexpected message: {}",
+                st.message()
+            );
+            assert_eq!(data_frames, 0, "{label}: must emit 0 data frames on pre-export reject");
+            assert_eq!(
+                engine.memory_budget.arrow_chunk_export_calls(),
+                0,
+                "{label}: duckdb_data_chunk_to_arrow MUST NOT be called on pre-export rejection"
+            );
+            assert!(
+                engine.memory_budget.peak_used_bytes() <= budget_bytes,
+                "{label}: peak {} exceeded budget {budget_bytes}",
+                engine.memory_budget.peak_used_bytes()
+            );
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: leaked budget");
+            let m = ms.encode();
+            assert!(
+                m.lines()
+                    .any(|l| l.trim() == "flight_sql_errors_total{error_type=\"RESOURCE_EXHAUSTED\"} 1"),
+                "{label}: expected exact 1 RESOURCE_EXHAUSTED metric, got:\n{m}"
+            );
+            assert!(
+                !m.contains("method=\"DoGet\",status=\"OK\""),
+                "{label}: must NOT increment DoGet OK on rejection, got:\n{m}"
+            );
+        }
+
+        async fn run_expect_ok(
+            label: &str,
+            sql: &str,
+            setup_sql: Option<&str>,
+            budget_bytes: usize,
+        ) -> (Vec<RecordBatch>, usize, u64, u64) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            if let Some(s) = setup_sql {
+                engine.open_raw_connection().unwrap().exec_ignore(s).unwrap();
+            }
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                stream.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap();
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let peak_used = engine.memory_budget.peak_used_bytes();
+            let enum_reads = engine.memory_budget.enum_dict_length_reads();
+            let enum_copied = engine.memory_budget.enum_dict_copied_bytes();
+            assert!(
+                engine.memory_budget.arrow_chunk_export_calls() >= 1,
+                "{label}: expected >= 1 chunk export"
+            );
+            assert!(
+                peak_used <= budget_bytes,
+                "{label}: peak {peak_used} exceeded budget {budget_bytes}"
+            );
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: leaked budget");
+            assert!(
+                ms.encode()
+                    .lines()
+                    .any(|l| l.trim() == "flight_sql_requests_total{method=\"DoGet\",status=\"OK\"} 1"),
+                "{label}: expected exact DoGet OK == 1"
+            );
+            (batches, peak_used, enum_reads, enum_copied)
+        }
+
+        // 1. Codex R14 §2.1: NULL UNION(a BOOLEAN[96][][4097]) recursive SetValue Reserve doubling
+        let sql_null_4097 = "SELECT CAST(NULL AS UNION(a BOOLEAN[96][][4097])) AS u";
+        run_expect_pre_export_reject("R15_2.1_NULL_4097_1MiB", sql_null_4097, 1024 * 1024).await;
+        // Boundary 2048 vs 2049 & 4096 vs 4097 under 1 MiB:
+        // - 2048 NULL placeholders fit inside initial STANDARD_VECTOR_SIZE (2048) with 0 Reserve!
+        let (b_2048, peak_2048, _, _) = run_expect_ok(
+            "R15_2.1_BOUNDARY_2048_1MiB",
+            "SELECT CAST(NULL AS UNION(a BOOLEAN[96][][2048])) AS u",
+            None,
+            1024 * 1024,
+        )
+        .await;
+        assert_eq!(b_2048.len(), 1);
+        assert_eq!(b_2048[0].num_rows(), 1);
+        assert!(b_2048[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap().child(0).is_null(0));
+        // - 2049 crosses 2048 -> Reserve(4096) -> Bool 196,608 -> 524,288 (~937 KiB, +369 KiB jump!);
+        //   and with width 129 (4096 * 129 = 528,384 -> NextPowerOfTwo 1,048,576), 2048 passes on
+        //   1 MiB while 2049 rejects on 1 MiB!
+        let (b_129_2048, _, _, _) = run_expect_ok(
+            "R15_2.1_BOUNDARY_129_2048_1MiB",
+            "SELECT CAST(NULL AS UNION(a BOOLEAN[129][][2048])) AS u",
+            None,
+            1024 * 1024,
+        )
+        .await;
+        assert_eq!(b_129_2048[0].num_rows(), 1);
+        run_expect_pre_export_reject(
+            "R15_2.1_BOUNDARY_129_2049_1MiB",
+            "SELECT CAST(NULL AS UNION(a BOOLEAN[129][][2049])) AS u",
+            1024 * 1024,
+        )
+        .await;
+        let (b_2049, peak_2049, _, _) = run_expect_ok(
+            "R15_2.1_BOUNDARY_2049_1MiB",
+            "SELECT CAST(NULL AS UNION(a BOOLEAN[96][][2049])) AS u",
+            None,
+            1024 * 1024,
+        )
+        .await;
+        assert_eq!(b_2049[0].num_rows(), 1);
+        assert!(
+            peak_2049 >= peak_2048 + 300_000,
+            "2049 must capture first Reserve(2048->4096) jump (peak_2048={peak_2048}, peak_2049={peak_2049})"
+        );
+        // - 4096 stays at 4096 (~1.08 MiB -> passes at 1.5 MiB), whereas 4097 jumps 4096 -> 8192
+        //   (Bool 524,288 + 1,048,576 = 1,572,864 B overlap, ~1.88 MiB total -> rejects at BOTH
+        //   1 MiB and 1.5 MiB, passes at 8 MiB!)
+        let (b_4096, peak_4096, _, _) = run_expect_ok(
+            "R15_2.1_BOUNDARY_4096_1536KiB",
+            "SELECT CAST(NULL AS UNION(a BOOLEAN[96][][4096])) AS u",
+            None,
+            1536 * 1024,
+        )
+        .await;
+        assert_eq!(b_4096[0].num_rows(), 1);
+        run_expect_pre_export_reject(
+            "R15_2.1_BOUNDARY_4097_1536KiB",
+            sql_null_4097,
+            1536 * 1024,
+        )
+        .await;
+        let (b_4097, peak_4097, _, _) = run_expect_ok(
+            "R15_2.1_NULL_4097_8MiB",
+            sql_null_4097,
+            None,
+            8 * 1024 * 1024,
+        )
+        .await;
+        assert_eq!(b_4097.len(), 1);
+        assert_eq!(b_4097[0].num_rows(), 1);
+        let u4097 = b_4097[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(u4097.type_id(0), 0);
+        assert!(u4097.child(0).is_null(0), "NULL UNION row must decode as NULL member");
+        assert!(
+            peak_2048 < peak_2049
+                && peak_2049 < peak_4096
+                && peak_4097 >= peak_4096 + 700_000
+                && peak_4097 > 1_800_000,
+            "Expected strict Reserve tier progression: peak_2048={peak_2048}, peak_2049={peak_2049}, peak_4096={peak_4096}, peak_4097={peak_4097}"
+        );
+
+        // Empty non-NULL list vs NULL list semantic distinction inside UNION:
+        // Both construct a non-NULL ARRAY[4097], but 4,097 empty lists (`[]`) perform 0 PushBacks
+        // (~1.90 MiB -> passes at 2 MiB!), whereas 4,097 NULL lists (`NULL`) perform 4,097
+        // PushBacks triggering Reserve(4096->8192) while `val` stays alive (~2.40 MiB -> rejects
+        // at 2 MiB and passes at 8 MiB with strictly higher peak!).
+        let sql_empty_lists_4097 =
+            "SELECT union_value(a := list_resize([[]::BOOLEAN[96][]], 4097, []::BOOLEAN[96][])::BOOLEAN[96][][4097]) AS u";
+        let sql_null_lists_4097 =
+            "SELECT union_value(a := list_resize([NULL::BOOLEAN[96][]], 4097, NULL::BOOLEAN[96][])::BOOLEAN[96][][4097]) AS u";
+        let (b_empty_4097, peak_empty_4097, _, _) =
+            run_expect_ok("R15_2.1_EMPTY_LIST_4097_2MiB", sql_empty_lists_4097, None, 2 * 1024 * 1024)
+                .await;
+        assert_eq!(b_empty_4097[0].num_rows(), 1);
+        let u_empty = b_empty_4097[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert!(!u_empty.child(0).is_null(0), "Non-NULL array of empty lists must not be NULL");
+        run_expect_pre_export_reject("R15_2.1_NULL_LIST_4097_2MiB", sql_null_lists_4097, 2 * 1024 * 1024)
+            .await;
+        let (b_null_lists_4097, peak_null_lists_4097, _, _) =
+            run_expect_ok("R15_2.1_NULL_LIST_4097_8MiB", sql_null_lists_4097, None, 8 * 1024 * 1024)
+                .await;
+        assert_eq!(b_null_lists_4097[0].num_rows(), 1);
+        assert!(
+            peak_empty_4097 < peak_null_lists_4097,
+            "Empty non-NULL lists (0 PushBacks, peak={peak_empty_4097}) must stay below NULL-list Reserve peak ({peak_null_lists_4097})"
+        );
+
+        // 2. Codex R14 §2.2: LIST of 1,024 32-member UNIONs (plus long member names!)
+        let members_32 = (0..32)
+            .map(|i| format!("m{i} TINYINT"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql_nested_union = format!(
+            "SELECT union_value(a := list_transform(range(1024), lambda x: CAST(union_value(m0 := (x % 2)::TINYINT) AS UNION({members_32})))) AS u"
+        );
+        run_expect_pre_export_reject("R15_2.2_NESTED_UNION_32M_1MiB", &sql_nested_union, 1024 * 1024)
+            .await;
+        // Also test long member names inside nested UNION (16 members x 252-byte names x 256 items => ~1.9 MiB > 1 MiB)
+        let long_members = (0..16)
+            .map(|i| format!("\"{}_{}\" TINYINT", "u".repeat(250), i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let long_m0 = format!("\"{}_0\"", "u".repeat(250));
+        let sql_long_names_union = format!(
+            "SELECT union_value(a := list_transform(range(256), lambda x: CAST(union_value({long_m0} := (x % 2)::TINYINT) AS UNION({long_members})))) AS u"
+        );
+        run_expect_pre_export_reject(
+            "R15_2.2_NESTED_UNION_LONG_NAMES_1MiB",
+            &sql_long_names_union,
+            1024 * 1024,
+        )
+        .await;
+        let (nu_batches, nu_peak, _, _) =
+            run_expect_ok("R15_2.2_NESTED_UNION_32M_16MiB", &sql_nested_union, None, 16 * 1024 * 1024)
+                .await;
+        assert!(nu_peak > 4 * 1024 * 1024 && nu_peak <= 16 * 1024 * 1024);
+        assert_eq!(nu_batches.len(), 1);
+        assert_eq!(nu_batches[0].num_rows(), 1);
+        let outer_u = nu_batches[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(outer_u.type_id(0), 0);
+        let outer_list = outer_u.child(0).as_any().downcast_ref::<ListArray>().unwrap();
+        let inner_vals = outer_list.value(0);
+        let inner_u = inner_vals.as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(inner_u.len(), 1024);
+        let m0_arr = inner_u.child(0).as_any().downcast_ref::<Int8Array>().unwrap();
+        for idx in 0..1024 {
+            assert_eq!(inner_u.type_id(idx), 0, "inner union tag mismatch at {idx}");
+            assert_eq!(m0_arr.value(idx), (idx % 2) as i8, "inner union m0 value mismatch at {idx}");
+        }
+
+        // 3. Codex R14 §2.3: UNION(MAP(2460 SMALLINT -> SMALLINT pairs))
+        let sql_union_map =
+            "SELECT union_value(a := map(range(2460)::SMALLINT[], range(2460)::SMALLINT[])) AS u";
+        run_expect_pre_export_reject("R15_2.3_UNION_MAP_2460_1MiB", sql_union_map, 1024 * 1024)
+            .await;
+        let (um_batches, um_peak, _, _) =
+            run_expect_ok("R15_2.3_UNION_MAP_2460_8MiB", sql_union_map, None, 8 * 1024 * 1024)
+                .await;
+        assert!(um_peak > 2 * 1024 * 1024 && um_peak <= 8 * 1024 * 1024);
+        assert_eq!(um_batches.len(), 1);
+        assert_eq!(um_batches[0].num_rows(), 1);
+        assert!(matches!(um_batches[0].schema().field(0).data_type(), DataType::Union(_, _)));
+        let map_u = um_batches[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(map_u.type_id(0), 0);
+        let map_arr = map_u.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let entries = map_arr.value(0);
+        assert_eq!(entries.len(), 2460);
+        let keys = entries.column(0).as_any().downcast_ref::<Int16Array>().unwrap();
+        let vals = entries.column(1).as_any().downcast_ref::<Int16Array>().unwrap();
+        for i in 0..2460 {
+            assert_eq!(keys.value(i), i as i16);
+            assert_eq!(vals.value(i), i as i16);
+        }
+
+        // 4. Codex R14-P2-01: ODR-clean ENUM bridge multi-batch + NULL + long label lifecycle
+        let (mb_batches, _, mb_reads, mb_copied) = run_expect_ok(
+            "R15_P2_01_ENUM_MULTIBATCH_4MiB",
+            "SELECT CASE WHEN i % 3 = 0 THEN NULL WHEN i % 2 = 0 THEN 'a'::e_r15_mb ELSE repeat('q', 4096)::e_r15_mb END AS e FROM range(5000) t(i)",
+            Some("CREATE TYPE e_r15_mb AS ENUM (SELECT x FROM (VALUES ('a'), (repeat('q', 4096))) t(x))"),
+            4 * 1024 * 1024,
+        )
+        .await;
+        assert_eq!(mb_reads, 2);
+        assert_eq!(mb_copied, 0);
+        assert!(mb_batches.len() >= 3, "expected >= 3 batches for 5,000 rows, got {}", mb_batches.len());
+        let mut total_rows = 0usize;
+        let long_q = "q".repeat(4096);
+        for b in &mb_batches {
+            let strs = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            for r in 0..b.num_rows() {
+                if total_rows % 3 == 0 {
+                    assert!(strs.is_null(r), "row {total_rows} should be NULL");
+                } else if total_rows % 2 == 0 {
+                    assert_eq!(strs.value(r), "a");
+                } else {
+                    assert_eq!(strs.value(r), long_q);
+                }
+                total_rows += 1;
+            }
+        }
+        assert_eq!(total_rows, 5000);
     }
 }

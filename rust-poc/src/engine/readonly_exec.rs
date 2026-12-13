@@ -1024,20 +1024,33 @@ pub(crate) fn next_power_of_two_duckdb(v: usize) -> Option<usize> {
 }
 
 extern "C" {
-    /// Zero-copy bridge compiled by `build.rs` to `duckdb::EnumType::GetValuesInsertOrder`.
+    /// Zero-copy bridge compiled by `build.rs` against locked DuckDB 2.0.1 headers
+    /// (`DEP_DUCKDB_INCLUDE`, closes FA-P1-04 R13 §2.4 & R14-P2-01).
     /// Returns a borrowed `const duckdb::Vector*` (`VectorType::FLAT_VECTOR` of `duckdb_string_t`)
-    /// so ENUM dictionary label lengths are inspected in O(1) without calling
-    /// `duckdb_enum_dictionary_value` (`strdup` copy, closes FA-P1-04 R13 §2.4).
+    /// from `duckdb::EnumType::GetValuesInsertOrder` so ENUM dictionary label lengths are inspected
+    /// in O(1) without calling `duckdb_enum_dictionary_value` (`strdup` copy).
     fn flight_duckdb_enum_values_vector(
         logical_type: libduckdb_sys::duckdb_logical_type,
     ) -> libduckdb_sys::duckdb_vector;
+
+    /// Zero-copy byte length of `duckdb::UnionType::GetMemberName(lt, index)` (`u64::MAX` on error).
+    fn flight_duckdb_union_member_name_len(
+        logical_type: libduckdb_sys::duckdb_logical_type,
+        index: u64,
+    ) -> u64;
+
+    /// Zero-copy byte length of `duckdb::StructType::GetChildName(lt, index)` (`u64::MAX` on error).
+    fn flight_duckdb_struct_child_name_len(
+        logical_type: libduckdb_sys::duckdb_logical_type,
+        index: u64,
+    ) -> u64;
 }
 
 /// ABI-calibrated per-node retained native C++ + Rust memory overhead on `linux/amd64`
 /// (closes FA-P1-04 R13 §2.3):
-/// - DuckDB C++ (`ArrowAppendData` ~360 B + 3×`ArrowBuffer` 72 B + `unique_ptr<ArrowArray>` 80 B
-///   + parent `child_arrays[i]` 80 B + `child_pointers[i]` 8 B + `child_data[i]` 8..16 B
-///   + glibc malloc chunk headers ~64 B) ≈ 680 B.
+/// - DuckDB C++ (`ArrowAppendData` + 3×`ArrowBuffer` + 2×`ArrowArray`, compile-time bounded by
+///   `static_assert(... <= 768)` in `build.rs`, plus parent `child_pointers`/`child_data` & malloc
+///   headers) ≈ 680 B.
 /// - Rust `arrow-array` (`ArrayRef` 16 B + `ArcInner<ConcreteArray>` ~128 B
 ///   + up to 3 `Buffer`/`NullBuffer` `Arc<Bytes>` wrappers ~384 B) ≈ 520 B.
 /// Total ≈ 1,200 B -> rounded up to 1,280 B (plus +128 B for `StringView`'s 4th buffer).
@@ -1055,12 +1068,27 @@ const ARROW_NODE_IMPORT_TRANSIENT_BYTES: usize = 192;
 /// Per-`VectorBuffer` C++ object & allocator overhead for temporary DuckDB `Vector`s.
 const DUCKDB_VECTOR_BUFFER_OVERHEAD_BYTES: usize = 128;
 
-/// Exact `sizeof(duckdb::Value)` on `linux/amd64` (`LogicalType` 24 B + `is_null` 8 B
-/// + `Val` union 16 B + `shared_ptr<ExtraValueInfo>` 16 B = 64 B, `value.hpp:338-375`).
+/// Conservative per-slot charge for `duckdb::Value` on `linux/amd64` (`sizeof(duckdb::Value)` is
+/// 48 B on `linux/amd64` libstdc++, compile-time verified `<= 64` via `static_assert` in `build.rs`;
+/// charging 64 B absorbs allocator & alignment slack).
 const DUCKDB_VALUE_SLOT_BYTES: usize = 64;
 
-/// Overhead of `shared_ptr<StringValueInfo>` / `shared_ptr<NestedValueInfo>` control block + object.
+/// Conservative overhead for `shared_ptr<StringValueInfo>` / `shared_ptr<NestedValueInfo>` control
+/// block + object header.
 const DUCKDB_EXTRA_VALUE_INFO_BYTES: usize = 96;
+
+/// Conservative per-entry cost for `duckdb::value_set_t` (`std::unordered_set<Value>` node + bucket
+/// pointer + allocator header) used twice in `Value::MAP` (`value.cpp:838-888`).
+const DUCKDB_VALUE_SET_ENTRY_BYTES: usize = 128;
+
+/// Per-entry rebuilt `Value::STRUCT` cost in `Value::MAP` (`value.cpp:868-884`: `NestedValueInfo`
+/// 96 B + 2-slot `new_children` 128 B + newly allocated `StructTypeInfo` ~256 B = 480 B).
+const DUCKDB_MAP_REBUILT_STRUCT_BYTES: usize = 480;
+
+/// DuckDB `ArenaAllocator` (`arena_allocator.cpp:63-94`) initial & max block capacities for
+/// `StringHeap` (`VectorStringBuffer::SetValue` -> `GetHeap().AddBlob`).
+const DUCKDB_ARENA_INITIAL_CAP: usize = 2048;
+const DUCKDB_ARENA_MAX_CAP: usize = 1024 * 1024;
 
 #[inline]
 fn duckdb_validity_mask_bytes(capacity: usize) -> usize {
@@ -1111,6 +1139,7 @@ enum ColumnExportPlan {
     },
     Struct {
         children: Vec<ColumnExportPlan>,
+        child_types_copy_bytes: usize,
     },
     Map {
         key: Box<ColumnExportPlan>,
@@ -1118,10 +1147,27 @@ enum ColumnExportPlan {
     },
     Union {
         members: Vec<ColumnExportPlan>,
+        member_types_copy_bytes: usize,
     },
 }
 
 impl ColumnExportPlan {
+    /// Returns `true` if `Vector::SetValue` on a non-NULL value of this type can trigger dynamic
+    /// child growth (`LIST`/`MAP` `PushBack` or `VARCHAR` `StringHeap` `ArenaAllocator` blocks).
+    fn has_dynamic_setvalue(&self) -> bool {
+        match self {
+            Self::VarBinary { .. } | Self::List { .. } | Self::Map { .. } => true,
+            Self::FixedSizeList { child, .. } => child.has_dynamic_setvalue(),
+            Self::Struct { children, .. } => children.iter().any(Self::has_dynamic_setvalue),
+            Self::Union { members, .. } => members.iter().any(Self::has_dynamic_setvalue),
+            Self::Null
+            | Self::Bool { .. }
+            | Self::FixedWidth { .. }
+            | Self::UuidString { .. }
+            | Self::Enum { .. } => false,
+        }
+    }
+
     fn from_duckdb_and_arrow(
         lt: libduckdb_sys::duckdb_logical_type,
         arrow_dt: &DataType,
@@ -1369,7 +1415,24 @@ impl ColumnExportPlan {
                     ));
                 }
                 let mut children = Vec::with_capacity(count);
+                let mut child_types_copy_bytes = 128usize;
                 for i in 0..count {
+                    let cname_len_u64 =
+                        unsafe { flight_duckdb_struct_child_name_len(lt, i as u64) };
+                    if cname_len_u64 == u64::MAX {
+                        return Err(format!(
+                            "Failed to inspect DuckDB STRUCT child name length at index {i}"
+                        ));
+                    }
+                    let cname_len = usize::try_from(cname_len_u64).map_err(|_| {
+                        "RESOURCE_EXHAUSTED: DuckDB STRUCT child name length overflow".to_string()
+                    })?;
+                    child_types_copy_bytes = child_types_copy_bytes
+                        .checked_add(64)
+                        .and_then(|v| v.checked_add(cname_len))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: DuckDB STRUCT type copy size overflow".to_string()
+                        })?;
                     let child_lt =
                         LogicalTypeGuard(unsafe { libduckdb_sys::duckdb_struct_type_child_type(lt, i as u64) });
                     children.push(Self::from_duckdb_and_arrow(
@@ -1379,7 +1442,10 @@ impl ColumnExportPlan {
                         memory_budget,
                     )?);
                 }
-                Ok(Self::Struct { children })
+                Ok(Self::Struct {
+                    children,
+                    child_types_copy_bytes,
+                })
             }
             libduckdb_sys::DUCKDB_TYPE_DUCKDB_TYPE_MAP => {
                 let DataType::Map(entry_field, _) = arrow_dt else {
@@ -1432,7 +1498,27 @@ impl ColumnExportPlan {
                     ));
                 }
                 let mut members = Vec::with_capacity(count);
+                // `UnionType::CopyMemberTypes` + `LogicalType::UNION` allocates `StructTypeInfo`
+                // holding `(tag + count)` `pair<std::string, LogicalType>` entries (~64 B + name).
+                let mut member_types_copy_bytes = 192usize;
                 for (i, (_, f)) in u_fields.iter().enumerate() {
+                    let mname_len_u64 =
+                        unsafe { flight_duckdb_union_member_name_len(lt, i as u64) };
+                    if mname_len_u64 == u64::MAX {
+                        return Err(format!(
+                            "Failed to inspect DuckDB UNION member name length at index {i}"
+                        ));
+                    }
+                    let mname_len = usize::try_from(mname_len_u64).map_err(|_| {
+                        "RESOURCE_EXHAUSTED: DuckDB UNION member name length overflow".to_string()
+                    })?;
+                    member_types_copy_bytes = member_types_copy_bytes
+                        .checked_add(64)
+                        .and_then(|v| v.checked_add(mname_len))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: DuckDB UNION member types copy overflow"
+                                .to_string()
+                        })?;
                     let mem_lt = LogicalTypeGuard(unsafe {
                         libduckdb_sys::duckdb_union_type_member_type(lt, i as u64)
                     });
@@ -1443,7 +1529,10 @@ impl ColumnExportPlan {
                         memory_budget,
                     )?);
                 }
-                Ok(Self::Union { members })
+                Ok(Self::Union {
+                    members,
+                    member_types_copy_bytes,
+                })
             }
             other => Err(format!(
                 "Unsupported DuckDB column type id {other} for bounded Arrow export"
@@ -1645,7 +1734,7 @@ fn duckdb_vector_init_bytes(
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB temp array vector overflow".to_string())?;
             check(total)
         }
-        ColumnExportPlan::Struct { children } => {
+        ColumnExportPlan::Struct { children, .. } => {
             let mut total = check(val_and_hdr)?;
             for child in children {
                 let cb = duckdb_vector_init_bytes(child, capacity, std_vec_size, budget_limit)?;
@@ -1656,7 +1745,7 @@ fn duckdb_vector_init_bytes(
             }
             Ok(total)
         }
-        ColumnExportPlan::Union { members } => {
+        ColumnExportPlan::Union { members, .. } => {
             let tag_bytes = capacity
                 .checked_add(val_and_hdr)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB temp union tag overflow".to_string())?;
@@ -1694,7 +1783,7 @@ fn duckdb_vector_slice_overhead_bytes(
         }
     };
     match plan {
-        ColumnExportPlan::Struct { children } => {
+        ColumnExportPlan::Struct { children, .. } => {
             let cap = count.max(std_vec_size);
             let mut total = check(
                 duckdb_validity_mask_bytes(cap)
@@ -1710,7 +1799,7 @@ fn duckdb_vector_slice_overhead_bytes(
             }
             Ok(total)
         }
-        ColumnExportPlan::Union { members } => {
+        ColumnExportPlan::Union { members, .. } => {
             let cap = count.max(std_vec_size);
             let mut total = check(
                 duckdb_validity_mask_bytes(cap)
@@ -1767,7 +1856,7 @@ fn duckdb_vector_flatten_bytes(
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB array flatten overflow".to_string())?;
             check(total)
         }
-        ColumnExportPlan::Struct { children } => {
+        ColumnExportPlan::Struct { children, .. } => {
             let mut total = check(
                 duckdb_validity_mask_bytes(count)
                     .saturating_add(DUCKDB_VECTOR_BUFFER_OVERHEAD_BYTES),
@@ -1781,7 +1870,7 @@ fn duckdb_vector_flatten_bytes(
             }
             Ok(total)
         }
-        ColumnExportPlan::Union { members } => {
+        ColumnExportPlan::Union { members, .. } => {
             let tag_bytes = count
                 .checked_add(duckdb_validity_mask_bytes(count))
                 .and_then(|v| v.checked_add(DUCKDB_VECTOR_BUFFER_OVERHEAD_BYTES * 2))
@@ -1821,46 +1910,787 @@ fn is_scalar_value_leaf(plan: &ColumnExportPlan) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+struct ValueTreeEstimate {
+    /// Bytes retained inside the returned `duckdb::Value` while held by any enclosing container.
+    retained: usize,
+    /// Temporary extra bytes alive only during construction (e.g. `push_back` realloc old buffer,
+    /// `Value::MAP` dual layers + dual `value_set_t`, `StructType::GetChildTypes` copy).
+    peak_extra: usize,
+}
+
+impl ValueTreeEstimate {
+    #[inline]
+    fn total_peak(self) -> Result<usize, String> {
+        self.retained.checked_add(self.peak_extra).ok_or_else(|| {
+            "RESOURCE_EXHAUSTED: DuckDB Value tree peak overflow".to_string()
+        })
+    }
+}
+
 #[inline]
-fn value_vector_push_peak(len: usize) -> Result<usize, String> {
+fn value_vector_retained_and_realloc(len: usize) -> Result<(usize, usize), String> {
     if len == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
     if len == 1 {
-        return Ok(DUCKDB_VALUE_SLOT_BYTES);
+        return Ok((DUCKDB_VALUE_SLOT_BYTES, 0));
     }
     let cap = len
         .checked_next_power_of_two()
         .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB Value vector capacity overflow".to_string())?;
-    let final_bytes = cap
+    let retained = cap
         .checked_mul(DUCKDB_VALUE_SLOT_BYTES)
         .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB Value vector size overflow".to_string())?;
-    let prev_bytes = (cap / 2)
+    let realloc = (cap / 2)
         .checked_mul(DUCKDB_VALUE_SLOT_BYTES)
         .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB Value vector realloc overflow".to_string())?;
-    final_bytes
-        .checked_add(prev_bytes)
-        .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB Value vector peak overflow".to_string())
+    Ok((retained, realloc))
 }
 
-/// Recursive peak estimator for a single row's `Vector::GetValue(row_idx)` materialization inside
-/// `ArrowUnionData::Append` (`union_data.cpp:33`, `list_vector.cpp:249-265`,
-/// `array_vector.cpp:207-221`, `struct_vector.cpp:204-245`, `value.hpp:338-375`).
-/// Closes FA-P1-04 R13 §2.2!
+/// Exact mirror of DuckDB `ArenaAllocator::AllocateNewBlock` (`arena_allocator.cpp:63-94`) for
+/// `StringHeap` (`VectorStringBuffer::SetValue` -> `GetHeap().AddBlob`).
+struct DuckDbArenaState {
+    head_cap: usize,
+    head_pos: usize,
+}
+
+impl DuckDbArenaState {
+    fn new() -> Self {
+        Self {
+            head_cap: 0,
+            head_pos: 0,
+        }
+    }
+
+    fn alloc(&mut self, len: usize) -> Result<usize, String> {
+        // `string_t::INLINE_LENGTH == 12`
+        if len <= 12 {
+            return Ok(0);
+        }
+        let fits = self.head_cap > 0
+            && self
+                .head_pos
+                .checked_add(len)
+                .map(|end| end <= self.head_cap)
+                .unwrap_or(false);
+        if fits {
+            self.head_pos += len;
+            return Ok(0);
+        }
+        let mut cap = if self.head_cap == 0 {
+            DUCKDB_ARENA_INITIAL_CAP
+        } else {
+            self.head_cap
+        };
+        if cap > DUCKDB_ARENA_MAX_CAP {
+            cap = DUCKDB_ARENA_MAX_CAP;
+        }
+        if cap < DUCKDB_ARENA_MAX_CAP {
+            cap *= 2;
+        }
+        while cap < len {
+            cap = cap
+                .checked_mul(2)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB StringHeap arena overflow".to_string())?;
+        }
+        self.head_cap = cap;
+        self.head_pos = len;
+        Ok(cap)
+    }
+}
+
+/// Exact recursive `Vector::SetValue` / `Vector::Reserve` / `ArenaAllocator` simulator for
+/// `ArrowUnionData::Append`'s `child_vectors` (`union_data.cpp:26-47`, `array_vector.cpp:153-204`,
+/// `list_vector.cpp:46-60,226-247`, `struct_vector.cpp:185-202,247-255`, `flat_vector.cpp:133-156`,
+/// `vector_buffer.cpp:261-289`, `string_vector.cpp:93-102`).
+/// Closes FA-P1-04 R14 §2.1 (recursive NULL placeholder doubling & second-level `Reserve` rounding)!
+struct SetValueTracker<'a> {
+    budget: &'a Arc<MemoryBudget>,
+    fixed_base: usize,
+    std_vec_size: usize,
+    live_total: usize,
+    peak_total: usize,
+    active_val_retained: usize,
+}
+
+impl<'a> SetValueTracker<'a> {
+    fn check_peak(&mut self, candidate: usize) -> Result<(), String> {
+        if candidate > self.peak_total {
+            self.peak_total = candidate;
+        }
+        check_export_budget_ceiling(self.budget, self.fixed_base, 0, self.peak_total)
+    }
+
+    fn add_live(&mut self, delta: usize) -> Result<(), String> {
+        self.live_total = self.live_total.checked_add(delta).ok_or_else(|| {
+            "RESOURCE_EXHAUSTED: DuckDB UNION child_vectors live size overflow".to_string()
+        })?;
+        let cur = self
+            .live_total
+            .checked_add(self.active_val_retained)
+            .ok_or_else(|| {
+                "RESOURCE_EXHAUSTED: DuckDB UNION child_vectors peak overflow".to_string()
+            })?;
+        self.check_peak(cur)
+    }
+
+    fn observe_transient(&mut self, extra: usize) -> Result<(), String> {
+        let cur = self
+            .live_total
+            .checked_add(self.active_val_retained)
+            .and_then(|v| v.checked_add(extra))
+            .ok_or_else(|| {
+                "RESOURCE_EXHAUSTED: DuckDB UNION child_vectors transient overflow".to_string()
+            })?;
+        self.check_peak(cur)
+    }
+
+    fn replace_live(&mut self, old_bytes: usize, new_bytes: usize) -> Result<(), String> {
+        // `StandardVectorBuffer::ReserveInternal` allocates `new_bytes` while `old_bytes` is alive!
+        self.observe_transient(new_bytes)?;
+        self.live_total = self
+            .live_total
+            .saturating_sub(old_bytes)
+            .checked_add(new_bytes)
+            .ok_or_else(|| {
+                "RESOURCE_EXHAUSTED: DuckDB UNION child_vectors live update overflow".to_string()
+            })?;
+        let cur = self
+            .live_total
+            .checked_add(self.active_val_retained)
+            .ok_or_else(|| {
+                "RESOURCE_EXHAUSTED: DuckDB UNION child_vectors peak overflow".to_string()
+            })?;
+        self.check_peak(cur)
+    }
+}
+
+struct DuckDbSetValueNode {
+    cur_cap: usize,
+    kind: SetValueNodeKind,
+}
+
+enum SetValueNodeKind {
+    Leaf {
+        slot_bytes: usize,
+        arena: Option<DuckDbArenaState>,
+    },
+    FixedSizeList {
+        array_size: usize,
+        child: Box<DuckDbSetValueNode>,
+    },
+    List {
+        child_size: usize,
+        child: Box<DuckDbSetValueNode>,
+    },
+    Map {
+        child_size: usize,
+        struct_cap: usize,
+        key: Box<DuckDbSetValueNode>,
+        value: Box<DuckDbSetValueNode>,
+    },
+    Struct {
+        children: Vec<DuckDbSetValueNode>,
+    },
+    Union {
+        tag: Box<DuckDbSetValueNode>,
+        members: Vec<DuckDbSetValueNode>,
+    },
+}
+
+impl DuckDbSetValueNode {
+    fn init(
+        plan: &ColumnExportPlan,
+        capacity: usize,
+        tracker: &mut SetValueTracker<'_>,
+    ) -> Result<Self, String> {
+        let val_and_hdr = duckdb_validity_mask_bytes(capacity)
+            .checked_add(DUCKDB_VECTOR_BUFFER_OVERHEAD_BYTES)
+            .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB child_vector header overflow".to_string())?;
+        match plan {
+            ColumnExportPlan::Null | ColumnExportPlan::Bool { .. } => {
+                let bytes = capacity.checked_add(val_and_hdr).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB child_vector overflow".to_string()
+                })?;
+                tracker.add_live(bytes)?;
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::Leaf {
+                        slot_bytes: 1,
+                        arena: None,
+                    },
+                })
+            }
+            ColumnExportPlan::FixedWidth { elem_bytes } => {
+                let bytes = capacity
+                    .checked_mul(*elem_bytes)
+                    .and_then(|v| v.checked_add(val_and_hdr))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB child_vector overflow".to_string()
+                    })?;
+                tracker.add_live(bytes)?;
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::Leaf {
+                        slot_bytes: *elem_bytes,
+                        arena: None,
+                    },
+                })
+            }
+            ColumnExportPlan::VarBinary { .. } => {
+                let bytes = capacity
+                    .checked_mul(16)
+                    .and_then(|v| v.checked_add(val_and_hdr))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB child_vector overflow".to_string()
+                    })?;
+                tracker.add_live(bytes)?;
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::Leaf {
+                        slot_bytes: 16,
+                        arena: Some(DuckDbArenaState::new()),
+                    },
+                })
+            }
+            ColumnExportPlan::UuidString { .. } => {
+                let bytes = capacity
+                    .checked_mul(16)
+                    .and_then(|v| v.checked_add(val_and_hdr))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB child_vector overflow".to_string()
+                    })?;
+                tracker.add_live(bytes)?;
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::Leaf {
+                        slot_bytes: 16,
+                        arena: None,
+                    },
+                })
+            }
+            ColumnExportPlan::Enum { index_bytes, .. } => {
+                let bytes = capacity
+                    .checked_mul(*index_bytes)
+                    .and_then(|v| v.checked_add(val_and_hdr))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB child_vector overflow".to_string()
+                    })?;
+                tracker.add_live(bytes)?;
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::Leaf {
+                        slot_bytes: *index_bytes,
+                        arena: None,
+                    },
+                })
+            }
+            ColumnExportPlan::FixedSizeList { array_size, child } => {
+                tracker.add_live(val_and_hdr)?;
+                let child_cap = capacity.checked_mul(*array_size).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB child_vector array capacity overflow".to_string()
+                })?;
+                let child_node = Self::init(child, child_cap, tracker)?;
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::FixedSizeList {
+                        array_size: *array_size,
+                        child: Box::new(child_node),
+                    },
+                })
+            }
+            ColumnExportPlan::List { child, .. } => {
+                let entries = capacity
+                    .checked_mul(16)
+                    .and_then(|v| v.checked_add(val_and_hdr))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB child_vector list overflow".to_string()
+                    })?;
+                tracker.add_live(entries)?;
+                let std_sz = tracker.std_vec_size;
+                let child_node = Self::init(child, std_sz, tracker)?;
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::List {
+                        child_size: 0,
+                        child: Box::new(child_node),
+                    },
+                })
+            }
+            ColumnExportPlan::Map { key, value } => {
+                let entries = capacity
+                    .checked_mul(16)
+                    .and_then(|v| v.checked_add(val_and_hdr))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB child_vector map overflow".to_string()
+                    })?;
+                let std_sz = tracker.std_vec_size;
+                let struct_hdr = duckdb_validity_mask_bytes(std_sz)
+                    .checked_add(DUCKDB_VECTOR_BUFFER_OVERHEAD_BYTES)
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB child_vector map struct overflow".to_string()
+                    })?;
+                tracker.add_live(entries.checked_add(struct_hdr).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB child_vector map overflow".to_string()
+                })?)?;
+                let k_node = Self::init(key, std_sz, tracker)?;
+                let v_node = Self::init(value, std_sz, tracker)?;
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::Map {
+                        child_size: 0,
+                        struct_cap: std_sz,
+                        key: Box::new(k_node),
+                        value: Box::new(v_node),
+                    },
+                })
+            }
+            ColumnExportPlan::Struct { children, .. } => {
+                tracker.add_live(val_and_hdr)?;
+                let mut child_nodes = Vec::with_capacity(children.len());
+                for c in children {
+                    child_nodes.push(Self::init(c, capacity, tracker)?);
+                }
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::Struct {
+                        children: child_nodes,
+                    },
+                })
+            }
+            ColumnExportPlan::Union { members, .. } => {
+                tracker.add_live(val_and_hdr)?;
+                let tag_bytes = capacity.checked_add(val_and_hdr).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB child_vector union tag overflow".to_string()
+                })?;
+                tracker.add_live(tag_bytes)?;
+                let tag_node = Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::Leaf {
+                        slot_bytes: 1,
+                        arena: None,
+                    },
+                };
+                let mut member_nodes = Vec::with_capacity(members.len());
+                for m in members {
+                    member_nodes.push(Self::init(m, capacity, tracker)?);
+                }
+                Ok(Self {
+                    cur_cap: capacity,
+                    kind: SetValueNodeKind::Union {
+                        tag: Box::new(tag_node),
+                        members: member_nodes,
+                    },
+                })
+            }
+        }
+    }
+
+    /// Exact mirror of `VectorBuffer::Reserve` + `ReserveInternal` (`vector_buffer.cpp:261-282`,
+    /// `flat_vector.cpp:133-156`, `array_vector.cpp:153-159`, `struct_vector.cpp:247-255`).
+    fn reserve(
+        &mut self,
+        required_cap: usize,
+        tracker: &mut SetValueTracker<'_>,
+    ) -> Result<(), String> {
+        if required_cap <= self.cur_cap {
+            return Ok(());
+        }
+        let new_cap = next_power_of_two_duckdb(required_cap).ok_or_else(|| {
+            "RESOURCE_EXHAUSTED: DuckDB child_vector Reserve capacity overflow".to_string()
+        })?;
+        let old_cap = self.cur_cap;
+        let old_val = duckdb_validity_mask_bytes(old_cap);
+        let new_val = duckdb_validity_mask_bytes(new_cap);
+        match &mut self.kind {
+            SetValueNodeKind::Leaf { slot_bytes, .. } => {
+                let old_data = old_cap.checked_mul(*slot_bytes).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB leaf Reserve overflow".to_string()
+                })?;
+                let new_data = new_cap.checked_mul(*slot_bytes).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB leaf Reserve overflow".to_string()
+                })?;
+                tracker.replace_live(old_data, new_data)?;
+                if new_val != old_val {
+                    tracker.replace_live(old_val, new_val)?;
+                }
+            }
+            SetValueNodeKind::FixedSizeList { array_size, child } => {
+                if new_val != old_val {
+                    tracker.replace_live(old_val, new_val)?;
+                }
+                let child_req = new_cap.checked_mul(*array_size).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB array Reserve child capacity overflow".to_string()
+                })?;
+                // `VectorArrayBuffer::ReserveInternal`: calls `child->Reserve(new_size * array_size)`
+                // which triggers a SECOND `NextPowerOfTwo` rounding in `VectorBuffer::GetReserveSize`!
+                child.reserve(child_req, tracker)?;
+            }
+            SetValueNodeKind::List { .. } | SetValueNodeKind::Map { .. } => {
+                let old_entries = old_cap.checked_mul(16).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB list Reserve overflow".to_string()
+                })?;
+                let new_entries = new_cap.checked_mul(16).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB list Reserve overflow".to_string()
+                })?;
+                tracker.replace_live(old_entries, new_entries)?;
+                if new_val != old_val {
+                    tracker.replace_live(old_val, new_val)?;
+                }
+            }
+            SetValueNodeKind::Struct { children } => {
+                if new_val != old_val {
+                    tracker.replace_live(old_val, new_val)?;
+                }
+                for c in children {
+                    c.reserve(new_cap, tracker)?;
+                }
+            }
+            SetValueNodeKind::Union { tag, members } => {
+                if new_val != old_val {
+                    tracker.replace_live(old_val, new_val)?;
+                }
+                tag.reserve(new_cap, tracker)?;
+                for m in members {
+                    m.reserve(new_cap, tracker)?;
+                }
+            }
+        }
+        self.cur_cap = new_cap;
+        Ok(())
+    }
+
+    /// Recursively applies `count` NULL `SetValue(Value())` calls in O(depth * log(count))
+    /// (`array_vector.cpp:195-198`, `list_vector.cpp:233-237`, `struct_vector.cpp:191-194`).
+    fn apply_null(
+        &mut self,
+        count: usize,
+        tracker: &mut SetValueTracker<'_>,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        match &mut self.kind {
+            SetValueNodeKind::Leaf { .. } => Ok(()),
+            SetValueNodeKind::FixedSizeList { array_size, child } => {
+                let child_count = count.checked_mul(*array_size).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB array NULL SetValue count overflow".to_string()
+                })?;
+                child.apply_null(child_count, tracker)
+            }
+            SetValueNodeKind::List { child_size, child } => {
+                let target = child_size.checked_add(count).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB list NULL SetValue count overflow".to_string()
+                })?;
+                while child.cur_cap < target {
+                    let step_req = child.cur_cap.checked_add(1).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB list Reserve step overflow".to_string()
+                    })?;
+                    child.reserve(step_req, tracker)?;
+                }
+                *child_size = target;
+                child.apply_null(count, tracker)
+            }
+            SetValueNodeKind::Map {
+                child_size,
+                struct_cap,
+                key,
+                value,
+            } => {
+                let target = child_size.checked_add(count).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB map NULL SetValue count overflow".to_string()
+                })?;
+                while *struct_cap < target {
+                    let step_req = struct_cap.checked_add(1).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB map Reserve step overflow".to_string()
+                    })?;
+                    let next_cap = next_power_of_two_duckdb(step_req).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB map Reserve capacity overflow".to_string()
+                    })?;
+                    let old_val = duckdb_validity_mask_bytes(*struct_cap);
+                    let new_val = duckdb_validity_mask_bytes(next_cap);
+                    if new_val != old_val {
+                        tracker.replace_live(old_val, new_val)?;
+                    }
+                    key.reserve(next_cap, tracker)?;
+                    value.reserve(next_cap, tracker)?;
+                    *struct_cap = next_cap;
+                }
+                *child_size = target;
+                key.apply_null(count, tracker)?;
+                value.apply_null(count, tracker)
+            }
+            SetValueNodeKind::Struct { children } => {
+                for c in children {
+                    c.apply_null(count, tracker)?;
+                }
+                Ok(())
+            }
+            SetValueNodeKind::Union { members, .. } => {
+                for m in members {
+                    m.apply_null(count, tracker)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Recursively applies one active `SetValue(row_idx, resolved_value)` call, preserving exact
+    /// DuckDB semantics for empty non-NULL lists (`0` `PushBack`s) vs NULL lists (`1` `PushBack`).
+    fn apply_value(
+        &mut self,
+        vec: libduckdb_sys::duckdb_vector,
+        plan: &ColumnExportPlan,
+        row_idx: usize,
+        tracker: &mut SetValueTracker<'_>,
+    ) -> Result<(), String> {
+        if vec.is_null() {
+            return Err("Null DuckDB vector in UNION SetValue admission".to_string());
+        }
+        let vec_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
+        if !all_valid_at(&[], vec_validity, row_idx) {
+            return self.apply_null(1, tracker);
+        }
+        match (&mut self.kind, plan) {
+            (SetValueNodeKind::Leaf { arena: Some(arena), .. }, ColumnExportPlan::VarBinary { .. }) => {
+                let data_ptr = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
+                    as *const libduckdb_sys::duckdb_string_t;
+                if data_ptr.is_null() {
+                    return Err("Null string vector data pointer in UNION SetValue admission".to_string());
+                }
+                let s = unsafe { *data_ptr.add(row_idx) };
+                let slen = unsafe { libduckdb_sys::duckdb_string_t_length(s) } as usize;
+                let added = arena.alloc(slen)?;
+                if added > 0 {
+                    tracker.add_live(added)?;
+                }
+                Ok(())
+            }
+            (SetValueNodeKind::Leaf { .. }, _) => Ok(()),
+            (
+                SetValueNodeKind::FixedSizeList { array_size, child },
+                ColumnExportPlan::FixedSizeList {
+                    child: child_plan, ..
+                },
+            ) => {
+                if !child_plan.has_dynamic_setvalue() {
+                    return Ok(());
+                }
+                let child_vec = unsafe { libduckdb_sys::duckdb_array_vector_get_child(vec) };
+                let off = row_idx.checked_mul(*array_size).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB array SetValue offset overflow".to_string()
+                })?;
+                let end = off.checked_add(*array_size).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB array SetValue end overflow".to_string()
+                })?;
+                for i in off..end {
+                    child.apply_value(child_vec, child_plan, i, tracker)?;
+                }
+                Ok(())
+            }
+            (
+                SetValueNodeKind::List { child_size, child },
+                ColumnExportPlan::List {
+                    child: child_plan, ..
+                },
+            ) => {
+                let entries = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
+                    as *const libduckdb_sys::duckdb_list_entry;
+                if entries.is_null() {
+                    return Err("Null list vector data pointer in UNION SetValue admission".to_string());
+                }
+                let child_vec = unsafe { libduckdb_sys::duckdb_list_vector_get_child(vec) };
+                let child_vec_size = unsafe { libduckdb_sys::duckdb_list_vector_get_size(vec) } as usize;
+                let e = unsafe { *entries.add(row_idx) };
+                let off = usize::try_from(e.offset).map_err(|_| {
+                    "RESOURCE_EXHAUSTED: UNION SetValue list offset exceeds usize".to_string()
+                })?;
+                let len = usize::try_from(e.length).map_err(|_| {
+                    "RESOURCE_EXHAUSTED: UNION SetValue list len exceeds usize".to_string()
+                })?;
+                let end = off.checked_add(len).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: UNION SetValue list slice overflow".to_string()
+                })?;
+                if end > child_vec_size {
+                    return Err(format!(
+                        "Invalid DuckDB UNION SetValue list slice [{off}..{end}) > child size {child_vec_size}"
+                    ));
+                }
+                // Empty non-NULL list performs 0 `PushBack` calls (`list_vector.cpp:260-263`)!
+                if len == 0 {
+                    return Ok(());
+                }
+                let target = child_size.checked_add(len).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: UNION SetValue list child count overflow".to_string()
+                })?;
+                while child.cur_cap < target {
+                    let step_req = child.cur_cap.checked_add(1).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION SetValue list Reserve overflow".to_string()
+                    })?;
+                    child.reserve(step_req, tracker)?;
+                }
+                *child_size = target;
+                if child_plan.has_dynamic_setvalue() {
+                    for i in off..end {
+                        child.apply_value(child_vec, child_plan, i, tracker)?;
+                    }
+                }
+                Ok(())
+            }
+            (
+                SetValueNodeKind::Map {
+                    child_size,
+                    struct_cap,
+                    key,
+                    value,
+                },
+                ColumnExportPlan::Map {
+                    key: key_plan,
+                    value: val_plan,
+                },
+            ) => {
+                let entries = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
+                    as *const libduckdb_sys::duckdb_list_entry;
+                if entries.is_null() {
+                    return Err("Null map vector data pointer in UNION SetValue admission".to_string());
+                }
+                let struct_child = unsafe { libduckdb_sys::duckdb_list_vector_get_child(vec) };
+                let child_vec_size = unsafe { libduckdb_sys::duckdb_list_vector_get_size(vec) } as usize;
+                let e = unsafe { *entries.add(row_idx) };
+                let off = usize::try_from(e.offset).map_err(|_| {
+                    "RESOURCE_EXHAUSTED: UNION SetValue map offset exceeds usize".to_string()
+                })?;
+                let len = usize::try_from(e.length).map_err(|_| {
+                    "RESOURCE_EXHAUSTED: UNION SetValue map len exceeds usize".to_string()
+                })?;
+                let end = off.checked_add(len).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: UNION SetValue map slice overflow".to_string()
+                })?;
+                if end > child_vec_size {
+                    return Err(format!(
+                        "Invalid DuckDB UNION SetValue map slice [{off}..{end}) > child size {child_vec_size}"
+                    ));
+                }
+                if len == 0 {
+                    return Ok(());
+                }
+                let target = child_size.checked_add(len).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: UNION SetValue map child count overflow".to_string()
+                })?;
+                while *struct_cap < target {
+                    let step_req = struct_cap.checked_add(1).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION SetValue map Reserve overflow".to_string()
+                    })?;
+                    let next_cap = next_power_of_two_duckdb(step_req).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION SetValue map Reserve capacity overflow".to_string()
+                    })?;
+                    let old_val = duckdb_validity_mask_bytes(*struct_cap);
+                    let new_val = duckdb_validity_mask_bytes(next_cap);
+                    if new_val != old_val {
+                        tracker.replace_live(old_val, new_val)?;
+                    }
+                    key.reserve(next_cap, tracker)?;
+                    value.reserve(next_cap, tracker)?;
+                    *struct_cap = next_cap;
+                }
+                *child_size = target;
+                if key_plan.has_dynamic_setvalue() || val_plan.has_dynamic_setvalue() {
+                    let key_vec =
+                        unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 0) };
+                    let val_vec =
+                        unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 1) };
+                    for i in off..end {
+                        if key_plan.has_dynamic_setvalue() {
+                            key.apply_value(key_vec, key_plan, i, tracker)?;
+                        }
+                        if val_plan.has_dynamic_setvalue() {
+                            value.apply_value(val_vec, val_plan, i, tracker)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            (
+                SetValueNodeKind::Struct { children },
+                ColumnExportPlan::Struct {
+                    children: child_plans,
+                    ..
+                },
+            ) => {
+                for (idx, (cnode, cplan)) in children.iter_mut().zip(child_plans.iter()).enumerate()
+                {
+                    let cvec =
+                        unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, idx as u64) };
+                    cnode.apply_value(cvec, cplan, row_idx, tracker)?;
+                }
+                Ok(())
+            }
+            (
+                SetValueNodeKind::Union { members, .. },
+                ColumnExportPlan::Union {
+                    members: member_plans,
+                    ..
+                },
+            ) => {
+                let tag_vec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, 0) };
+                let tag_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(tag_vec) };
+                if !all_valid_at(&[], tag_validity, row_idx) {
+                    return self.apply_null(1, tracker);
+                }
+                let tag_data =
+                    unsafe { libduckdb_sys::duckdb_vector_get_data(tag_vec) } as *const u8;
+                if tag_data.is_null() {
+                    return Err("Null nested UNION tag vector data pointer in SetValue admission".to_string());
+                }
+                let tag = unsafe { *tag_data.add(row_idx) } as usize;
+                if tag >= members.len() {
+                    return Err(format!(
+                        "Invalid nested DuckDB UNION tag {tag} >= member count {}",
+                        members.len()
+                    ));
+                }
+                for (m_idx, (mnode, mplan)) in
+                    members.iter_mut().zip(member_plans.iter()).enumerate()
+                {
+                    if m_idx == tag {
+                        let mvec = unsafe {
+                            libduckdb_sys::duckdb_struct_vector_get_child(vec, (m_idx + 1) as u64)
+                        };
+                        mnode.apply_value(mvec, mplan, row_idx, tracker)?;
+                    } else {
+                        mnode.apply_null(1, tracker)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Err("Mismatched SetValue state node and ColumnExportPlan".to_string()),
+        }
+    }
+}
+
+/// Recursive retained + construction-peak estimator for a single row's `Vector::GetValue(row_idx)`
+/// inside `ArrowUnionData::Append` (`union_data.cpp:33`, `list_vector.cpp:249-265`,
+/// `array_vector.cpp:207-221`, `struct_vector.cpp:204-245`, `value.cpp:785-956`).
+/// Closes FA-P1-04 R13 §2.2, R14 §2.2 (all `members.len() + 1` UNION slots + `CopyMemberTypes`),
+/// and R14 §2.3 (`Value::MAP` dual layers + dual `value_set_t` + rebuilt `STRUCT` entries)!
 fn estimate_single_row_value_tree_bytes(
     vec: libduckdb_sys::duckdb_vector,
     plan: &ColumnExportPlan,
     row_idx: usize,
     budget: &Arc<MemoryBudget>,
     base_bytes: usize,
-) -> Result<usize, String> {
+) -> Result<ValueTreeEstimate, String> {
     if vec.is_null() {
         return Err("Null DuckDB vector in UNION Value tree admission".to_string());
     }
     let vec_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
     if !all_valid_at(&[], vec_validity, row_idx) {
         check_export_budget_ceiling(budget, base_bytes, 0, DUCKDB_VALUE_SLOT_BYTES)?;
-        return Ok(DUCKDB_VALUE_SLOT_BYTES);
+        return Ok(ValueTreeEstimate {
+            retained: DUCKDB_VALUE_SLOT_BYTES,
+            peak_extra: 0,
+        });
     }
 
     match plan {
@@ -1870,7 +2700,10 @@ fn estimate_single_row_value_tree_bytes(
         | ColumnExportPlan::UuidString { .. }
         | ColumnExportPlan::Enum { .. } => {
             check_export_budget_ceiling(budget, base_bytes, 0, DUCKDB_VALUE_SLOT_BYTES)?;
-            Ok(DUCKDB_VALUE_SLOT_BYTES)
+            Ok(ValueTreeEstimate {
+                retained: DUCKDB_VALUE_SLOT_BYTES,
+                peak_extra: 0,
+            })
         }
         ColumnExportPlan::VarBinary { .. } => {
             let data_ptr = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
@@ -1880,12 +2713,15 @@ fn estimate_single_row_value_tree_bytes(
             }
             let s = unsafe { *data_ptr.add(row_idx) };
             let slen = unsafe { libduckdb_sys::duckdb_string_t_length(s) } as usize;
-            let total = DUCKDB_VALUE_SLOT_BYTES
+            let retained = DUCKDB_VALUE_SLOT_BYTES
                 .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
                 .and_then(|v| v.checked_add(slen))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION string Value size overflow".to_string())?;
-            check_export_budget_ceiling(budget, base_bytes, 0, total)?;
-            Ok(total)
+            check_export_budget_ceiling(budget, base_bytes, 0, retained)?;
+            Ok(ValueTreeEstimate {
+                retained,
+                peak_extra: 0,
+            })
         }
         ColumnExportPlan::List { child, .. } => {
             let entries = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
@@ -1908,28 +2744,51 @@ fn estimate_single_row_value_tree_bytes(
                     "Invalid DuckDB UNION list slice [{off}..{end}) > child size {child_vec_size}"
                 ));
             }
-            let mut total = DUCKDB_VALUE_SLOT_BYTES
+            let (vec_ret, vec_realloc) = value_vector_retained_and_realloc(len)?;
+            let mut retained = DUCKDB_VALUE_SLOT_BYTES
                 .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
-                .and_then(|v| v.checked_add(value_vector_push_peak(len).ok()?))
+                .and_then(|v| v.checked_add(64))
+                .and_then(|v| v.checked_add(vec_ret))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION list Value retained overflow".to_string())?;
+            let mut max_peak = retained
+                .checked_add(vec_realloc)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION list Value peak overflow".to_string())?;
-            check_export_budget_ceiling(budget, base_bytes, 0, total)?;
+            check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
             if !is_scalar_value_leaf(child) {
                 for i in off..end {
-                    let cur_base = base_bytes.checked_add(total).ok_or_else(|| {
+                    let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION nested list Value overflow".to_string()
                     })?;
-                    let elem_total =
+                    let elem =
                         estimate_single_row_value_tree_bytes(child_vec, child, i, budget, cur_base)?;
-                    let elem_extra = elem_total.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
-                    total = total.checked_add(elem_extra).ok_or_else(|| {
+                    let elem_ret_extra = elem.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
+                    let elem_peak = retained
+                        .checked_add(elem_ret_extra)
+                        .and_then(|v| v.checked_add(elem.peak_extra))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION nested list Value peak overflow".to_string()
+                        })?;
+                    retained = retained.checked_add(elem_ret_extra).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION nested list Value overflow".to_string()
                     })?;
-                    check_export_budget_ceiling(budget, base_bytes, 0, total)?;
+                    let with_realloc = retained.checked_add(vec_realloc).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION nested list Value peak overflow".to_string()
+                    })?;
+                    max_peak = max_peak.max(elem_peak).max(with_realloc);
+                    check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
                 }
             }
-            Ok(total)
+            Ok(ValueTreeEstimate {
+                retained,
+                peak_extra: max_peak.saturating_sub(retained),
+            })
         }
         ColumnExportPlan::Map { key, value } => {
+            // FA-P1-04 (R14 §2.3): `VectorListBuffer::GetValue` -> outer `Value::MAP(child_type, values)`
+            // (`value.cpp:838-858`) -> inner `Value::MAP(key_type, value_type, keys, values)`
+            // (`value.cpp:860-888`) hold BOTH `values` sets, `map_keys`, TWO `value_set_t`
+            // `unique_keys` hash sets, and rebuilt per-entry `Value::STRUCT` (`StructTypeInfo`)
+            // simultaneously before inner `Value::MAP` returns!
             let entries = unsafe { libduckdb_sys::duckdb_vector_get_data(vec) }
                 as *const libduckdb_sys::duckdb_list_entry;
             if entries.is_null() {
@@ -1950,44 +2809,85 @@ fn estimate_single_row_value_tree_bytes(
                     "Invalid DuckDB UNION map slice [{off}..{end}) > child size {child_vec_size}"
                 ));
             }
-            let per_entry_struct =
-                DUCKDB_EXTRA_VALUE_INFO_BYTES + DUCKDB_VALUE_SLOT_BYTES * 2;
-            let mut total = DUCKDB_VALUE_SLOT_BYTES
+            let (vec_ret, vec_realloc) = value_vector_retained_and_realloc(len)?;
+            let rebuilt_entries = len
+                .checked_mul(DUCKDB_MAP_REBUILT_STRUCT_BYTES)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION map rebuilt entries overflow".to_string())?;
+            let mut retained = DUCKDB_VALUE_SLOT_BYTES
                 .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
-                .and_then(|v| v.checked_add(value_vector_push_peak(len).ok()?))
-                .and_then(|v| v.checked_add(len.checked_mul(per_entry_struct)?))
+                .and_then(|v| v.checked_add(64))
+                .and_then(|v| v.checked_add(vec_ret))
+                .and_then(|v| v.checked_add(rebuilt_entries))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION map Value retained overflow".to_string())?;
+            // Simultaneous transient during inner `Value::MAP` (`value.cpp:885`):
+            // outer `values` (`vec_ret`) + outer `L * (96 + 128)` STRUCTs + inner `keys` (`vec_ret`)
+            // + `vec_realloc` + TWO `unique_keys` sets (`2 * L * 128`).
+            let outer_struct_per_entry = DUCKDB_EXTRA_VALUE_INFO_BYTES + DUCKDB_VALUE_SLOT_BYTES * 2;
+            let map_build_extra = vec_ret
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(vec_realloc))
+                .and_then(|v| {
+                    v.checked_add(
+                        len.checked_mul(outer_struct_per_entry + DUCKDB_VALUE_SET_ENTRY_BYTES * 2)?,
+                    )
+                })
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION map build peak overflow".to_string())?;
+            let mut max_peak = retained
+                .checked_add(map_build_extra)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION map Value peak overflow".to_string())?;
-            check_export_budget_ceiling(budget, base_bytes, 0, total)?;
+            check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
             if !is_scalar_value_leaf(key) || !is_scalar_value_leaf(value) {
-                let key_vec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 0) };
-                let val_vec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 1) };
+                let key_vec =
+                    unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 0) };
+                let val_vec =
+                    unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 1) };
                 for i in off..end {
-                    let cur_base = base_bytes.checked_add(total).ok_or_else(|| {
+                    let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION map Value overflow".to_string()
                     })?;
-                    let k_extra = if is_scalar_value_leaf(key) {
-                        0
+                    let k_est = if is_scalar_value_leaf(key) {
+                        ValueTreeEstimate {
+                            retained: DUCKDB_VALUE_SLOT_BYTES,
+                            peak_extra: 0,
+                        }
                     } else {
                         estimate_single_row_value_tree_bytes(key_vec, key, i, budget, cur_base)?
-                            .saturating_sub(DUCKDB_VALUE_SLOT_BYTES)
                     };
-                    let v_base = cur_base.checked_add(k_extra).ok_or_else(|| {
+                    let k_ret_extra = k_est.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
+                    let v_base = cur_base.checked_add(k_ret_extra).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION map Value overflow".to_string()
                     })?;
-                    let v_extra = if is_scalar_value_leaf(value) {
-                        0
+                    let v_est = if is_scalar_value_leaf(value) {
+                        ValueTreeEstimate {
+                            retained: DUCKDB_VALUE_SLOT_BYTES,
+                            peak_extra: 0,
+                        }
                     } else {
                         estimate_single_row_value_tree_bytes(val_vec, value, i, budget, v_base)?
-                            .saturating_sub(DUCKDB_VALUE_SLOT_BYTES)
                     };
-                    total = total
-                        .checked_add(k_extra)
-                        .and_then(|v| v.checked_add(v_extra))
+                    let v_ret_extra = v_est.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
+                    let kv_child_peak = retained
+                        .checked_add(k_ret_extra)
+                        .and_then(|v| v.checked_add(v_ret_extra))
+                        .and_then(|v| v.checked_add(k_est.peak_extra.max(v_est.peak_extra)))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION map child peak overflow".to_string()
+                        })?;
+                    retained = retained
+                        .checked_add(k_ret_extra)
+                        .and_then(|v| v.checked_add(v_ret_extra))
                         .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION map Value overflow".to_string())?;
-                    check_export_budget_ceiling(budget, base_bytes, 0, total)?;
+                    let with_map_build = retained.checked_add(map_build_extra).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION map Value peak overflow".to_string()
+                    })?;
+                    max_peak = max_peak.max(kv_child_peak).max(with_map_build);
+                    check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
                 }
             }
-            Ok(total)
+            Ok(ValueTreeEstimate {
+                retained,
+                peak_extra: max_peak.saturating_sub(retained),
+            })
         }
         ColumnExportPlan::FixedSizeList { array_size, child } => {
             let child_vec = unsafe { libduckdb_sys::duckdb_array_vector_get_child(vec) };
@@ -1997,57 +2897,108 @@ fn estimate_single_row_value_tree_bytes(
             let end = off.checked_add(*array_size).ok_or_else(|| {
                 "RESOURCE_EXHAUSTED: UNION array end overflow".to_string()
             })?;
-            let mut total = DUCKDB_VALUE_SLOT_BYTES
+            let (vec_ret, vec_realloc) = value_vector_retained_and_realloc(*array_size)?;
+            let mut retained = DUCKDB_VALUE_SLOT_BYTES
                 .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
-                .and_then(|v| v.checked_add(value_vector_push_peak(*array_size).ok()?))
+                .and_then(|v| v.checked_add(64))
+                .and_then(|v| v.checked_add(vec_ret))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION array Value retained overflow".to_string())?;
+            let mut max_peak = retained
+                .checked_add(vec_realloc)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION array Value peak overflow".to_string())?;
-            check_export_budget_ceiling(budget, base_bytes, 0, total)?;
+            check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
             if !is_scalar_value_leaf(child) {
                 for i in off..end {
-                    let cur_base = base_bytes.checked_add(total).ok_or_else(|| {
+                    let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION nested array Value overflow".to_string()
                     })?;
-                    let elem_extra =
-                        estimate_single_row_value_tree_bytes(child_vec, child, i, budget, cur_base)?
-                            .saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
-                    total = total.checked_add(elem_extra).ok_or_else(|| {
+                    let elem =
+                        estimate_single_row_value_tree_bytes(child_vec, child, i, budget, cur_base)?;
+                    let elem_ret_extra = elem.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
+                    let elem_peak = retained
+                        .checked_add(elem_ret_extra)
+                        .and_then(|v| v.checked_add(elem.peak_extra))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION nested array Value peak overflow".to_string()
+                        })?;
+                    retained = retained.checked_add(elem_ret_extra).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION nested array Value overflow".to_string()
                     })?;
-                    check_export_budget_ceiling(budget, base_bytes, 0, total)?;
+                    let with_realloc = retained.checked_add(vec_realloc).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION nested array Value peak overflow".to_string()
+                    })?;
+                    max_peak = max_peak.max(elem_peak).max(with_realloc);
+                    check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
                 }
             }
-            Ok(total)
+            Ok(ValueTreeEstimate {
+                retained,
+                peak_extra: max_peak.saturating_sub(retained),
+            })
         }
-        ColumnExportPlan::Struct { children } => {
-            let mut total = DUCKDB_VALUE_SLOT_BYTES
+        ColumnExportPlan::Struct {
+            children,
+            child_types_copy_bytes,
+        } => {
+            let (vec_ret, vec_realloc) = value_vector_retained_and_realloc(children.len())?;
+            let mut retained = DUCKDB_VALUE_SLOT_BYTES
                 .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
-                .and_then(|v| v.checked_add(value_vector_push_peak(children.len()).ok()?))
+                .and_then(|v| v.checked_add(vec_ret))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION struct Value retained overflow".to_string())?;
+            // `value.cpp:787`: `auto child_types = StructType::GetChildTypes(type);` copies field list!
+            let mut max_peak = retained
+                .checked_add(vec_realloc.max(*child_types_copy_bytes))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION struct Value peak overflow".to_string())?;
-            check_export_budget_ceiling(budget, base_bytes, 0, total)?;
+            check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
             for (idx, child_plan) in children.iter().enumerate() {
                 if is_scalar_value_leaf(child_plan) {
                     continue;
                 }
                 let cvec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, idx as u64) };
-                let cur_base = base_bytes.checked_add(total).ok_or_else(|| {
+                let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                     "RESOURCE_EXHAUSTED: UNION nested struct Value overflow".to_string()
                 })?;
-                let child_extra =
-                    estimate_single_row_value_tree_bytes(cvec, child_plan, row_idx, budget, cur_base)?
-                        .saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
-                total = total.checked_add(child_extra).ok_or_else(|| {
+                let child =
+                    estimate_single_row_value_tree_bytes(cvec, child_plan, row_idx, budget, cur_base)?;
+                let child_ret_extra = child.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
+                let child_peak = retained
+                    .checked_add(child_ret_extra)
+                    .and_then(|v| v.checked_add(child.peak_extra))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION nested struct Value peak overflow".to_string()
+                    })?;
+                retained = retained.checked_add(child_ret_extra).ok_or_else(|| {
                     "RESOURCE_EXHAUSTED: UNION nested struct Value overflow".to_string()
                 })?;
-                check_export_budget_ceiling(budget, base_bytes, 0, total)?;
+                let with_copy = retained
+                    .checked_add(vec_realloc.max(*child_types_copy_bytes))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION nested struct Value peak overflow".to_string()
+                    })?;
+                max_peak = max_peak.max(child_peak).max(with_copy);
+                check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
             }
-            Ok(total)
+            Ok(ValueTreeEstimate {
+                retained,
+                peak_extra: max_peak.saturating_sub(retained),
+            })
         }
-        ColumnExportPlan::Union { members } => {
+        ColumnExportPlan::Union {
+            members,
+            member_types_copy_bytes,
+        } => {
+            // FA-P1-04 (R14 §2.2): `Value::UNION` (`value.cpp:902-925`) pushes `tag` + ALL
+            // `members.len()` slots (`members.len() + 1` total) into `NestedValueInfo`, AND
+            // `UnionType::CopyMemberTypes` + `LogicalType::UNION` (`types.cpp:1774-1805`) allocate
+            // a fresh `StructTypeInfo` holding all member names & types on EVERY Value instance!
             let tag_vec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, 0) };
             let tag_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(tag_vec) };
             if !all_valid_at(&[], tag_validity, row_idx) {
                 check_export_budget_ceiling(budget, base_bytes, 0, DUCKDB_VALUE_SLOT_BYTES)?;
-                return Ok(DUCKDB_VALUE_SLOT_BYTES);
+                return Ok(ValueTreeEstimate {
+                    retained: DUCKDB_VALUE_SLOT_BYTES,
+                    peak_extra: 0,
+                });
             }
             let tag_data =
                 unsafe { libduckdb_sys::duckdb_vector_get_data(tag_vec) } as *const u8;
@@ -2061,27 +3012,49 @@ fn estimate_single_row_value_tree_bytes(
                     members.len()
                 ));
             }
-            let wrapper = DUCKDB_VALUE_SLOT_BYTES
-                + DUCKDB_EXTRA_VALUE_INFO_BYTES
-                + DUCKDB_VALUE_SLOT_BYTES * 2;
-            check_export_budget_ceiling(budget, base_bytes, 0, wrapper)?;
-            let mvec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, (tag + 1) as u64) };
-            let cur_base = base_bytes
-                .checked_add(wrapper)
-                .ok_or_else(|| "RESOURCE_EXHAUSTED: Nested UNION Value overflow".to_string())?;
-            let member_extra = estimate_single_row_value_tree_bytes(
-                mvec,
-                &members[tag],
-                row_idx,
+            let slot_count = members.len().checked_add(1).ok_or_else(|| {
+                "RESOURCE_EXHAUSTED: UNION Value slot count overflow".to_string()
+            })?;
+            let (vec_ret, vec_realloc) = value_vector_retained_and_realloc(slot_count)?;
+            let wrapper_retained = DUCKDB_VALUE_SLOT_BYTES
+                .checked_add(DUCKDB_EXTRA_VALUE_INFO_BYTES)
+                .and_then(|v| v.checked_add(vec_ret))
+                .and_then(|v| v.checked_add(*member_types_copy_bytes))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION Value wrapper overflow".to_string())?;
+            // During `CopyMemberTypes` + `members.insert(begin, ...)` + `union_values` push_back:
+            let wrapper_build_extra = vec_realloc
+                .checked_add(*member_types_copy_bytes)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: UNION Value build peak overflow".to_string())?;
+            check_export_budget_ceiling(
                 budget,
-                cur_base,
-            )?
-            .saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
-            let total = wrapper
-                .checked_add(member_extra)
+                base_bytes,
+                0,
+                wrapper_retained.saturating_add(wrapper_build_extra),
+            )?;
+            let mvec =
+                unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, (tag + 1) as u64) };
+            let cur_base = base_bytes
+                .checked_add(wrapper_retained)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: Nested UNION Value overflow".to_string())?;
-            check_export_budget_ceiling(budget, base_bytes, 0, total)?;
-            Ok(total)
+            let member =
+                estimate_single_row_value_tree_bytes(mvec, &members[tag], row_idx, budget, cur_base)?;
+            let member_ret_extra = member.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
+            let retained = wrapper_retained
+                .checked_add(member_ret_extra)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Nested UNION Value overflow".to_string())?;
+            let peak_extra = wrapper_build_extra.max(member.peak_extra);
+            check_export_budget_ceiling(
+                budget,
+                base_bytes,
+                0,
+                retained.checked_add(peak_extra).ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: Nested UNION Value peak overflow".to_string()
+                })?,
+            )?;
+            Ok(ValueTreeEstimate {
+                retained,
+                peak_extra,
+            })
         }
     }
 }
@@ -2754,7 +3727,7 @@ fn estimate_vector_arrow_export(
                 node_count: 1usize.saturating_add(child_est.node_count),
             })
         }
-        ColumnExportPlan::Struct { children } => {
+        ColumnExportPlan::Struct { children, .. } => {
             let mut resident = final_val_cap.saturating_add(ARROW_NODE_OVERHEAD_BYTES);
             let mut transient = val_realloc;
             let mut node_count = 1usize;
@@ -3001,7 +3974,10 @@ fn estimate_vector_arrow_export(
                     .saturating_add(val_est.node_count),
             })
         }
-        ColumnExportPlan::Union { members } => {
+        ColumnExportPlan::Union {
+            members,
+            member_types_copy_bytes,
+        } => {
             let init_main = next_power_of_two_duckdb(init_cap)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union tag capacity overflow".to_string())?;
             let final_main = next_power_of_two_duckdb(eff_rows)
@@ -3011,29 +3987,6 @@ fn estimate_vector_arrow_export(
                 .checked_add(final_main)
                 .and_then(|v| v.checked_add(ARROW_NODE_OVERHEAD_BYTES))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union parent overflow".to_string())?;
-
-            // (A) `union_data.cpp:27-29`: `child_vectors.emplace_back(child.second, size)` for
-            // EVERY member before scanning rows!
-            let mut member_vec_init_sum = 0usize;
-            for member_plan in members {
-                let m_init = duckdb_vector_init_bytes(
-                    member_plan,
-                    row_count,
-                    std_vec_size,
-                    budget.max_bytes(),
-                )?;
-                member_vec_init_sum = member_vec_init_sum.checked_add(m_init).ok_or_else(|| {
-                    "RESOURCE_EXHAUSTED: Arrow union child_vectors init overflow".to_string()
-                })?;
-                check_export_budget_ceiling(
-                    budget,
-                    prior_resident,
-                    parent_res,
-                    val_realloc
-                        .max(main_realloc)
-                        .saturating_add(member_vec_init_sum),
-                )?;
-            }
 
             let union_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(vec) };
             let mut next_parents = Vec::with_capacity(parent_validities.len() + 1);
@@ -3072,22 +4025,44 @@ fn estimate_vector_arrow_export(
                 node_count = node_count.saturating_add(m_est.node_count);
             }
 
-            // (B) & (C) `union_data.cpp:31-47`: per-row `input.GetValue(input_idx)` full `Value`
-            // tree materialization (closes FA-P1-04 R13 §2.2!) PLUS `SetValue` dummy-NULL / active
-            // child growth on `LIST`/`MAP` members inside `child_vectors`.
             let resident = parent_res
                 .checked_add(member_resident_sum)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union resident overflow".to_string())?;
-            let value_tree_base = prior_resident
+            let base_overhead = val_realloc
+                .max(main_realloc)
+                .checked_add(*member_types_copy_bytes)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union base overhead overflow".to_string())?;
+            let fixed_base = prior_resident
                 .checked_add(resident)
-                .and_then(|v| v.checked_add(val_realloc.max(main_realloc)))
-                .and_then(|v| v.checked_add(member_vec_init_sum))
-                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union Value base overflow".to_string())?;
-            let mut max_row_value_bytes = 0usize;
-            let mut list_member_pushed = vec![0usize; members.len()];
-            let has_list_or_map_member = members
-                .iter()
-                .any(|m| matches!(m, ColumnExportPlan::List { .. } | ColumnExportPlan::Map { .. }));
+                .and_then(|v| v.checked_add(base_overhead))
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union fixed base overflow".to_string())?;
+            check_export_budget_ceiling(budget, fixed_base, 0, 0)?;
+
+            // (A) `union_data.cpp:27-29`: initialize `child_vectors` for EVERY member via exact
+            // recursive `DuckDbSetValueNode` state tracker.
+            let mut tracker = SetValueTracker {
+                budget,
+                fixed_base,
+                std_vec_size,
+                live_total: 0,
+                peak_total: 0,
+                active_val_retained: 0,
+            };
+            let mut child_states = Vec::with_capacity(members.len());
+            for member_plan in members {
+                child_states.push(DuckDbSetValueNode::init(
+                    member_plan,
+                    row_count,
+                    &mut tracker,
+                )?);
+            }
+
+            // (B) & (C) `union_data.cpp:31-47`: for each row, materialize `input.GetValue(idx)`
+            // (exact `Value::UNION`/`Value::MAP`/`Value::STRUCT`/`Value::LIST`/`Value::ARRAY`
+            // retained + construction peak, closes R14 §2.2 & §2.3!) and then run recursive
+            // `child_vectors[c].SetValue(i, ...)` (exact NULL placeholder doubling, multi-layer
+            // `Reserve` second rounding, and `StringHeap` `ArenaAllocator`, closes R14 §2.1!)
+            // WHILE `val` stays alive on the stack!
             if row_count > 0 {
                 let tag_vec = unsafe { libduckdb_sys::duckdb_struct_vector_get_child(vec, 0) };
                 let tag_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(tag_vec) };
@@ -3101,7 +4076,7 @@ fn estimate_vector_arrow_export(
                 }
                 selection.for_each_row(|row_idx| {
                     let row_valid = all_valid_at(&next_parents, tag_validity, row_idx);
-                    let active_tag = if row_valid {
+                    let (active_tag, row_val) = if row_valid {
                         let tag = unsafe { *tag_data.add(row_idx) } as usize;
                         if tag >= members.len() {
                             return Err(format!(
@@ -3109,157 +4084,60 @@ fn estimate_vector_arrow_export(
                                 members.len()
                             ));
                         }
-                        let mvec = unsafe {
-                            libduckdb_sys::duckdb_struct_vector_get_child(vec, (tag + 1) as u64)
-                        };
-                        let wrapper = DUCKDB_VALUE_SLOT_BYTES
-                            + DUCKDB_EXTRA_VALUE_INFO_BYTES
-                            + DUCKDB_VALUE_SLOT_BYTES * 2;
-                        let member_val = estimate_single_row_value_tree_bytes(
-                            mvec,
-                            &members[tag],
+                        let val_base = tracker
+                            .fixed_base
+                            .checked_add(tracker.live_total)
+                            .ok_or_else(|| {
+                                "RESOURCE_EXHAUSTED: Arrow union Value base overflow".to_string()
+                            })?;
+                        let val_est = estimate_single_row_value_tree_bytes(
+                            vec,
+                            plan,
                             row_idx,
                             budget,
-                            value_tree_base.saturating_add(wrapper),
+                            val_base,
                         )?;
-                        let row_total = wrapper
-                            .checked_add(member_val.saturating_sub(DUCKDB_VALUE_SLOT_BYTES))
-                            .ok_or_else(|| {
-                                "RESOURCE_EXHAUSTED: Arrow union row Value overflow".to_string()
-                            })?;
-                        max_row_value_bytes = max_row_value_bytes.max(row_total);
-                        Some(tag)
+                        let val_peak = val_est.total_peak()?;
+                        tracker.observe_transient(val_peak)?;
+                        (Some(tag), val_est)
                     } else {
-                        max_row_value_bytes = max_row_value_bytes.max(DUCKDB_VALUE_SLOT_BYTES);
-                        None
+                        let null_val = ValueTreeEstimate {
+                            retained: DUCKDB_VALUE_SLOT_BYTES,
+                            peak_extra: 0,
+                        };
+                        tracker.observe_transient(DUCKDB_VALUE_SLOT_BYTES)?;
+                        (None, null_val)
                     };
 
-                    if has_list_or_map_member {
-                        for (m_idx, m_plan) in members.iter().enumerate() {
-                            if !matches!(
-                                m_plan,
-                                ColumnExportPlan::List { .. } | ColumnExportPlan::Map { .. }
-                            ) {
-                                continue;
-                            }
-                            if active_tag == Some(m_idx) {
-                                let mvec = unsafe {
-                                    libduckdb_sys::duckdb_struct_vector_get_child(
-                                        vec,
-                                        (m_idx + 1) as u64,
-                                    )
-                                };
-                                let mv = unsafe { libduckdb_sys::duckdb_vector_get_validity(mvec) };
-                                if all_valid_at(&[], mv, row_idx) {
-                                    let entries =
-                                        unsafe { libduckdb_sys::duckdb_vector_get_data(mvec) }
-                                            as *const libduckdb_sys::duckdb_list_entry;
-                                    if entries.is_null() {
-                                        return Err(
-                                            "Null UNION list member data pointer in admission"
-                                                .to_string(),
-                                        );
-                                    }
-                                    let e = unsafe { *entries.add(row_idx) };
-                                    let len = usize::try_from(e.length).map_err(|_| {
-                                        "RESOURCE_EXHAUSTED: UNION list len exceeds usize"
-                                            .to_string()
-                                    })?;
-                                    list_member_pushed[m_idx] = list_member_pushed[m_idx]
-                                        .checked_add(len)
-                                        .ok_or_else(|| {
-                                            "RESOURCE_EXHAUSTED: UNION list SetValue count overflow"
-                                                .to_string()
-                                        })?;
-                                } else {
-                                    list_member_pushed[m_idx] =
-                                        list_member_pushed[m_idx].saturating_add(1);
-                                }
-                            } else {
-                                // `VectorListBuffer::SetValue` pushes 1 dummy NULL element!
-                                list_member_pushed[m_idx] =
-                                    list_member_pushed[m_idx].saturating_add(1);
-                            }
+                    tracker.active_val_retained = row_val.retained;
+                    for (m_idx, (cnode, mplan)) in
+                        child_states.iter_mut().zip(members.iter()).enumerate()
+                    {
+                        if active_tag == Some(m_idx) {
+                            let mvec = unsafe {
+                                libduckdb_sys::duckdb_struct_vector_get_child(
+                                    vec,
+                                    (m_idx + 1) as u64,
+                                )
+                            };
+                            cnode.apply_value(mvec, mplan, row_idx, &mut tracker)?;
+                        } else {
+                            cnode.apply_null(1, &mut tracker)?;
                         }
                     }
+                    tracker.active_val_retained = 0;
                     Ok(())
                 })?;
             }
 
-            let mut setvalue_growth_sum = 0usize;
-            for (m_idx, m_plan) in members.iter().enumerate() {
-                let pushed = list_member_pushed[m_idx];
-                if pushed <= std_vec_size {
-                    continue;
-                }
-                let grown_cap = pushed.checked_next_power_of_two().ok_or_else(|| {
-                    "RESOURCE_EXHAUSTED: UNION list SetValue child capacity overflow".to_string()
-                })?;
-                let growth_bytes = match m_plan {
-                    ColumnExportPlan::List { child, .. } => {
-                        let new_b = duckdb_vector_init_bytes(
-                            child,
-                            grown_cap,
-                            std_vec_size,
-                            budget.max_bytes(),
-                        )?;
-                        let prev_b = duckdb_vector_init_bytes(
-                            child,
-                            grown_cap / 2,
-                            std_vec_size,
-                            budget.max_bytes(),
-                        )?;
-                        new_b.checked_add(prev_b)
-                    }
-                    ColumnExportPlan::Map { key, value } => {
-                        let k_new = duckdb_vector_init_bytes(
-                            key,
-                            grown_cap,
-                            std_vec_size,
-                            budget.max_bytes(),
-                        )?;
-                        let v_new = duckdb_vector_init_bytes(
-                            value,
-                            grown_cap,
-                            std_vec_size,
-                            budget.max_bytes(),
-                        )?;
-                        let k_prev = duckdb_vector_init_bytes(
-                            key,
-                            grown_cap / 2,
-                            std_vec_size,
-                            budget.max_bytes(),
-                        )?;
-                        let v_prev = duckdb_vector_init_bytes(
-                            value,
-                            grown_cap / 2,
-                            std_vec_size,
-                            budget.max_bytes(),
-                        )?;
-                        k_new
-                            .checked_add(v_new)
-                            .and_then(|v| v.checked_add(k_prev))
-                            .and_then(|v| v.checked_add(v_prev))
-                    }
-                    _ => Some(0),
-                }
-                .ok_or_else(|| {
-                    "RESOURCE_EXHAUSTED: UNION list SetValue growth overflow".to_string()
-                })?;
-                setvalue_growth_sum =
-                    setvalue_growth_sum.checked_add(growth_bytes).ok_or_else(|| {
-                        "RESOURCE_EXHAUSTED: UNION list SetValue growth overflow".to_string()
-                    })?;
-            }
-
-            let child_vectors_peak = member_vec_init_sum
-                .checked_add(member_resident_sum)
-                .and_then(|v| v.checked_add(setvalue_growth_sum))
-                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union child_vectors overflow".to_string())?;
-            let transient = val_realloc
-                .max(main_realloc)
-                .checked_add(child_vectors_peak)
-                .and_then(|v| v.checked_add(max_row_value_bytes.max(member_transient_max)))
+            // (D) `union_data.cpp:49-53`: ALL `child_vectors` remain alive while each member's
+            // `AppendChild` executes!
+            let during_append = tracker
+                .live_total
+                .checked_add(member_transient_max)
+                .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union AppendChild overflow".to_string())?;
+            let transient = base_overhead
+                .checked_add(tracker.peak_total.max(during_append))
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: Arrow union transient overflow".to_string())?;
             check_export_budget_ceiling(budget, prior_resident, resident, transient)?;
             Ok(VectorExportEstimate {

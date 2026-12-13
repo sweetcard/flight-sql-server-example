@@ -6652,6 +6652,10 @@ mod tests {
                 .err()
                 .expect("expected RESOURCE_EXHAUSTED for sub-schema cap");
             assert_eq!(cap_err.code(), tonic::Code::ResourceExhausted);
+            let cap_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < cap_dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert_eq!(engine.memory_budget.used_bytes(), 0);
 
             // 3b. Multi-batch wide-schema spool deduplicates shared schema (1x, not 16x!) & refunds to 0!

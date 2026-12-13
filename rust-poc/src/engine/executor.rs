@@ -186,6 +186,7 @@ impl Drop for ExecActiveDrop {
         let mut g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if g.epoch == self.epoch {
             g.in_duckdb = false;
+            g.epoch = g.epoch.checked_add(1).expect("connection epoch overflow");
         }
     }
 }
@@ -213,7 +214,7 @@ pub(crate) fn check_worker_abort(
     Ok(())
 }
 
-/// Worker-side handle paired with `CancelInterruptGuard::new_pending()` for blocking tasks that
+/// Worker-side handle paired with `ConnCancelGuard::new_pending()` for blocking tasks that
 /// open a fresh `RawConn` inside `spawn_blocking` (Prepare, `GetTables`, native pre-check, FA-P1-07).
 #[derive(Clone)]
 pub(crate) struct PendingCancelContext {
@@ -232,6 +233,16 @@ impl PendingCancelContext {
         check_worker_abort(&self.cancelled, &self.timed_out, deadline)
     }
 
+    /// Declaration order matters: callers bind (raw, _active) so _active drops first.
+    pub(crate) fn open_guarded(&self, engine: &Engine) -> Result<(RawConn, ExecActiveDrop), Status> {
+        self.check_abort(None)?;
+        let raw = engine.borrow_raw().map_err(Status::internal)?;
+        let active = self.bind_raw(&raw)?;
+        engine.initialize_raw(&raw).map_err(Status::internal)?;
+        self.check_abort(None)?;
+        Ok((raw, active))
+    }
+
     /// Register `raw`'s interrupt handle and mark `in_duckdb = true` (`epoch = 1`), returning an
     /// `ExecActiveDrop` that MUST drop before `raw`. Acquires `slot` -> `interrupt_handle` in a
     /// fixed lock order and immediately re-checks `cancelled`/`timed_out` (FA-P1-07).
@@ -245,6 +256,9 @@ impl PendingCancelContext {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             *ih_g = Some(ih.clone());
+            if sg.epoch != 0 {
+                return Err(Status::internal("Pending connection already consumed"));
+            }
             sg.epoch = 1;
             sg.in_duckdb = true;
         }
@@ -267,7 +281,7 @@ impl PendingCancelContext {
 /// deadline (`timed_out`, R2-P1-01) and ALWAYS invokes `ih.interrupt()` WHILE HOLDING `slot.lock()`
 /// so an interrupt callback can NEVER outlive `ExecActiveDrop` and hit a subsequent borrower of
 /// the same physical connection (closes FA-P1-07 & FA-P2-03).
-pub(crate) struct CancelInterruptGuard {
+pub(crate) struct ConnCancelGuard {
     cancelled: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
     slot: Arc<Mutex<ExecSlot>>,
@@ -276,7 +290,30 @@ pub(crate) struct CancelInterruptGuard {
     disarmed: bool,
 }
 
-impl CancelInterruptGuard {
+impl ConnCancelGuard {
+    fn start_epoch(slot: &Arc<Mutex<ExecSlot>>) -> u64 {
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(!g.in_duckdb);
+        g.epoch = g.epoch.checked_add(1).expect("connection epoch overflow");
+        g.in_duckdb = true;
+        g.epoch
+    }
+
+    // DuckDB resets its interrupt bit on entry to a new statement. Repeat while the
+    // worker owns this exact epoch, including cancellation racing the native call.
+    fn retry_interrupt(slot: Arc<Mutex<ExecSlot>>, epoch: u64, ih: ExecInterruptHandle) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let g = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if !g.in_duckdb || g.epoch != epoch { break; }
+                    ih.interrupt();
+                }
+            });
+        }
+    }
+
     pub(crate) fn new_pending() -> (Self, PendingCancelContext) {
         let cancelled = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
@@ -372,6 +409,7 @@ impl CancelInterruptGuard {
                             if let Some(ih) = ih_opt {
                                 metrics.query_timeouts_total.inc();
                                 ih.interrupt();
+                                Self::retry_interrupt(slot.clone(), epoch, ih);
                             }
                         }
                     }
@@ -381,7 +419,7 @@ impl CancelInterruptGuard {
     }
 }
 
-impl Drop for CancelInterruptGuard {
+impl Drop for ConnCancelGuard {
     fn drop(&mut self) {
         if !self.disarmed {
             self.cancelled.store(true, Ordering::Release);
@@ -395,6 +433,7 @@ impl Drop for CancelInterruptGuard {
                     .clone();
                 if let Some(ih) = ih_opt {
                     ih.interrupt();
+                    Self::retry_interrupt(self.slot.clone(), self.epoch, ih);
                 }
             }
         }
@@ -519,6 +558,7 @@ impl Drop for InterruptibleBatchStream {
             let g = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             if g.epoch == self.epoch && g.in_duckdb {
                 self.interrupt_handle.interrupt();
+                ConnCancelGuard::retry_interrupt(self.slot.clone(), self.epoch, self.interrupt_handle.clone());
             }
         }
     }
@@ -593,6 +633,10 @@ impl Executor {
         };
         let engine = self.engine.clone();
         let metrics = self.metrics.clone();
+        // Cover the blocking connection opening and session initialization as well.
+        let (mut opening, ctx) = ConnCancelGuard::new_pending();
+        let (done, rx) = oneshot::channel();
+        opening.spawn_deadline_watchdog(deadline, rx, self.metrics.clone());
         match await_with_deadline(
             deadline,
             tokio::task::spawn_blocking(
@@ -601,11 +645,13 @@ impl Executor {
                     // timeout/cancel never returns the slot early while `raw_connect()` is live.
                     let permit_guard = raw_permit;
                     let active_guard = PoolActiveGuard::new(metrics);
-                    let raw = engine.open_raw_connection()?;
+                    let (raw, active) = ctx.open_guarded(&engine).map_err(|e| e.to_string())?;
                     #[cfg(test)]
                     if let Some(hook) = engine.raw_open_hook.lock().ok().and_then(|g| g.clone()) {
                         hook();
                     }
+                    drop(active);
+                    let _ = done.send(());
                     Ok((raw, permit_guard, active_guard))
                 },
             ),
@@ -613,7 +659,10 @@ impl Executor {
         )
         .await
         {
-            Ok(Ok(Ok(triple))) => Ok(triple),
+            Ok(Ok(Ok(triple))) => {
+                opening.disarm();
+                Ok(triple)
+            },
             Ok(Ok(Err(e))) => {
                 self.metrics.pool_borrow_errors_total.inc();
                 Err(Status::internal(e))
@@ -694,7 +743,7 @@ impl Executor {
 
     /// Fail-closed native SQL statement boundary & transaction-control pre-check on an isolated
     /// `RawConn`, bounded by `prepare_semaphore` (moved into blocking worker), the caller's single
-    /// absolute `deadline`, and `CancelInterruptGuard` bound to the actual isolated connection
+    /// absolute `deadline`, and `ConnCancelGuard` bound to the actual isolated connection
     /// (closes FA-P1-01, FA-P1-07, and R2-P1-02).
     pub(crate) async fn run_native_precheck_with_deadline(
         &self,
@@ -710,7 +759,7 @@ impl Executor {
         .await?
         .map_err(|_| Status::unavailable("Server prepare semaphore closed"))?;
 
-        let (mut cancel_guard, cancel_ctx) = CancelInterruptGuard::new_pending();
+        let (mut cancel_guard, cancel_ctx) = ConnCancelGuard::new_pending();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         cancel_guard.spawn_deadline_watchdog(deadline, done_rx, self.metrics.clone());
 
@@ -724,23 +773,7 @@ impl Executor {
                     let _ = done_tx.send(());
                     return Err(st);
                 }
-                let raw = match engine.open_raw_connection() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = done_tx.send(());
-                        return Err(Status::internal(format!(
-                            "Failed to open isolated pre-check connection: {}",
-                            sanitize_error_message(&e)
-                        )));
-                    }
-                };
-                let _active = match cancel_ctx.bind_raw(&raw) {
-                    Ok(a) => a,
-                    Err(st) => {
-                        let _ = done_tx.send(());
-                        return Err(st);
-                    }
-                };
+                let (raw, _active) = cancel_ctx.open_guarded(&engine)?;
                 let out = reject_native_transaction_control(&raw, &sql_owned, allow_multi)
                     .map_err(|e| map_raw_duckdb_err(e, deadline));
                 let _ = done_tx.send(());
@@ -785,7 +818,7 @@ impl Executor {
             return false;
         };
 
-        let (mut cancel_guard, cancel_ctx) = CancelInterruptGuard::new_pending();
+        let (mut cancel_guard, cancel_ctx) = ConnCancelGuard::new_pending();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         cancel_guard.spawn_deadline_watchdog(deadline, done_rx, self.metrics.clone());
 
@@ -799,11 +832,7 @@ impl Executor {
                     let _ = done_tx.send(());
                     return false;
                 }
-                let Ok(raw) = engine.open_raw_connection() else {
-                    let _ = done_tx.send(());
-                    return false;
-                };
-                let Ok(_active) = cancel_ctx.bind_raw(&raw) else {
+                let Ok((raw, _active)) = cancel_ctx.open_guarded(&engine) else {
                     let _ = done_tx.send(());
                     return false;
                 };
@@ -834,7 +863,7 @@ impl Executor {
 
     /// Zero-side-effect preparation / schema introspection for both Statement and PreparedStatement flows.
     /// Bounded by `prepare_semaphore` (moved into blocking worker), `prepare_timeout_secs` / `grpc-timeout`,
-    /// and `CancelInterruptGuard` (FA-P1-07).
+    /// and `ConnCancelGuard` (FA-P1-07).
     /// Inside an explicit transaction (both RO and RW), ALWAYS prepares natively on THAT EXACT
     /// transaction's `RawConn` snapshot with ZERO cross-snapshot fallback (FA-P1-03).
     pub async fn prepare_statement(
@@ -911,15 +940,10 @@ impl Executor {
                 }
                 let slot = guard.exec_slot.clone();
                 let ih = guard.interrupt_handle.clone();
-                let epoch = {
-                    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    g.epoch = g.epoch.wrapping_add(1);
-                    g.in_duckdb = true;
-                    g.epoch
-                };
+                let epoch = ConnCancelGuard::start_epoch(&slot);
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let timed_out = Arc::new(AtomicBool::new(false));
-                let mut cancel_guard = CancelInterruptGuard::armed_with(
+                let mut cancel_guard = ConnCancelGuard::armed_with(
                     slot.clone(),
                     ih,
                     epoch,
@@ -1037,7 +1061,7 @@ impl Executor {
             }
         }
 
-        // Standard Pooled path: C API introspect (ZERO side effects), bounded by prepare_deadline & CancelInterruptGuard
+        // Standard Pooled path: C API introspect (ZERO side effects), bounded by prepare_deadline & ConnCancelGuard
         let mut attempt = 0u8;
         loop {
             // FA-P1-07: Move OwnedSemaphorePermit into spawn_blocking so permit lives as long as blocking work!
@@ -1049,7 +1073,7 @@ impl Executor {
             .await?
             .map_err(|_| Status::unavailable("Server prepare semaphore closed"))?;
 
-            let (mut cancel_guard, cancel_ctx) = CancelInterruptGuard::new_pending();
+            let (mut cancel_guard, cancel_ctx) = ConnCancelGuard::new_pending();
             let (done_tx, done_rx) = oneshot::channel::<()>();
             cancel_guard.spawn_deadline_watchdog(prepare_deadline, done_rx, self.metrics.clone());
 
@@ -1064,8 +1088,7 @@ impl Executor {
                         let _ = done_tx.send(());
                         return Err(Err(st));
                     }
-                    let raw = engine.open_raw_connection().map_err(Ok)?;
-                    let _active = cancel_ctx.bind_raw(&raw).map_err(Err)?;
+                    let (raw, _active) = cancel_ctx.open_guarded(&engine).map_err(Err)?;
                     let out = introspect_prepared_schemas(&raw, &sql_owned, &cls_clone, false, &engine.memory_budget)
                         .map_err(Ok);
                     let _ = done_tx.send(());
@@ -1155,7 +1178,7 @@ impl Executor {
 
     /// Zero-execution, single-connection verified read-only preparation (closes P0-01 & FA-P1-07).
     /// - For explicit transactions: operates directly on `TxnConn` (`readonly == true`) in the exact
-    ///   transaction MVCC snapshot with `CancelInterruptGuard` and `verify_txn_active`.
+    ///   transaction MVCC snapshot with `ConnCancelGuard` and `verify_txn_active`.
     /// - For pooled requests: opens a `RawConn` + `BEGIN TRANSACTION READ ONLY` (RAII rollback),
     ///   verifies statement type + recursive AST/view/macro side-effect freedom, and introspects
     ///   schemas from THAT EXACT prepared handle.
@@ -1198,15 +1221,10 @@ impl Executor {
                         }
                         let slot = guard.exec_slot.clone();
                         let ih = guard.interrupt_handle.clone();
-                        let epoch = {
-                            let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-                            g.epoch = g.epoch.wrapping_add(1);
-                            g.in_duckdb = true;
-                            g.epoch
-                        };
+                        let epoch = ConnCancelGuard::start_epoch(&slot);
                         let cancelled = Arc::new(AtomicBool::new(false));
                         let timed_out = Arc::new(AtomicBool::new(false));
-                        let mut cancel_guard = CancelInterruptGuard::armed_with(
+                        let mut cancel_guard = ConnCancelGuard::armed_with(
                             slot.clone(),
                             ih,
                             epoch,
@@ -1280,7 +1298,7 @@ impl Executor {
                         }
                     }
                     ConnTarget::Pooled => {
-                        let (mut cancel_guard, cancel_ctx) = CancelInterruptGuard::new_pending();
+                        let (mut cancel_guard, cancel_ctx) = ConnCancelGuard::new_pending();
                         let (done_tx, done_rx) = oneshot::channel::<()>();
                         cancel_guard.spawn_deadline_watchdog(
                             deadline,
@@ -1300,8 +1318,7 @@ impl Executor {
                                     let _ = done_tx.send(());
                                     return Err(Err(st));
                                 }
-                                let raw = engine.open_raw_connection().map_err(Ok)?;
-                                let _active = cancel_ctx.bind_raw(&raw).map_err(Err)?;
+                                let (raw, _active) = cancel_ctx.open_guarded(&engine).map_err(Err)?;
                                 let out = (|| {
                                     let _ro_txn = ReadOnlyTxnRollbackGuard::begin(&raw)?;
                                     let verified = prepare_and_verify_readonly(
@@ -1346,6 +1363,17 @@ impl Executor {
                 }
                 Err(Err(status)) => return Err(status),
                 Err(Ok(err_msg)) => {
+                    if attempt == 0 && is_catalog_missing_error(&err_msg) && self.syncer.is_some() {
+                        if let Some(ref syncer) = self.syncer {
+                            let _ = await_with_deadline(
+                                deadline,
+                                syncer.sync_now(),
+                                "Catalog sync timed out during read-only prepare",
+                            )
+                            .await?;
+                        }
+                        continue;
+                    }
                     if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
                         return Err(Status::permission_denied(sanitize_error_message(msg.trim())));
                     }
@@ -1357,17 +1385,6 @@ impl Executor {
                     }
                     if err_msg.contains("INTERRUPT") || err_msg.contains("Interrupted") {
                         return Err(map_raw_duckdb_err(err_msg, deadline));
-                    }
-                    if attempt == 0 && is_catalog_missing_error(&err_msg) && self.syncer.is_some() {
-                        if let Some(ref syncer) = self.syncer {
-                            let _ = await_with_deadline(
-                                deadline,
-                                syncer.sync_now(),
-                                "Catalog sync timed out during read-only prepare",
-                            )
-                            .await?;
-                        }
-                        continue;
                     }
                     return Err(Status::invalid_argument(format!(
                         "Read-only SQL validation failed: {}",
@@ -1692,15 +1709,10 @@ impl Executor {
             }
         };
 
-        let epoch = {
-            let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-            g.epoch = g.epoch.wrapping_add(1);
-            g.in_duckdb = true;
-            g.epoch
-        };
+        let epoch = ConnCancelGuard::start_epoch(&slot);
 
         // FA-P1-07 + R2-P1-01: Pre-first-frame cancellation guard + server deadline watchdog
-        let mut pre_first_frame_guard = CancelInterruptGuard::armed_with(
+        let mut pre_first_frame_guard = ConnCancelGuard::armed_with(
             slot.clone(),
             interrupt_handle.clone(),
             epoch,
@@ -2101,15 +2113,10 @@ impl Executor {
         };
 
         // Allocate unique execution epoch BEFORE spawning worker & watchdog
-        let epoch = {
-            let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-            g.epoch = g.epoch.wrapping_add(1);
-            g.in_duckdb = true;
-            g.epoch
-        };
+        let epoch = ConnCancelGuard::start_epoch(&slot);
 
         // FA-P1-07 + R2-P1-01: Pre-first-frame cancellation guard + server deadline watchdog
-        let mut pre_first_frame_guard = CancelInterruptGuard::armed_with(
+        let mut pre_first_frame_guard = ConnCancelGuard::armed_with(
             slot.clone(),
             interrupt_handle.clone(),
             epoch,
@@ -2710,7 +2717,7 @@ impl Executor {
 
     /// Execute a parameterized metadata query directly with DuckDB `Value` parameters,
     /// bounded by `prepare_semaphore` (moved into blocking worker), `metadata_timeout_secs` /
-    /// `grpc-timeout`, `CancelInterruptGuard`, and global `memory_budget` (FA-P1-04 & FA-P1-07).
+    /// `grpc-timeout`, `ConnCancelGuard`, and global `memory_budget` (FA-P1-04 & FA-P1-07).
     pub async fn execute_metadata_query(
         &self,
         sql: &str,
@@ -2735,15 +2742,10 @@ impl Executor {
             .await?;
         let slot = Arc::new(Mutex::new(ExecSlot::default()));
         let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
-        let epoch = {
-            let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-            g.epoch = g.epoch.wrapping_add(1);
-            g.in_duckdb = true;
-            g.epoch
-        };
+        let epoch = ConnCancelGuard::start_epoch(&slot);
         let cancelled = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
-        let mut cancel_guard = CancelInterruptGuard::armed_with(
+        let mut cancel_guard = ConnCancelGuard::armed_with(
             slot.clone(),
             ih,
             epoch,
@@ -3077,16 +3079,11 @@ impl Executor {
             }
         };
 
-        let epoch = {
-            let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-            g.epoch = g.epoch.wrapping_add(1);
-            g.in_duckdb = true;
-            g.epoch
-        };
+        let epoch = ConnCancelGuard::start_epoch(&slot);
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
-        let mut cancel_guard = CancelInterruptGuard::armed_with(
+        let mut cancel_guard = ConnCancelGuard::armed_with(
             slot.clone(),
             interrupt_handle.clone(),
             epoch,
@@ -3333,7 +3330,7 @@ impl Executor {
 
 /// Detect DuckDB missing view/table errors that should trigger a cross-replica RYW sync retry.
 pub fn is_catalog_missing_error(msg: &str) -> bool {
-    msg.contains("Catalog Error")
+    msg.ends_with("Catalog view not registered") || msg.contains("Catalog Error")
         && (msg.contains("does not exist") || msg.contains("not found"))
 }
 
@@ -3510,6 +3507,9 @@ mod tests {
                  CREATE MACRO safe_tbl_macro() AS TABLE SELECT 123 AS m;",
             )
             .unwrap();
+            for name in ["v_safe", " v_ws_ok ", "v_outer_seq", "v_inner_seq"] {
+                engine.managed_views.refresh(&conn, name).unwrap();
+            }
         }
 
         let metrics = MetricsState::new().metrics;
@@ -3636,12 +3636,12 @@ mod tests {
         // Still (0, 0, 0, 0, 0): not a single forbidden query reached DuckDB's binder OR execution!
         assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0, 0));
 
-        // Missing-object check: syntactically clean query reaches binder once, fails with Catalog Error, 0 stream starts
+        // ENG-02 rejects an unregistered name before entering the binder.
         assert!(executor
             .execute_stream("SELECT * FROM nonexistent_view_p0_01", ConnTarget::Pooled, &[], "user", None)
             .await
             .is_err());
-        assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0, 0));
 
         // 4. Entry: ExecuteUpdate (both Pooled and Txn) — ALL rejected with 0 binder/update starts
         for sql in [
@@ -3668,7 +3668,7 @@ mod tests {
                 tonic::Code::PermissionDenied
             );
         }
-        assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0, 0));
 
         // Entry: `CommandGetTables(include_schema=true)` via `schema::introspect_table_schema`
         // MUST reject unsafe views (including whitespace-named views) BEFORE Binder while allowing safe views!
@@ -3696,7 +3696,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prep_ok.dataset_schema.fields().len(), 1);
-        assert_eq!(executor.exec_audit_counters().snapshot(), (2, 0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 0, 0));
 
         let lease_ok_g = txns.get(&tid, "u1", "user").unwrap();
         let (_schema, mut stream) = executor
@@ -3706,16 +3706,12 @@ mod tests {
         let batch = stream.next().await.unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert!(stream.next().await.is_none());
-        assert_eq!(executor.exec_audit_counters().snapshot(), (3, 0, 0, 1, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (2, 0, 0, 1, 0));
 
-        // Valid safe table_macro & CTE shadowing forbidden view name `v_outer_seq` both succeed!
+        // Only the six built-ins are allowed for restricted callers, even for a pure table macro.
         let lease_m = txns.get(&tid, "u1", "user").unwrap();
-        let (_s, mut st_m) = executor
-            .execute_stream("SELECT * FROM safe_tbl_macro()", ConnTarget::Txn(lease_m), &[], "user", None)
-            .await
-            .unwrap();
-        assert_eq!(st_m.next().await.unwrap().unwrap().num_rows(), 1);
-        assert!(st_m.next().await.is_none());
+        assert!(executor.execute_stream("SELECT * FROM safe_tbl_macro()", ConnTarget::Txn(lease_m), &[], "user", None)
+            .await.is_err());
 
         let lease_cte = txns.get(&tid, "u1", "user").unwrap();
         let (_s, mut st_cte) = executor
@@ -3759,7 +3755,9 @@ mod tests {
         }
 
         let store = Arc::new(MemoryCatalogStore::new());
-        let state = Arc::new(CatalogState::new());
+        let mut state = CatalogState::new();
+        state.managed_views = engine.managed_views.clone();
+        let state = Arc::new(state);
         let metrics = MetricsState::new().metrics;
         let syncer = Arc::new(CatalogSyncer::new(
             store.clone(),
@@ -3787,8 +3785,8 @@ mod tests {
             revision: 1,
         });
 
-        // Attempt 0 sees missing object (1 binder call -> Catalog Error) -> triggers `sync_now()` ->
-        // Attempt 1 MUST reject BEFORE binder (binder_prepare_starts remains 1, stream_exec_starts == 0)!
+        // Attempt 0 sees missing object (pre-bind registry miss) -> triggers `sync_now()` ->
+        // Attempt 1 MUST reject BEFORE binder (binder_prepare_starts remains 0, stream_exec_starts == 0)!
         let err = executor
             .execute_stream(
                 "SELECT * FROM v_late_side_effect",
@@ -3801,7 +3799,7 @@ mod tests {
             .err()
             .expect("Post-sync side-effecting view MUST be rejected");
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
-        assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 0, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (0, 0, 0, 0, 0));
 
         // Verify sequence was NEVER advanced
         {
@@ -3829,7 +3827,7 @@ mod tests {
         let batch = stream.next().await.unwrap().unwrap();
         assert_eq!(batch.num_rows(), 1);
         assert!(stream.next().await.is_none());
-        assert_eq!(executor.exec_audit_counters().snapshot(), (3, 0, 0, 1, 0));
+        assert_eq!(executor.exec_audit_counters().snapshot(), (1, 0, 0, 1, 0));
     }
 
     #[tokio::test]
@@ -3852,6 +3850,9 @@ mod tests {
                  CREATE VIEW \" v_ws_ok \" AS SELECT 77 AS y;",
             )
             .unwrap();
+            for name in ["v_pos", " v_ws_ok ", "v_k_seq"] {
+                engine.managed_views.refresh(&conn, name).unwrap();
+            }
         }
 
         // Direct kernel-level defense-in-depth proof: BEGIN TRANSACTION READ ONLY itself blocks
@@ -3901,9 +3902,20 @@ mod tests {
             conn.execute_batch("DROP VIEW v_k_seq;").unwrap();
         }
 
-        // Valid restricted queries (including 2-part catalog shorthand `memory.v_pos`, boundary-whitespace
-        // safe view `" v_ws_ok "`, safe volatile random()/uuid(), EXPLAIN, PRAGMA version, PRAGMA table_info,
-        // pragma_table_info, ALL 5 column-catalog entries, allowlisted constant-arg range(1, 4))
+        for blocked in [
+            "SELECT * FROM pragma_table_info('v_pos')",
+            "SELECT * FROM pragma_table_info('memory.v_pos')",
+            "SELECT * FROM pragma_table_info(' v_ws_ok ')",
+            "SELECT * FROM pragma_table_info('\" v_ws_ok \"')",
+            "SELECT * FROM duckdb_columns()",
+            "SELECT * FROM duckdb_columns",
+            "SELECT * FROM pg_catalog.pg_attribute",
+            "SELECT * FROM duckdb_views",
+            "SELECT * FROM pg_tables",
+        ] {
+            assert!(executor.prepare_statement(blocked, ConnTarget::Pooled, "u1", "user", None).await.is_err());
+        }
+        // Registered views, approved information_schema views and safe metadata PRAGMAs.
         for ok_sql in [
             "SELECT 1 AS a",
             "SELECT * FROM v_pos",
@@ -3915,18 +3927,9 @@ mod tests {
             "PRAGMA table_info('memory.v_pos')",
             "PRAGMA table_info(' v_ws_ok ')",
             "PRAGMA table_info('\" v_ws_ok \"')",
-            "SELECT * FROM pragma_table_info('v_pos')",
-            "SELECT * FROM pragma_table_info('memory.v_pos')",
-            "SELECT * FROM pragma_table_info(' v_ws_ok ')",
-            "SELECT * FROM pragma_table_info('\" v_ws_ok \"')",
             "SELECT * FROM information_schema.tables",
             "SELECT * FROM information_schema.columns",
-            "SELECT * FROM duckdb_columns()",
-            "SELECT * FROM duckdb_columns",
-            "SELECT * FROM pg_catalog.pg_attribute",
-            "SELECT * FROM duckdb_views",
             "PRAGMA show_tables_expanded",
-            "SELECT * FROM pg_tables",
             "SELECT * FROM range(1, 4)",
             "SELECT random() AS r, uuid() AS u",
         ] {
@@ -4916,7 +4919,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Result<(RecordBatch, MemoryReservation), Status>>(2);
         let (_done_tx, done_rx) = oneshot::channel::<()>();
 
-        let mut guard = CancelInterruptGuard::armed_with(
+        let mut guard = ConnCancelGuard::armed_with(
             slot.clone(),
             ih.clone(),
             1,
@@ -4964,5 +4967,59 @@ mod tests {
             "R3-P2-01 VIOLATED: late watchdog falsely turned cleanly completed stream into DEADLINE_EXCEEDED!"
         );
         assert!(!timed_out.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wave1_before_first_batch_and_reuse() {
+        use crate::middleware::metrics::MetricsState;
+        let engine = Arc::new(Engine::open(Default::default()).unwrap());
+        for timeout in [false, true] {
+            let (mut caller, ctx) = ConnCancelGuard::new_pending();
+            let slot = caller.slot.clone();
+            let (ready, entered) = oneshot::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let worker_engine = engine.clone();
+            let worker = tokio::task::spawn_blocking(move || {
+                let (raw, active) = ctx.open_guarded(&worker_engine).unwrap();
+                let stmt = RawPreparedStmt::prepare(&raw, "SELECT sum(i) FROM range(100000000000) t(i)").unwrap();
+                ready.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                // Force cancellation at the final boundary before the native call.
+                let interrupted = match stmt.bind_and_execute_streaming_checked(&[], None, || Ok(())) {
+                    Ok(mut rows) => rows.next().is_some_and(|r| r.is_err()),
+                    Err(_) => true,
+                };
+                assert!(interrupted);
+                drop(stmt);
+                drop(active);
+                raw
+            });
+            entered.await.unwrap();
+            let (_done, rx) = oneshot::channel();
+            if timeout {
+                caller.spawn_deadline_watchdog(Some(Instant::now() + Duration::from_millis(15)), rx, MetricsState::new().metrics);
+                resume.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !caller.timed_out.load(Ordering::Acquire) { tokio::task::yield_now().await; }
+                }).await.unwrap();
+                caller.disarm();
+                drop(caller);
+            } else {
+                drop(caller);
+                resume.send(()).unwrap();
+            }
+            let raw = tokio::time::timeout(Duration::from_secs(3), worker).await.unwrap().unwrap();
+            assert_eq!(slot.lock().unwrap().epoch, 2);
+            let stale = ConnCancelGuard::armed_with(slot.clone(), ExecInterruptHandle::Raw(raw.interrupt_handle()),
+                1, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let epoch = ConnCancelGuard::start_epoch(&slot);
+            let active = ExecActiveDrop { slot: slot.clone(), epoch };
+            assert_eq!(epoch, 3);
+            drop(stale);
+            let answer = crate::engine::readonly_exec::query_scalar_string_raw(&raw, "SELECT sum(i)::VARCHAR FROM range(10000000) t(i)").unwrap();
+            assert_eq!(answer, "49999995000000");
+            drop(active);
+            assert_eq!(slot.lock().unwrap().epoch, 4);
+        }
     }
 }

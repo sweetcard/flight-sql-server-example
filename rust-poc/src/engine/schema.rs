@@ -813,6 +813,19 @@ pub fn introspect_table_schema_cached(
 
     let sql = format!("SELECT * FROM {qualified} LIMIT 0");
     let cls = crate::engine::classify::classify_sql(&sql);
+    // GetTables only builds this quoted LIMIT 0 from names enumerated in the same
+    // frozen snapshot. Physical table schema discovery does not authorize SQL reads.
+    if let (Some(db), Some(schema)) = (catalog, schema) {
+        let literal = crate::config::escape_sql_literal;
+        let check = format!(
+            "SELECT count(*)::VARCHAR FROM duckdb_tables() WHERE NOT internal AND database_name='{}' AND schema_name='{}' AND table_name='{}'",
+            literal(db), literal(schema), literal(table)
+        );
+        if crate::engine::readonly_exec::query_scalar_string_raw(raw_conn, &check)? == "1" {
+            let info = introspect_prepared_schemas(raw_conn, &sql, &cls, false, cache.budget())?;
+            return Ok((info.dataset_schema, info.schema_reservation));
+        }
+    }
     let verified = prepare_and_verify_readonly_with_cache(raw_conn, &sql, &cls, None, cache)?;
     let info = verified.introspect_schemas(cache.budget())?;
     Ok((info.dataset_schema, info.schema_reservation))

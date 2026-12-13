@@ -12,13 +12,13 @@ pub struct ServerConfig {
     #[arg(short = 'H', long, env = "FLIGHT_HOSTNAME", default_value = "0.0.0.0")]
     pub hostname: String,
 
-    #[arg(short = 'R', long, default_value = "31337")]
+    #[arg(short = 'R', long, env = "FLIGHT_PORT", default_value = "31337")]
     pub port: u16,
 
     #[arg(short = 'D', long, env = "DATABASE_FILENAME", default_value = "")]
     pub database_filename: String,
 
-    #[arg(short = 'U', long, env = "FLIGHT_USERNAME", default_value = "flight_username")]
+    #[arg(short = 'U', long, env = "FLIGHT_USERNAME", hide_env_values = true, default_value = "flight_username")]
     pub username: String,
 
     #[arg(short = 'P', long, env = "FLIGHT_PASSWORD", default_value = "", hide_env_values = true)]
@@ -178,11 +178,33 @@ pub struct ServerConfig {
     #[arg(long, env = "S3_REGION", default_value = "us-east-1")]
     pub s3_region: String,
 
-    #[arg(long, env = "S3_USE_SSL", default_value = "false")]
+    #[arg(long, env = "S3_USE_SSL", action = clap::ArgAction::Set, num_args=0..=1, default_missing_value="true", default_value = "false")]
     pub s3_use_ssl: bool,
 
     #[arg(long, env = "S3_URL_STYLE", default_value = "path")]
     pub s3_url_style: String,
+
+    #[arg(long, env = "SANDBOX_ALLOWED_DIRECTORIES", default_value = "s3://", hide_env_values = true)]
+    pub sandbox_allowed_directories: String,
+
+    #[arg(long, env = "S3_CA_CERT_PATH", default_value = "")]
+    pub s3_ca_cert_path: String,
+
+    #[arg(long, env = "ADMIN_USERNAME", hide_env_values = true)]
+    pub admin_username: Option<String>,
+
+    /// Reserved for managed actions in wave 2. Does not change authorization yet.
+    #[arg(long, env = "ADMIN_RESTRICT_TO_MANAGED_ACTIONS", default_value_t = false, action = clap::ArgAction::Set)]
+    pub admin_restrict_to_managed_actions: bool,
+
+    #[arg(long, env = "CATALOG_POOL_MIN_CONNECTIONS", default_value_t = 1)]
+    pub catalog_pool_min_connections: usize,
+
+    #[arg(long, env = "CATALOG_POOL_MAX_CONNECTIONS", default_value_t = 6)]
+    pub catalog_pool_max_connections: usize,
+
+    #[arg(long, env = "CATALOG_SCHEMA_MODE", value_parser = ["auto", "verify-only"], default_value = "auto")]
+    pub catalog_schema_mode: String,
 
     /// Run offline self-test (extensions + sandbox + Arrow 1.0 check) and exit.
     #[arg(long, default_value = "false")]
@@ -203,7 +225,7 @@ pub struct S3SecretConfig {
 impl std::fmt::Debug for S3SecretConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("S3SecretConfig")
-            .field("endpoint", &sanitize_error_message(&self.endpoint))
+            .field("endpoint", &"[REDACTED]")
             .field("access_key", &"[REDACTED]")
             .field("secret_key", &"[REDACTED]")
             .field("region", &self.region)
@@ -2275,15 +2297,51 @@ pub fn load_user_init_sql(config: &ServerConfig) -> Result<String, String> {
     }
 }
 
+/// Use identical lexical boundaries for configured prefixes and catalog URI literals.
+/// Reject encoded separators/dot segments and alternate path separators before matching.
+pub fn valid_resource_path(value: &str, prefix: bool) -> bool {
+    if value.is_empty() || value.chars().any(|c| c.is_control() || c == '\u{3000}')
+        || value.contains(['\\', '%', '?', '#', '@']) || (prefix && value.contains(['*', '[', ']'])) {
+        return false;
+    }
+    let rest = if let Some((scheme, tail)) = value.split_once("://") {
+        if !matches!(scheme, "s3" | "http" | "https") { return false; }
+        if tail.is_empty() { return prefix && scheme == "s3"; }
+        let host = tail.split('/').next().unwrap_or_default();
+        if host.is_empty() || host.contains(char::is_whitespace) || host.contains(['*', '[', ']']) {
+            return false;
+        }
+        tail
+    } else if let Some(tail) = value.strip_prefix('/') {
+        tail
+    } else { return false; };
+    !rest.is_empty() && !rest.starts_with('/') && !rest.contains("//")
+        && !rest.split('/').any(|s| matches!(s, "." | ".."))
+}
+
 impl ServerConfig {
+    pub fn allowed_directories(&self) -> Result<Vec<String>, String> {
+        let mut dirs = Vec::new();
+        for part in self.sandbox_allowed_directories.split(',') {
+            let dir = part.trim();
+            if part.contains('\u{3000}') || !valid_resource_path(dir, true) {
+                return Err("SANDBOX_ALLOWED_DIRECTORIES requires safe, nonempty directory prefixes".into());
+            }
+            dirs.push(if dir.ends_with('/') { dir.to_owned() } else { format!("{dir}/") });
+        }
+        dirs.sort();
+        dirs.dedup();
+        Ok(dirs)
+    }
+
     pub fn s3_config(&self) -> S3SecretConfig {
         S3SecretConfig {
-            endpoint: self.s3_endpoint.clone(),
+            endpoint: self.s3_endpoint.trim().split_once("://").map_or(self.s3_endpoint.trim(), |(_, host)| host).to_owned(),
             access_key: self.s3_access_key.clone(),
             secret_key: self.s3_secret_key.clone(),
             region: self.s3_region.clone(),
             use_ssl: self.s3_use_ssl,
-            url_style: self.s3_url_style.clone(),
+            url_style: self.s3_url_style.trim().to_ascii_lowercase(),
         }
     }
 
@@ -2371,7 +2429,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("hostname", &self.hostname)
             .field("port", &self.port)
             .field("database_filename", &self.database_filename)
-            .field("username", &self.username)
+            .field("username", &"[REDACTED]")
             .field("password", &"[REDACTED]")
             .field("admin_password", &if self.admin_password.is_empty() { "" } else { "[REDACTED]" })
             .field("secret_key", &"[REDACTED]")
@@ -2419,7 +2477,44 @@ impl ServerConfig {
                 .sum()
         };
 
-        if !self.self_test && non_ws_bytes(&self.password) == 0 {
+        if let Err(e) = self.allowed_directories() { errors.push(e); }
+        if !(1..=128).contains(&self.catalog_pool_max_connections)
+            || !(1..=self.catalog_pool_max_connections).contains(&self.catalog_pool_min_connections) {
+            errors.push("CATALOG_POOL_MIN_CONNECTIONS and CATALOG_POOL_MAX_CONNECTIONS require 1 <= min <= max <= 128".into());
+        }
+        if !matches!(self.catalog_schema_mode.as_str(), "auto" | "verify-only") {
+            errors.push("CATALOG_SCHEMA_MODE must be auto or verify-only".into());
+        }
+        if !matches!(self.s3_url_style.trim().to_ascii_lowercase().as_str(), "path" | "vhost") {
+            errors.push("S3_URL_STYLE must be path or vhost".into());
+        }
+        let endpoint = self.s3_endpoint.trim();
+        let host = if let Some((scheme, host)) = endpoint.split_once("://") {
+            if !scheme.eq_ignore_ascii_case(if self.s3_use_ssl { "https" } else { "http" }) {
+                errors.push("S3_ENDPOINT protocol conflicts with S3_USE_SSL".into());
+            }
+            host
+        } else { endpoint };
+        if !self.s3_endpoint.is_empty() && (host.is_empty() || host.contains(['/', '?', '#']) || host.contains(char::is_whitespace)) {
+            errors.push("S3_ENDPOINT requires a host with optional port".into());
+        }
+        if !self.s3_ca_cert_path.is_empty() {
+            let path = std::path::Path::new(&self.s3_ca_cert_path);
+            if !path.is_file() || std::fs::File::open(path).is_err() {
+                errors.push("S3_CA_CERT_PATH must be a readable file".into());
+            }
+            if !self.s3_use_ssl { errors.push("S3_CA_CERT_PATH requires S3_USE_SSL=true".into()); }
+        }
+        if non_ws_bytes(&self.username) == 0 || self.username.contains(':') {
+            errors.push("FLIGHT_USERNAME must be nonblank and contain no colon".into());
+        }
+        if let Some(admin) = &self.admin_username {
+            if non_ws_bytes(admin) == 0 || admin.contains(':') || admin.trim().to_lowercase() == self.username.trim().to_lowercase() {
+                errors.push("ADMIN_USERNAME must be nonblank, contain no colon and differ from FLIGHT_USERNAME".into());
+            }
+            if self.admin_password.is_empty() { errors.push("ADMIN_USERNAME requires ADMIN_PASSWORD".into()); }
+        }
+        if (!self.self_test || self.admin_username.is_some()) && non_ws_bytes(&self.password) == 0 {
             errors.push("FLIGHT_PASSWORD is required and must not be blank".to_string());
         }
 
@@ -2668,8 +2763,42 @@ mod tests {
             s3_region: "us-east-1".to_string(),
             s3_use_ssl: false,
             s3_url_style: "path".to_string(),
+            sandbox_allowed_directories: "s3://".into(),
+            s3_ca_cert_path: String::new(),
+            admin_username: None,
+            admin_restrict_to_managed_actions: false,
+            catalog_pool_min_connections: 1,
+            catalog_pool_max_connections: 6,
+            catalog_schema_mode: "auto".into(),
             self_test: false,
         }
+    }
+
+    #[test]
+    fn wave1_config() {
+        let mut c = default_config();
+        for input in ["", "/", "//", "a", "/a/../b", "s3:///x", "s3://, ", "　", "/x/%2e%2e"] {
+            c.sandbox_allowed_directories = input.into();
+            assert!(c.validate().is_err(), "{input}");
+        }
+        c.sandbox_allowed_directories = " /lake , s3:// ".into();
+        assert_eq!(c.allowed_directories().unwrap(), ["/lake/", "s3://"]);
+        c.s3_url_style = "VHOST".into();
+        assert_eq!(c.s3_config().url_style, "vhost");
+        c.admin_password = "other".into();
+        for name in ["　", "", " Flight_Username "] {
+            c.admin_username = Some(name.into());
+            assert!(c.validate().is_err());
+        }
+        c.admin_username = Some("ops".into());
+        assert!(c.validate().is_ok());
+        for (min, max) in [(0,1),(2,1),(1,129)] {
+            c.catalog_pool_min_connections = min;
+            c.catalog_pool_max_connections = max;
+            assert!(c.validate().is_err());
+        }
+        assert!(ServerConfig::try_parse_from(["app", "--admin-restrict-to-managed-actions=bad"]).is_err());
+        assert!(ServerConfig::try_parse_from(["app", "--admin-restrict-to-managed-actions=true"]).unwrap().admin_restrict_to_managed_actions);
     }
 
     #[test]
@@ -3436,22 +3565,22 @@ mod tests {
 }
 
 fn parse_execution_bytes(input: &str) -> Result<usize, String> {
-    let (digits, scale) = match input
-        .strip_suffix("MiB")
-        .or_else(|| input.strip_suffix("MB"))
-    {
-        Some(n) => (n, 1024 * 1024),
-        None => (input, 1),
-    };
+    let input = input.trim();
+    let (digits, scale) = [("MiB", 1 << 20), ("MB", 1 << 20), ("GiB", 1 << 30), ("GB", 1 << 30)]
+        .into_iter().find_map(|(unit, scale)| input.strip_suffix(unit).map(|n| (n, scale)))
+        .unwrap_or((input, 1));
     digits
         .parse::<usize>()
         .ok()
         .and_then(|n| n.checked_mul(scale))
-        .ok_or_else(|| "Expected execution budget in bytes, MB or MiB".to_string())
+        .ok_or_else(|| "Expected execution budget in bytes, MB, MiB, GB or GiB".to_string())
 }
 
 #[test]
 fn execution_budget_units() {
+    assert_eq!(parse_execution_bytes(" 1GiB ").unwrap(), 1 << 30);
+    assert_eq!(parse_execution_bytes("2GB").unwrap(), 2 << 30);
+    assert!(parse_execution_bytes(&format!("{}GB", usize::MAX)).is_err());
     assert_eq!(parse_execution_bytes("256MB").unwrap(), 268435456);
     assert_eq!(parse_execution_bytes("268435456").unwrap(), 268435456);
     assert!(parse_execution_bytes(&format!("{}MB", usize::MAX)).is_err());

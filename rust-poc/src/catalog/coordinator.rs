@@ -786,10 +786,23 @@ async fn execute_catalog_ddl_locked(
         if !mutations.is_empty() {
             let engine_c = engine.clone();
             let sql_apply = sql.clone();
+            let applied_mutations = mutations.clone();
             tokio::task::spawn_blocking(move || -> Result<(), String> {
                 let conn = engine_c.open_dedicated_connection()?;
                 conn.execute_batch(&sql_apply)
-                    .map_err(|e| format!("Local DDL apply failed after store commit: {e}"))
+                    .map_err(|e| format!("Local DDL apply failed after store commit: {e}"))?;
+                for mutation in &applied_mutations {
+                    match mutation {
+                        CatalogMutation::DeleteView { view_name } => engine_c.managed_views.revoke(view_name),
+                        CatalogMutation::RenameView { old_name, new_name, .. } => {
+                            engine_c.managed_views.revoke(old_name);
+                            engine_c.managed_views.refresh(&conn, new_name)?;
+                        }
+                        CatalogMutation::UpsertView { view_name, .. } => engine_c.managed_views.refresh(&conn, view_name)?,
+                        _ => {}
+                    }
+                }
+                Ok(())
             })
             .await
             .map_err(|e| FlightSqlError::Internal(format!("DDL apply join error: {e}")))?

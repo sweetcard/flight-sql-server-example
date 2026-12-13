@@ -2,7 +2,7 @@ replicaCount: 2
 
 image:
   repository: flight-sql-server
-  tag: latest
+  tag: "2.0.1-v2"
   pullPolicy: IfNotPresent
 
 service:
@@ -13,7 +13,7 @@ service:
 ingress:
   enabled: false
   className: nginx
-  host: flight-sql.example.com
+  host: ""
   tlsSecretName: flight-sql-ingress-tls
   annotations:
     nginx.ingress.kubernetes.io/backend-protocol: "GRPC"
@@ -27,12 +27,12 @@ resources:
     memory: "1Gi"
   limits:
     cpu: "2"
-    memory: "8Gi"
+    memory: "6Gi"
 
 autoscaling:
-  enabled: true
+  enabled: false
   minReplicas: 2
-  maxReplicas: 10
+  maxReplicas: 4
   targetCPUUtilization: 70
   targetMemoryUtilization: 80
 
@@ -43,11 +43,21 @@ pdb:
 # Flight SQL server configuration
 config:
   username: flight_username
-  databasePath: /data/TPC-H-small.duckdb
+  runMode: multi-instance
+  databasePath: ""
+  defaultCatalog: ""
+  adminUsername: ""
+  adminRestrictToManagedActions: false
+  duckdbSandbox: true
+  sandboxAllowedDirectories: "s3://"
+  maxExecMemoryBytes: "256MiB"
+  duckdbTempDirectory: /tmp/duckdb_spill
+  duckdbMaxTempSize: "20GB"
+  prepareTimeoutSecs: 30
+  metadataTimeoutSecs: 60
   connectionPoolSize: 8
   queryTimeout: 30
   queryConcurrencyLimit: 8
-  healthPort: 8080
   gracefulShutdownTimeout: 25
   maxInstanceLifetime: 14400
   duckdbMemoryLimit: "4GB"
@@ -58,20 +68,41 @@ config:
   printQueries: false
   readonly: false
 
-# Secrets (override in production)
-secrets:
-  password: ""  # Required: set via --set secrets.password=...
-  secretKey: "" # Optional: auto-generated if empty
+catalog:
+  schemaMode: verify-only
+  poolMinConnections: 1
+  poolMaxConnections: 6
+  syncIntervalMs: 1000
+  criticalViews: ""
 
-# Volume for database files
+s3:
+  endpoint: ""
+  region: us-east-1
+  useSsl: true
+  urlStyle: path
+  caCertPath: ""
+  caSecretName: ""
+  caSecretKey: ca.crt
+
+# Supply an existing Secret with environment variable names as keys, or inject values at installation.
+secrets:
+  existingSecret: ""
+  password: ""
+  secretKey: ""
+  adminPassword: ""
+  catalogMysqlUrl: ""
+  s3AccessKey: ""
+  s3SecretKey: ""
+
 persistence:
-  enabled: true
-  claimName: flight-sql-data
+  enabled: false
+  mountPath: /data
+  claimName: ""
   readOnly: true
 
-# TLS configuration
 tls:
   enabled: false
-  secretName: flight-sql-tls
+  mountPath: /tls
+  secretName: ""
 
-terminationGracePeriodSeconds: 30
+terminationGracePeriodSeconds: 35

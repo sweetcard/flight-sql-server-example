@@ -1,0 +1,22 @@
+[Unit]
+Description=Flight SQL Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=flight
+Group=flight
+EnvironmentFile=%E/flight-sql-server.env
+ExecStart=/usr/bin/env flight_sql_server
+LimitNOFILE=65536
+MemoryMax=6G
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=40
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

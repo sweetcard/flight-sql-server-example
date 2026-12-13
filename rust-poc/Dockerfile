@@ -3,7 +3,7 @@
 # Build context: repo root (not rust-poc/)
 
 # ---- Stage 1: Build ----
-FROM rust:bookworm AS builder
+FROM rust:1.88-bookworm AS builder
 
 WORKDIR /app
 
@@ -15,6 +15,7 @@ RUN mkdir -p src && \
     rm -rf src
 
 # Copy actual source and build with --locked (invalidate dummy-main fingerprint & binary)
+COPY rust-poc/migrations/ migrations/
 COPY rust-poc/src/ src/
 RUN touch src/main.rs && \
     rm -rf target/release/flight_sql_server target/release/deps/flight_sql_* target/release/.fingerprint/flight-sql-poc-* && \
@@ -64,7 +65,7 @@ EXPOSE 31337 8080
 
 # Health check using the HTTP health endpoint
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-    CMD curl -sf http://localhost:8080/healthz || exit 1
+    CMD curl -sf http://localhost:${HEALTH_PORT:-8080}/ready || exit 1
 
 ENV DUCKDB_EXTENSION_DIR="/opt/flight_sql/extensions"
 ENV DUCKDB_TIMEZONE="Asia/Shanghai"

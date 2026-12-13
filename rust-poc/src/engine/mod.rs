@@ -93,6 +93,8 @@ impl RawInterruptHandle {
 
 /// RAII wrapper for a raw `libduckdb_sys::duckdb_connection` with safe interrupt coordination.
 pub struct RawConn {
+    allowed_directories: Arc<[String]>,
+    managed_views: crate::catalog::ManagedViews,
     ptr: libduckdb_sys::duckdb_connection,
     interrupt_cell: Arc<std::sync::Mutex<Option<usize>>>,
 }
@@ -103,6 +105,8 @@ impl RawConn {
     fn from_ptr(ptr: libduckdb_sys::duckdb_connection) -> Self {
         Self {
             ptr,
+            allowed_directories: Default::default(),
+            managed_views: Default::default(),
             interrupt_cell: Arc::new(std::sync::Mutex::new(Some(ptr as usize))),
         }
     }
@@ -201,6 +205,8 @@ pub struct EngineConfig {
     pub temp_directory: String,
     pub max_temp_size: String,
     pub s3_secret: S3SecretConfig,
+    pub s3_ca_cert_path: String,
+    pub allowed_directories: Arc<[String]>,
     pub init_sql: String,
     pub sandbox_enabled: bool,
     pub readonly: bool,
@@ -257,6 +263,8 @@ impl Default for EngineConfig {
             temp_directory: String::new(),
             max_temp_size: String::new(),
             s3_secret: S3SecretConfig::default(),
+            s3_ca_cert_path: String::new(),
+            allowed_directories: Arc::from(["s3://".into()]),
             init_sql: String::new(),
             sandbox_enabled: false,
             readonly: false,
@@ -277,6 +285,7 @@ impl Default for EngineConfig {
 /// spool, and configuration.
 pub struct Engine {
     pub shared_db: Arc<SharedDb>,
+    pub managed_views: crate::catalog::ManagedViews,
     pub pool: DuckDbPool,
     /// Shared concurrency cap matching `pool_size` for `PooledRaw` C API connections (closes R5 4.2).
     pub raw_conn_sem: Arc<tokio::sync::Semaphore>,
@@ -400,21 +409,20 @@ impl Engine {
             }
         }
 
-        // 7. Silently inject structured S3 TEMPORARY SECRET (never logged or echoed in errors, P1-20 / FA-P1-12)
+        // Public httpfs settings are available after LOAD. Apply before any INIT_SQL I/O.
+        if config.s3_secret.use_ssl {
+            conn.execute_batch("SET GLOBAL enable_server_cert_verification = true")
+                .map_err(|_| "Failed to enable S3 certificate verification")?;
+            if !config.s3_ca_cert_path.is_empty() {
+                let ca = escape_sql_literal(&config.s3_ca_cert_path);
+                conn.execute_batch(&format!("SET GLOBAL ca_cert_file = '{ca}'"))
+                    .map_err(|_| "Failed to set S3_CA_CERT_PATH")?;
+            }
+        }
         if config.s3_secret.is_configured() {
-            let secret_sql = config.s3_secret.to_secret_sql();
-            conn.execute_batch(&secret_sql).map_err(|e| {
-                format!(
-                    "Failed to configure S3 secret (credentials redacted): {}",
-                    sanitize_error_message(&e.to_string())
-                )
-            })?;
-            tracing::info!(
-                endpoint = %sanitize_error_message(&config.s3_secret.endpoint),
-                region = %config.s3_secret.region,
-                use_ssl = config.s3_secret.use_ssl,
-                "Configured DuckDB TEMPORARY S3 secret"
-            );
+            conn.execute_batch(&config.s3_secret.to_secret_sql())
+                .map_err(|_| "Failed to configure S3 secret (credentials redacted)")?;
+            tracing::info!(use_ssl = config.s3_secret.use_ssl, "Configured temporary S3 secret");
         }
 
         // DuckDB normalizes byte units. Compare its own canonical settings before
@@ -459,18 +467,55 @@ impl Engine {
             }
         }
 
-        // 9. Lock kernel sandbox LAST (after extensions, spill dir, S3 secret, and INIT_SQL)
-        // Proven in Gate G5: allowed_directories=['s3://'] + enable_external_access=false
-        // + lock_configuration=true allows S3 read/COPY AND temp_directory spill, while blocking
-        // local file reads (/proc/self/environ) and runtime config tampering.
+        if config.s3_secret.use_ssl && (setting("enable_server_cert_verification")? != "true"
+            || (!config.s3_ca_cert_path.is_empty() && setting("ca_cert_file")? != config.s3_ca_cert_path))
+        {
+            return Err("DuckDB S3 TLS configuration did not take effect".into());
+        }
+
+        // 2.0.1 has no enable_replacement_scans setting. Enforce the table policy pre-bind.
         if config.sandbox_enabled {
-            conn.execute_batch(
-                "SET allowed_directories = ['s3://']; \
-                 SET enable_external_access = false; \
-                 SET lock_configuration = true;",
-            )
-            .map_err(|e| format!("Failed to enable DuckDB kernel sandbox: {e}"))?;
-            tracing::info!("DuckDB kernel sandbox enabled (allowed_directories=['s3://'], enable_external_access=false, lock_configuration=true)");
+            let dirs = &config.allowed_directories;
+            if dirs.is_empty() || dirs.iter().any(|s| !crate::config::valid_resource_path(s, true)) {
+                return Err("Invalid SANDBOX_ALLOWED_DIRECTORIES".into());
+            }
+            let list = dirs.iter().map(|d| format!("'{}'", escape_sql_literal(d)))
+                .collect::<Vec<_>>().join(",");
+            conn.execute_batch(&format!("SET allowed_directories = [{list}]; SET enable_external_access = false"))
+                .map_err(|_| "Failed to set DuckDB sandbox directories")?;
+            // DuckDB 2.0.1 itself adds the absolute spill directory when external
+            // access is disabled. Never grant that implicit path to the AST policy.
+            let mut expected_dirs = dirs.to_vec();
+            let spill = setting("temp_directory")?;
+            if !spill.is_empty() {
+                let path = std::path::absolute(&spill).map_err(|_| "Invalid temp_directory")?;
+                let spill = format!("{}/", path.to_string_lossy().trim_end_matches('/'));
+                if !crate::config::valid_resource_path(&spill, true) {
+                    return Err("Unsafe sandbox temp_directory".into());
+                }
+                expected_dirs.push(spill);
+            }
+            expected_dirs.sort();
+            expected_dirs.dedup();
+            let verify = || -> Result<(), String> {
+                let json: String = conn.query_row(
+                    "SELECT to_json(current_setting('allowed_directories'))::VARCHAR", [], |r| r.get(0)
+                ).map_err(|_| "Failed to read allowed_directories")?;
+                let mut actual: Vec<String> = serde_json::from_str(&json).map_err(|_| "Invalid allowed_directories result")?;
+                actual.sort();
+                if actual != expected_dirs || setting("enable_external_access")? != "false" {
+                    return Err("DuckDB sandbox settings mismatch".into());
+                }
+                Ok(())
+            };
+            verify()?;
+            conn.execute_batch("SET lock_configuration = true")
+                .map_err(|_| "Failed to lock DuckDB sandbox")?;
+            verify()?;
+            if setting("lock_configuration")? != "true" {
+                return Err("DuckDB configuration lock failed".into());
+            }
+            tracing::info!(prefix_count = dirs.len(), "DuckDB kernel sandbox enabled");
         }
 
         drop(conn);
@@ -500,6 +545,7 @@ impl Engine {
         let raw_conn_cap = config.pool_size.max(1);
         Ok(Self {
             shared_db,
+            managed_views: Default::default(),
             pool,
             raw_conn_sem: Arc::new(tokio::sync::Semaphore::new(raw_conn_cap)),
             #[cfg(test)]
@@ -521,19 +567,32 @@ impl Engine {
     /// Open a raw C API connection with default catalog & timezone selected
     /// (used for zero-side-effect schema introspection and single-handle read-only execution).
     pub fn open_raw_connection(&self) -> Result<RawConn, String> {
-        let raw = self.shared_db.raw_connect()?;
+        let raw = self.borrow_raw()?;
+        self.initialize_raw(&raw)?;
+        Ok(raw)
+    }
+
+    // No SQL may run here. Request paths attach their cancellation guard first.
+    fn borrow_raw(&self) -> Result<RawConn, String> {
+        let mut raw = self.shared_db.raw_connect()?;
+        raw.allowed_directories = self.config.allowed_directories.clone();
+        raw.managed_views = self.managed_views.clone();
+        Ok(raw)
+    }
+
+    fn initialize_raw(&self, raw: &RawConn) -> Result<(), String> {
         let is_memory = self.config.database_filename.trim().is_empty()
             || self.config.database_filename.trim() == ":memory:";
         if is_memory {
             if let Some(ref cat) = self.config.default_catalog {
-                let _ = raw.exec_ignore(&format!("USE {}", quote_ident(cat)));
+                raw.exec_ignore(&format!("USE {}", quote_ident(cat)))?;
             }
         }
         if !self.config.sandbox_enabled && !self.config.timezone.trim().is_empty() {
             let tz_esc = escape_sql_literal(self.config.timezone.trim());
-            let _ = raw.exec_ignore(&format!("SET TimeZone = '{tz_esc}'"));
+            raw.exec_ignore(&format!("SET TimeZone = '{tz_esc}'"))?;
         }
-        Ok(raw)
+        Ok(())
     }
 
     fn apply_connection_defaults(&self, conn: &Connection) {

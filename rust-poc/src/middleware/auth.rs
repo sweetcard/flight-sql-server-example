@@ -39,6 +39,7 @@ pub struct DerivedKeys {
 pub struct AuthConfig {
     pub username: String,
     pub password: String,
+    pub admin_username: Option<String>,
     pub admin_password: Option<String>,
     pub jwt_ttl_secs: u64,
     pub keys: DerivedKeys,
@@ -49,7 +50,7 @@ pub struct AuthConfig {
 impl std::fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthConfig")
-            .field("username", &self.username)
+            .field("username", &"[REDACTED]")
             .field("password", &"[REDACTED]")
             .field("admin_password", &self.admin_password.as_ref().map(|_| "[REDACTED]"))
             .field("jwt_ttl_secs", &self.jwt_ttl_secs)
@@ -71,12 +72,18 @@ impl AuthConfig {
         Self {
             username,
             password,
+            admin_username: None,
             admin_password: None,
             jwt_ttl_secs: jwt_ttl_secs.max(60),
             keys,
             keys_previous: None,
             previous_expires_at: None,
         }
+    }
+
+    pub fn with_admin_username(mut self, name: Option<String>) -> Self {
+        self.admin_username = name;
+        self
     }
 
     pub fn with_admin_password(mut self, admin_password: &str) -> Self {
@@ -153,7 +160,8 @@ impl AuthConfig {
         let user_ok = constant_time_eq(user.as_bytes(), self.username.as_bytes());
         if let Some(ref admin_pass) = self.admin_password {
             let admin_ok = constant_time_eq(pass.as_bytes(), admin_pass.as_bytes());
-            if user_ok & admin_ok {
+            let expected = self.admin_username.as_ref().unwrap_or(&self.username);
+            if constant_time_eq(user.as_bytes(), expected.as_bytes()) & admin_ok {
                 return Some("admin".to_string());
             }
         }
@@ -407,4 +415,20 @@ mod tests {
         t.record_success();
         assert_eq!(t.record_failure_delay(), Duration::ZERO);
     }
+}
+
+
+#[test]
+fn wave1_admin_pair() {
+    let legacy = AuthConfig::new("reader".into(), "one".into(), "k".repeat(32), 60)
+        .with_admin_password("two");
+    assert_eq!(legacy.validate_credentials("reader", "two").as_deref(), Some("admin"));
+    let split = legacy.with_admin_username(Some("ops".into()));
+    for (user, pass, role) in [("reader", "one", "user"), ("ops", "two", "admin")] {
+        assert_eq!(split.validate_credentials(user, pass).as_deref(), Some(role));
+        let claims = split.validate_token(&split.issue_token(user, role).unwrap()).unwrap();
+        assert_eq!((claims.username.as_str(), claims.role.as_str()), (user, role));
+    }
+    assert!(split.validate_credentials("reader", "two").is_none());
+    assert!(split.validate_credentials("ops", "one").is_none());
 }

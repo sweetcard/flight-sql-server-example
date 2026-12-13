@@ -84,70 +84,23 @@ const ALWAYS_FORBIDDEN_FUNCTIONS: &[&str] = &[
     "force_checkpoint",
 ];
 
-/// Strict default-deny allowlist of read-only, non-subplan-generating table functions permitted
-/// in restricted (`readonly` / non-admin) mode.
-///
-/// Explicitly EXCLUDES dynamic SQL/table subplan generators (`query`, `query_table`), secret
-/// accessors (`duckdb_secrets`, `which_secret`), raw file/log readers (`read_text`, `read_blob`,
-/// `duckdb_logs`), and any unknown/extension table functions whose `has_side_effects` is NULL.
-/// User-defined `table_macro`s are separately verified by recursively inspecting their body!
-const SAFE_READONLY_TABLE_FUNCTIONS: &[&str] = &[
-    // External lake readers (kernel-sandboxed to `s3://` when sandbox_enabled=true)
-    "read_parquet",
-    "parquet_scan",
-    "parquet_metadata",
-    "parquet_schema",
-    "parquet_file_metadata",
-    "parquet_kv_metadata",
-    "read_csv",
-    "read_csv_auto",
-    "csv_scan",
-    "read_json",
-    "read_json_auto",
-    "read_ndjson",
-    "read_ndjson_auto",
-    "read_json_objects",
-    "iceberg_scan",
-    "iceberg_metadata",
-    "iceberg_snapshots",
-    "read_avro",
-    "read_xlsx",
-    "glob",
-    // Pure in-memory generators
-    "range",
-    "generate_series",
-    "repeat",
-    "unnest",
-    // Read-only system metadata catalog functions (non-secret, non-subplan)
-    "duckdb_tables",
-    "duckdb_views",
-    "duckdb_columns",
-    "duckdb_schemas",
-    "duckdb_databases",
-    "duckdb_types",
-    "duckdb_functions",
-    "duckdb_constraints",
-    "duckdb_indexes",
-    "duckdb_sequences",
-    "duckdb_extensions",
-    "duckdb_settings",
-    "duckdb_memory",
-    "duckdb_temporary_files",
-    "duckdb_optimizers",
-    "duckdb_keywords",
-    "duckdb_dependencies",
-    "pragma_version",
-    "pragma_database_list",
-    "pragma_table_info",
-    "pragma_storage_info",
-    "pragma_database_size",
-    "pragma_show_tables",
-    "pragma_show_tables_expanded",
-    "pragma_collations",
-    "pragma_platform",
-    "pragma_user_agent",
-    "pragma_metadata_info",
-    "sqlite_master",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceProvenance {
+    UserInput,
+    UserCte,
+    UserSubquery,
+    UserMacro,
+    SystemMetadataView,
+    ManagedCatalogLeafView,
+}
+
+const MEMORY_FUNCTIONS: &[&str] = &[
+    "unnest", "generate_series", "range", "repeat", "json_each", "json_tree",
+];
+const LAKE_READERS: &[&str] = &[
+    "read_parquet", "parquet_scan", "read_csv", "read_csv_auto", "csv_scan",
+    "read_json", "read_json_auto", "read_ndjson", "read_ndjson_auto", "read_json_objects",
+    "read_avro", "read_xlsx", "iceberg_scan",
 ];
 
 /// Pure container/sign constructors permitted inside `TABLE_FUNCTION` arguments so literal lists
@@ -1561,6 +1514,7 @@ fn verify_ast_no_side_effects(
         snap,
         &mut visited_views,
         &mut visited_macros,
+        SourceProvenance::UserInput,
         0,
     )
 }
@@ -1627,6 +1581,7 @@ fn inspect_select_sql_recursive(
     snap: &ReadOnlySnapshotCache,
     visited_views: &mut HashSet<(String, String, String)>,
     visited_macros: &mut HashSet<String>,
+    source: SourceProvenance,
     depth: usize,
 ) -> Result<(), String> {
     if depth > MAX_AST_EXPANSION_DEPTH {
@@ -1657,6 +1612,7 @@ fn inspect_select_sql_recursive(
     walk_ast_value(
         raw,
         &parsed,
+        sql, source, depth,
         &empty_ctes,
         snap,
         &mut referenced_tables,
@@ -1686,6 +1642,7 @@ fn inspect_select_sql_recursive(
                         snap,
                         visited_views,
                         visited_macros,
+                        SourceProvenance::UserMacro,
                         depth + 1,
                     )?;
                 }
@@ -1716,6 +1673,9 @@ fn verify_referenced_views_recursive(
     visited_macros: &mut HashSet<String>,
     depth: usize,
 ) -> Result<(), String> {
+    if depth > MAX_AST_EXPANSION_DEPTH {
+        return Err("PERMISSION_DENIED: View nesting limit exceeded".into());
+    }
     if referenced_tables.is_empty() {
         return Ok(());
     }
@@ -1725,37 +1685,45 @@ fn verify_referenced_views_recursive(
         let sch_lc = sch.to_ascii_lowercase();
         let cat_lc = cat.to_ascii_lowercase();
 
+        let metadata = sch_lc == "information_schema"
+            && matches!(tbl_lc.as_str(), "tables" | "columns")
+            && (cat_lc.is_empty() || cat_lc == "system");
+        let mut found = false;
         for v in views {
-            if v.view_name.to_ascii_lowercase() != tbl_lc {
+            if !v.view_name.eq_ignore_ascii_case(&tbl_lc) { continue; }
+            let db = v.database_name.to_ascii_lowercase();
+            let schema = v.schema_name.to_ascii_lowercase();
+            if !cat_lc.is_empty() && db != cat_lc { continue; }
+            if !sch_lc.is_empty() && schema != sch_lc && !(cat_lc.is_empty() && db == sch_lc) {
                 continue;
             }
-            // Match DuckDB's exact 1-part / 2-part / 3-part name resolution rules
-            // (`qualified_name.hpp:78-89`, `bind_basetableref.cpp:181-186`, `pragma_table_info.cpp:170-181`):
-            // - 1-part (`cat=="" && sch==""`): match any catalog/schema with this view name.
-            // - 2-part (`cat=="" && !sch.is_empty()`): single qualifier in DuckDB can resolve to
-            //   EITHER a schema (`v.schema_name == sch_lc`) OR a catalog shorthand (`v.database_name == sch_lc`,
-            //   e.g. `system.duckdb_logs` -> `system.main.duckdb_logs` or `memory.v_outer_seq`!).
-            // - 3-part (`!cat.is_empty() && !sch.is_empty()`): match both catalog and schema.
-            if !cat_lc.is_empty() {
-                if v.database_name.to_ascii_lowercase() != cat_lc {
-                    continue;
-                }
-                if !sch_lc.is_empty() && v.schema_name.to_ascii_lowercase() != sch_lc {
-                    continue;
-                }
-            } else if !sch_lc.is_empty() {
-                let matches_schema = v.schema_name.to_ascii_lowercase() == sch_lc;
-                let matches_catalog = v.database_name.to_ascii_lowercase() == sch_lc;
-                if !matches_schema && !matches_catalog {
-                    continue;
-                }
-            }
+            let source = if metadata && db == "system" && schema == "information_schema" && v.is_internal {
+                SourceProvenance::SystemMetadataView
+            } else if !v.is_internal && schema == "main" && db != "temp"
+                && (sch_lc.is_empty() || sch_lc == "main" || db == sch_lc) {
+                SourceProvenance::ManagedCatalogLeafView
+            } else if sch_lc.is_empty() && schema != "main" {
+                continue;
+            } else {
+                return Err("PERMISSION_DENIED: Unapproved catalog or schema".into());
+            };
+            found = true;
             let key = (
                 v.database_name.to_ascii_lowercase(),
                 v.schema_name.to_ascii_lowercase(),
                 v.view_name.to_ascii_lowercase(),
             );
             if visited_views.insert(key) {
+                if source == SourceProvenance::SystemMetadataView {
+                    // The built-in columns view may force rebind on every user view.
+                    if tbl_lc == "columns" {
+                        let all = views.iter().filter(|v| !v.is_internal).map(|v|
+                            (v.database_name.clone(), v.schema_name.clone(), v.view_name.clone())
+                        ).collect::<Vec<_>>();
+                        verify_referenced_views_recursive(raw, &all, snap, visited_views, visited_macros, depth + 1)?;
+                    }
+                    continue;
+                }
                 let view_sql_opt = snap.get_or_fetch_view_sql(raw, v)?;
                 let view_sql = view_sql_opt.as_deref().ok_or_else(|| {
                     format!(
@@ -1763,6 +1731,10 @@ fn verify_referenced_views_recursive(
                         v.database_name, v.schema_name, v.view_name
                     )
                 })?;
+                if !raw.managed_views.matches(&v.database_name, &v.view_name, view_sql)
+                    || !v.database_name.eq_ignore_ascii_case(&query_scalar_string_raw(raw, "SELECT current_database()")?) {
+                    return Err("PERMISSION_DENIED: View is not registered in the active catalog".into());
+                }
                 let body = extract_view_select_body(view_sql).ok_or_else(|| {
                     format!(
                         "PERMISSION_DENIED: Cannot extract SELECT body of referenced view '{}'",
@@ -1775,12 +1747,15 @@ fn verify_referenced_views_recursive(
                     snap,
                     visited_views,
                     visited_macros,
+                    source,
                     depth + 1,
                 )?;
             }
         }
+        if !found {
+            return Err("PERMISSION_DENIED: Catalog view not registered".into());
+        }
     }
-
     Ok(())
 }
 
@@ -1788,17 +1763,24 @@ fn verify_referenced_views_recursive(
 fn walk_ast_value(
     raw: &RawConn,
     val: &serde_json::Value,
+    sql: &str,
+    source: SourceProvenance,
+    depth: usize,
     active_ctes: &HashSet<String>,
     snap: &ReadOnlySnapshotCache,
     referenced_tables: &mut Vec<(String, String, String)>,
     referenced_fns: &mut Vec<String>,
 ) -> Result<(), String> {
+    if depth > MAX_AST_EXPANSION_DEPTH {
+        return Err("PERMISSION_DENIED: Read-only SQL nesting limit exceeded".into());
+    }
     match val {
         serde_json::Value::Array(arr) => {
             for item in arr {
                 walk_ast_value(
                     raw,
                     item,
+                    sql, source, depth,
                     active_ctes,
                     snap,
                     referenced_tables,
@@ -1807,8 +1789,12 @@ fn walk_ast_value(
             }
         }
         serde_json::Value::Object(map) => {
+            let (source, depth) = if map.get("type").and_then(|v| v.as_str()) == Some("SUBQUERY")
+                || map.get("class").and_then(|v| v.as_str()) == Some("SUBQUERY") {
+                (SourceProvenance::UserSubquery, depth + 1)
+            } else { (source, depth) };
             if map.get("type").and_then(|v| v.as_str()) == Some("TABLE_FUNCTION") {
-                verify_table_function_node(raw, map, snap, referenced_tables, referenced_fns)?;
+                verify_table_function_node(raw, map, snap, source)?;
             }
 
             // Check function calls (scalar, aggregate, window, table functions)
@@ -1827,6 +1813,15 @@ fn walk_ast_value(
 
             // Collect referenced base tables / views (excluding CTEs in current scope)
             if map.get("type").and_then(|v| v.as_str()) == Some("BASE_TABLE") {
+                // 2.0.1 encodes both strings and identifiers as BASE_TABLE. Inspect the
+                // original token before CTE matching, including a literal with a CTE's name.
+                let token = map.get("query_location").and_then(|v| v.as_u64())
+                    .and_then(|i| sql.get(i as usize..)).unwrap_or("");
+                if token.is_empty() || token.starts_with(['\'', '$']) || token.starts_with("E'") || token.starts_with("e'")
+                    || map.get("table_name").and_then(|v| v.as_str())
+                        .is_none_or(|name| name.is_empty() || name.contains(['/', '\\'])) {
+                    return Err("PERMISSION_DENIED: Literal table references are forbidden".into());
+                }
                 if let Some(tname) = map.get("table_name").and_then(|v| v.as_str()) {
                     if !tname.is_empty() {
                         let cat = map
@@ -1863,6 +1858,7 @@ fn walk_ast_value(
                         walk_ast_value(
                             raw,
                             entry,
+                            sql, SourceProvenance::UserCte, depth + 1,
                             &extended,
                             snap,
                             referenced_tables,
@@ -1884,6 +1880,7 @@ fn walk_ast_value(
                 walk_ast_value(
                     raw,
                     v,
+                    sql, source, depth,
                     child_ctes,
                     snap,
                     referenced_tables,
@@ -1901,121 +1898,54 @@ fn verify_table_function_node(
     raw: &RawConn,
     tf_map: &serde_json::Map<String, serde_json::Value>,
     snap: &ReadOnlySnapshotCache,
-    referenced_tables: &mut Vec<(String, String, String)>,
-    referenced_fns: &mut Vec<String>,
+    source: SourceProvenance,
 ) -> Result<(), String> {
-    let func_obj = tf_map
-        .get("function")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| {
-            "PERMISSION_DENIED: Malformed TABLE_FUNCTION AST node rejected fail-closed".to_string()
-        })?;
-    let fn_name = func_obj
-        .get("function_name")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            "PERMISSION_DENIED: Unnamed TABLE_FUNCTION rejected fail-closed".to_string()
-        })?;
-    let lc = fn_name.to_ascii_lowercase();
-
-    let is_allowlisted = SAFE_READONLY_TABLE_FUNCTIONS.contains(&lc.as_str());
-    let is_registered_user_table_macro = if is_allowlisted {
-        false
-    } else {
-        snap.macros(raw)?.get(&lc).map_or(false, |entries| {
-            entries
-                .iter()
-                .any(|m| !m.is_internal && m.function_type.eq_ignore_ascii_case("table_macro"))
-        })
-    };
-
-    if !is_allowlisted && !is_registered_user_table_macro {
-        return Err(format!(
-            "PERMISSION_DENIED: Table function '{fn_name}' is not permitted in read-only / non-admin mode"
-        ));
-    }
-
-    // Disallow unknown catalog/schema overrides on built-in table functions
-    let schema = func_obj
-        .get("schema")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let catalog = func_obj
-        .get("catalog")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if !catalog.is_empty()
-        && !catalog.eq_ignore_ascii_case("system")
-        && !catalog.eq_ignore_ascii_case("memory")
+    let denied = || "PERMISSION_DENIED: Table function or path not approved for this source".to_owned();
+    let func = tf_map.get("function").and_then(|v| v.as_object()).ok_or_else(denied)?;
+    let name = func.get("function_name").and_then(|v| v.as_str()).ok_or_else(denied)?.to_ascii_lowercase();
+    let lake = source == SourceProvenance::ManagedCatalogLeafView && LAKE_READERS.contains(&name.as_str());
+    if !(lake || MEMORY_FUNCTIONS.contains(&name.as_str()))
+        || snap.macros(raw)?.get(&name).is_some_and(|entries| entries.iter().any(|m| !m.is_internal && m.function_type.eq_ignore_ascii_case("table_macro")))
+        || !matches!(func.get("schema").and_then(|v| v.as_str()), Some("" | "main"))
+        || !matches!(func.get("catalog").and_then(|v| v.as_str()), Some("" | "system"))
     {
-        return Err(format!(
-            "PERMISSION_DENIED: Cross-catalog table function '{catalog}.{schema}.{fn_name}' is not permitted in read-only / non-admin mode"
-        ));
+        return Err(denied());
     }
-    if !schema.is_empty()
-        && !schema.eq_ignore_ascii_case("main")
-        && !schema.eq_ignore_ascii_case("pg_catalog")
-        && !schema.eq_ignore_ascii_case("information_schema")
-    {
-        return Err(format!(
-            "PERMISSION_DENIED: Non-main schema table function '{schema}.{fn_name}' is not permitted in read-only / non-admin mode"
-        ));
-    }
-
-    if is_registered_user_table_macro {
-        referenced_fns.push(lc.clone());
-    }
-
-    // Strictly validate function serialization shape (`arguments` or legacy `children`, fail closed on missing/malformed!)
-    let args = extract_strict_function_args(func_obj, fn_name)?;
-
-    // Strictly verify EVERY argument of this `TABLE_FUNCTION` is a pure constant expression
-    // (no scalar function evaluation, no subquery, no runtime parameter `?`/`$1`).
-    for arg in args {
-        let expr = arg
-            .get("expression")
-            .or_else(|| Some(arg))
-            .ok_or_else(|| {
-                "PERMISSION_DENIED: Missing TABLE_FUNCTION argument expression".to_string()
-            })?;
-        verify_pure_constant_table_arg(expr, fn_name, 0)?;
-    }
-
-    // P0-01: `pragma_table_info('target')` / `pragma_storage_info('target')` call `FORCE_REBIND`
-    // on target views during result fetch (`pragma_table_info.cpp:251-287`). Extract the target
-    // object name and add it to `referenced_tables` so its view definition is recursively authorized
-    // BEFORE DuckDB's binder is entered!
-    if matches!(lc.as_str(), "pragma_table_info" | "pragma_storage_info") {
-        if args.len() != 1 {
-            return Err(format!(
-                "PERMISSION_DENIED: Table function '{fn_name}' requires exactly one constant string target argument"
-            ));
-        }
-        let expr = args[0].get("expression").unwrap_or(&args[0]);
-        let target_str = extract_constant_string_literal(expr).ok_or_else(|| {
-            format!(
-                "PERMISSION_DENIED: Table function '{fn_name}' target must be a constant string literal"
-            )
-        })?;
-        let qualified = parse_qualified_object_name(&target_str)?;
-        referenced_tables.push(qualified);
-    } else if matches!(lc.as_str(), "duckdb_columns" | "pragma_show_tables_expanded") {
-        // P0-01: `duckdb_columns()` (and views wrapping it such as `information_schema.columns`,
-        // `duckdb_columns`, `pg_catalog.pg_attribute`) invokes `ViewColumnHelper -> entry.BindView(context)`
-        // on cold/unbound user views (`duckdb_columns.cpp:183-198,245-253`). Register EVERY
-        // non-internal view in the frozen snapshot for pre-bind recursive authorization!
-        let views = snap.views(raw)?;
-        for v in views {
-            if !v.is_internal {
-                referenced_tables.push((
-                    v.database_name.clone(),
-                    v.schema_name.clone(),
-                    v.view_name.clone(),
-                ));
+    let args = extract_strict_function_args(func, &name)?;
+    if lake && args.is_empty() { return Err(denied()); }
+    for (index, arg) in args.iter().enumerate() {
+        let expr = arg.get("expression").unwrap_or(arg);
+        verify_pure_constant_table_arg(expr, &name, 0)?;
+        if !lake { continue; }
+        if index != 0 {
+            // Only permit named, non-path options after the sole positional path argument.
+            let option = arg.get("name").and_then(|v| v.as_str()).filter(|n| !n.is_empty())
+                .or_else(|| expr.pointer("/left/column_names/0").and_then(|v| v.as_str()))
+                .ok_or_else(denied)?.to_ascii_lowercase();
+            if !matches!(option.as_str(), "union_by_name" | "hive_partitioning" | "filename" |
+                "header" | "delim" | "quote" | "escape" | "auto_detect" | "compression" |
+                "format" | "columns" | "ignore_errors" | "sample_size" | "file_row_number" |
+                "dateformat" | "timestampformat" | "all_varchar" | "sheet" | "range") {
+                return Err(denied());
             }
+            continue;
+        }
+        let validate = |e: &serde_json::Value| -> Result<(), String> {
+            let uri = extract_constant_string_literal(e).ok_or_else(denied)?;
+            if !crate::config::valid_resource_path(&uri, false)
+                || !raw.allowed_directories.iter().any(|p| uri.starts_with(p) && uri.len() > p.len()) {
+                return Err(denied());
+            }
+            Ok(())
+        };
+        if expr.get("function_name").and_then(|v| v.as_str()) == Some("list_value") {
+            let items = extract_strict_function_args(expr.as_object().ok_or_else(denied)?, "list_value")?;
+            if items.is_empty() || snap.macros(raw)?.contains_key("list_value") { return Err(denied()); }
+            for item in items { validate(item.get("expression").unwrap_or(item))?; }
+        } else {
+            validate(expr)?;
         }
     }
-
     Ok(())
 }
 
@@ -3033,77 +2963,20 @@ mod tests {
         let raw = engine.open_raw_connection().unwrap();
         let budget = Arc::new(MemoryBudget::new(64 * 1024 * 1024));
 
-        // Two distinct views whose dot-joined string "a.b.c.d" would collide:
-        //   (db="a", sch="b.c", view="d") -> SAFE
-        //   (db="a.b", sch="c", view="d") -> SAFE
-        let two_safe = vec![
-            ViewEntry {
-                database_name: "a".into(),
-                schema_name: "b.c".into(),
-                view_name: "d".into(),
-                sql: Some("CREATE VIEW d AS SELECT 1 AS x".into()),
-                is_internal: false,
-            },
-            ViewEntry {
-                database_name: "a.b".into(),
-                schema_name: "c".into(),
-                view_name: "d".into(),
-                sql: Some("CREATE VIEW d AS SELECT 2 AS x".into()),
-                is_internal: false,
-            },
-        ];
-        let snap1 = ReadOnlySnapshotCache::new_lazy(budget.clone());
-        let _ = snap1.views.set(two_safe.clone());
-        let _ = snap1.macros.set(HashMap::new());
-        let refs = vec![
-            ("a".into(), "b.c".into(), "d".into()),
-            ("a.b".into(), "c".into(), "d".into()),
-        ];
-        let mut visited_views: HashSet<(String, String, String)> = HashSet::new();
-        let mut visited_macros: HashSet<String> = HashSet::new();
-        verify_referenced_views_recursive(
-            &raw,
-            &refs,
-            &snap1,
-            &mut visited_views,
-            &mut visited_macros,
-            0,
-        )
-        .unwrap();
-        // Both distinct component tuples MUST be visited once each!
-        assert_eq!(visited_views.len(), 2);
-        assert!(visited_views.contains(&("a".into(), "b.c".into(), "d".into())));
-        assert!(visited_views.contains(&("a.b".into(), "c".into(), "d".into())));
-
-        // Now make the SECOND colliding-dot entry unsafe (`nextval`) -> MUST NOT be skipped!
-        let second_unsafe = vec![
-            two_safe[0].clone(),
-            ViewEntry {
-                database_name: "a.b".into(),
-                schema_name: "c".into(),
-                view_name: "d".into(),
-                sql: Some("CREATE VIEW d AS SELECT nextval('seq') AS x".into()),
-                is_internal: false,
-            },
-        ];
-        let snap2 = ReadOnlySnapshotCache::new_lazy(budget);
-        let _ = snap2.views.set(second_unsafe);
-        let _ = snap2.macros.set(HashMap::new());
-        let mut visited_views2: HashSet<(String, String, String)> = HashSet::new();
-        let mut visited_macros2: HashSet<String> = HashSet::new();
-        let err = verify_referenced_views_recursive(
-            &raw,
-            &refs,
-            &snap2,
-            &mut visited_views2,
-            &mut visited_macros2,
-            0,
-        )
-        .unwrap_err();
-        assert!(
-            err.starts_with("PERMISSION_DENIED:"),
-            "Colliding-dot second view MUST be inspected and blocked, got: {err}"
-        );
+        let conn = engine.open_dedicated_connection().unwrap();
+        conn.execute_batch("CREATE SEQUENCE seq; CREATE VIEW \"a.b\" AS SELECT 1; CREATE VIEW b AS SELECT nextval('seq')").unwrap();
+        for name in ["a.b", "b"] {
+            engine.managed_views.refresh(&conn, name).unwrap();
+        }
+        let cache = ReadOnlySnapshotCache::new_lazy(budget);
+        let mut visited = HashSet::new();
+        let mut macros = HashSet::new();
+        verify_referenced_views_recursive(&raw, &[("memory".into(), "main".into(), "a.b".into())],
+            &cache, &mut visited, &mut macros, 0).unwrap();
+        assert!(visited.contains(&("memory".into(), "main".into(), "a.b".into())));
+        assert!(!visited.contains(&("memory".into(), "main.a".into(), "b".into())));
+        assert!(verify_referenced_views_recursive(&raw, &[("memory".into(), "main".into(), "b".into())],
+            &cache, &mut visited, &mut macros, 0).unwrap_err().contains("PERMISSION_DENIED"));
     }
 
     #[test]
@@ -3151,6 +3024,7 @@ mod tests {
             ))
             .unwrap();
         }
+        engine.managed_views.refresh(&engine.open_dedicated_connection().unwrap(), "wide_cat_v_0").unwrap();
         let raw2 = engine.open_raw_connection().unwrap();
         let _ro2 = ReadOnlyTxnRollbackGuard::begin(&raw2).unwrap();
 
@@ -3264,5 +3138,57 @@ mod tests {
             validate_schema_nesting_and_bytes(&deep_ree).is_err(),
             "FA-P1-04 VIOLATED: deeply nested RunEndEncoded value escaped depth check!"
         );
+    }
+}
+
+#[test]
+fn wave1_user_table_policy() {
+    use crate::engine::{Engine, EngineConfig};
+    let engine = Engine::open(EngineConfig::default()).unwrap();
+    let raw = engine.open_raw_connection().unwrap();
+    raw.exec_ignore("CREATE TABLE private_data (i INT); CREATE VIEW unregistered AS SELECT 1; CREATE MACRO nested_read() AS TABLE SELECT * FROM duckdb_views()").unwrap();
+    let _ro = ReadOnlyTxnRollbackGuard::begin(&raw).unwrap();
+    let cache = ReadOnlySnapshotCache::new_lazy(engine.memory_budget.clone());
+    for sql in [
+        "SELECT * FROM 's3://b/a.parquet'", "SELECT * FROM '/etc/passwd'",
+        "SELECT * FROM read_parquet('file')", "SELECT * FROM glob('*')",
+        "SELECT * FROM private_data", "SELECT * FROM unregistered",
+        "WITH x AS (SELECT * FROM duckdb_views()) SELECT * FROM x",
+        "SELECT * FROM (SELECT * FROM 'file')", "SELECT * FROM nested_read()",
+        "SELECT * FROM json_each(?)", "SELECT * FROM json_each(col)",
+        "SELECT * FROM json_each(lower('[]'))", "SELECT * FROM json_each((SELECT '[]'))",
+    ] {
+        let err = verify_ast_no_side_effects(&raw, sql, &cache).expect_err(sql);
+        assert!(err.starts_with("PERMISSION_DENIED"), "{sql} {err}");
+    }
+    for sql in [
+        "SELECT * FROM json_each('[1,2,3]')",
+        "WITH x AS (SELECT '[1]'::JSON AS j) SELECT j->0, j->>0, json_extract(j,'$') FROM x",
+        "SELECT * FROM information_schema.tables",
+    ] {
+        verify_ast_no_side_effects(&raw, sql, &cache).unwrap();
+    }
+}
+
+#[test]
+fn wave1_managed_paths_and_source_boundaries() {
+    let engine = crate::engine::Engine::open(Default::default()).unwrap();
+    let mut raw = engine.open_raw_connection().unwrap();
+    raw.allowed_directories = vec!["s3://example/allowed/".into()].into();
+    let cache = ReadOnlySnapshotCache::new_lazy(engine.memory_budget.clone());
+    let check = |sql: &str| inspect_select_sql_recursive(
+        &raw, sql, &cache, &mut HashSet::new(), &mut HashSet::new(),
+        SourceProvenance::ManagedCatalogLeafView, 1,
+    );
+    check("SELECT * FROM read_parquet(['s3://example/allowed/a', 's3://example/allowed/b'], union_by_name=true)").unwrap();
+    for sql in [
+        "SELECT * FROM read_parquet(['s3://example/allowed/a', 's3://example/elsewhere/b'])",
+        "SELECT * FROM read_parquet('s3://example/allowed/../file')",
+        "SELECT * FROM read_parquet('s3://example/allowed2/file')",
+        "SELECT * FROM read_parquet(?)",
+        "SELECT * FROM (SELECT * FROM read_parquet('s3://example/allowed/a'))",
+        "WITH c AS (SELECT * FROM read_parquet('s3://example/allowed/a')) SELECT * FROM c",
+    ] {
+        assert!(check(sql).unwrap_err().contains("PERMISSION_DENIED"), "{sql}");
     }
 }

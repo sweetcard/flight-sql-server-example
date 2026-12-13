@@ -17,7 +17,7 @@ use tonic::{Request, Response, Status};
 
 use crate::config::sanitize_error_message;
 use crate::engine::executor::{
-    await_with_deadline, compute_deadline, CancelInterruptGuard, Executor,
+    await_with_deadline, compute_deadline, ConnCancelGuard, Executor,
 };
 use crate::engine::params::validate_schema_nesting_and_bytes;
 use crate::engine::readonly_exec::{
@@ -341,7 +341,7 @@ pub async fn do_get_tables(
     .await?
     .map_err(|_| Status::unavailable("Server prepare semaphore closed"))?;
 
-    let (mut cancel_guard, cancel_ctx) = CancelInterruptGuard::new_pending();
+    let (mut cancel_guard, cancel_ctx) = ConnCancelGuard::new_pending();
     let (done_tx, done_rx) = oneshot::channel::<()>();
     cancel_guard.spawn_deadline_watchdog(deadline, done_rx, executor.metrics.clone());
 
@@ -367,8 +367,7 @@ pub async fn do_get_tables(
                 let empty_schema = Schema::empty();
 
                 let out = (|| -> Result<(Arc<Schema>, RecordBatch, MemoryReservation), Status> {
-                    let raw = engine.open_raw_connection().map_err(Status::internal)?;
-                    let _active = cancel_ctx.bind_raw(&raw)?;
+                    let (raw, _active) = cancel_ctx.open_guarded(&engine)?;
                     let _ro_txn =
                         ReadOnlyTxnRollbackGuard::begin(&raw).map_err(Status::internal)?;
 

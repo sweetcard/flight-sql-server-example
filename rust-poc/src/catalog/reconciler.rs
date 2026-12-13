@@ -441,7 +441,8 @@ pub fn reconcile_records(
         let mut progress = 0usize;
 
         for rec in pending {
-            match apply_single_view(conn, &rec) {
+            state.managed_views.revoke(&rec.view_name);
+            match apply_single_view(conn, &rec).and_then(|_| state.managed_views.refresh(conn, &rec.view_name)) {
                 Ok(()) => {
                     state.confirm_applied(&rec.view_name, rec.revision);
                     last_errors.remove(&rec.view_name);
@@ -500,6 +501,7 @@ pub fn reconcile_records(
     // 2. Drop deleted views in reverse order; only confirm in applied_view_revs on Ok (P0-04)
     deleted.reverse();
     for rec in deleted {
+        state.managed_views.revoke(&rec.view_name);
         let drop_sql = format!("DROP VIEW IF EXISTS {}", quote_ident(&rec.view_name));
         match conn.execute_batch(&drop_sql) {
             Ok(()) => {

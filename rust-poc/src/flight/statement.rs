@@ -2468,6 +2468,8 @@ mod tests {
                  CREATE VIEW fr_ok_v AS SELECT 7 AS v;",
             )
             .unwrap();
+            engine.managed_views.refresh(&conn, "fr_ok_v").unwrap();
+            engine.managed_views.refresh(&conn, "fr_bad_v").unwrap();
         }
 
         let metrics = MetricsState::new().metrics;

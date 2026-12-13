@@ -242,8 +242,40 @@ pub fn canonical_view_key(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// Keep only the identity of definitions actually installed by the catalog writer.
+/// A same-name replacement in another catalog or outside replay is not a grant.
+#[derive(Clone, Default)]
+pub struct ManagedViews(Arc<DashMap<String, (String, [u8; 32])>>);
+
+impl ManagedViews {
+    pub fn refresh(&self, conn: &duckdb::Connection, name: &str) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        self.revoke(name);
+        let (db, sql): (String, String) = conn.query_row(
+            "SELECT database_name, sql FROM duckdb_views()
+             WHERE database_name=current_database() AND schema_name='main'
+               AND NOT internal AND NOT temporary AND view_name=?",
+            [name], |r| Ok((r.get(0)?, r.get(1)?))
+        ).map_err(|_| "Cannot verify installed main view definition".to_string())?;
+        self.0.insert(canonical_view_key(name), (db, Sha256::digest(sql.as_bytes()).into()));
+        Ok(())
+    }
+
+    pub fn revoke(&self, name: &str) {
+        self.0.remove(&canonical_view_key(name));
+    }
+
+    pub fn matches(&self, db: &str, name: &str, sql: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        self.0.get(&canonical_view_key(name))
+            .is_some_and(|hash| hash.value().0 == db && hash.value().1.as_slice() == &Sha256::digest(sql.as_bytes())[..])
+    }
+}
+
+
 /// Runtime observability, local confirmation watermarks, and quarantine state for catalog sync.
 pub struct CatalogState {
+    pub managed_views: ManagedViews,
     pub applied_revision: AtomicI64,
     pub initial_sync_done: AtomicBool,
     pub last_sync_epoch_secs: AtomicU64,
@@ -270,6 +302,7 @@ pub struct CatalogState {
 impl CatalogState {
     pub fn new() -> Self {
         Self {
+            managed_views: ManagedViews::default(),
             applied_revision: AtomicI64::new(0),
             initial_sync_done: AtomicBool::new(false),
             last_sync_epoch_secs: AtomicU64::new(0),

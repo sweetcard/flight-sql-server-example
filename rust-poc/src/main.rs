@@ -109,6 +109,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         temp_directory: cfg.duckdb_temp_directory.clone(),
         max_temp_size: cfg.duckdb_max_temp_size.clone(),
         s3_secret: cfg.s3_config(),
+        s3_ca_cert_path: cfg.s3_ca_cert_path.clone(),
+        allowed_directories: cfg.allowed_directories()?.into(),
         init_sql: user_init_sql,
         sandbox_enabled: cfg.effective_sandbox(),
         readonly: cfg.readonly,
@@ -167,15 +169,18 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let (coordinator, syncer) = if run_mode.should_start_catalog_sync() {
         let instance_id = uuid::Uuid::new_v4().to_string();
         let store: Arc<dyn CatalogStore> = Arc::new(
-            MysqlCatalogStore::from_url(&cfg.catalog_mysql_url).map_err(
+            MysqlCatalogStore::from_url(
+                &cfg.catalog_mysql_url, cfg.catalog_pool_min_connections,
+                cfg.catalog_pool_max_connections, cfg.catalog_schema_mode == "verify-only",
+            ).map_err(
                 |e| -> Box<dyn std::error::Error> {
                     config::sanitize_error_message(&e.to_string()).into()
                 },
             )?,
         );
-        let cat_state = Arc::new(
-            CatalogState::new().with_drop_failure_flag(health_state.catalog_unhealthy.clone()),
-        );
+        let mut cat_state = CatalogState::new().with_drop_failure_flag(health_state.catalog_unhealthy.clone());
+        cat_state.managed_views = engine.managed_views.clone();
+        let cat_state = Arc::new(cat_state);
         let coord = Arc::new(CatalogCoordinator::new(
             store.clone(),
             engine.clone(),
@@ -223,6 +228,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.effective_secret(),
             cfg.jwt_ttl_secs,
         )
+        .with_admin_username(cfg.admin_username.clone())
         .with_admin_password(&cfg.admin_password)
         .with_previous_secret(&cfg.secret_key_previous)
         .with_previous_secret_expiry(cfg.secret_key_previous_expires_at),

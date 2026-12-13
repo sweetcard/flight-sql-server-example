@@ -31,6 +31,7 @@ const MAX_TX_RETRIES: u32 = 4;
 ///   `tx.commit()` ACK-loss errors (closes P1-01, P1-02, P1-03, P1-07).
 pub struct MysqlCatalogStore {
     pool: Pool,
+    verify_only: bool,
     /// Last revision threshold at which background `rev_alloc` pruning was scheduled (P2-01).
     last_pruned_rev: AtomicI64,
 }
@@ -98,18 +99,91 @@ where
 }
 
 impl MysqlCatalogStore {
-    pub fn from_url(url: &str) -> Result<Self, FlightSqlError> {
+    pub fn from_url(url: &str, min: usize, max: usize, verify_only: bool) -> Result<Self, FlightSqlError> {
         let opts = Opts::from_url(url)
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Invalid CATALOG_MYSQL_URL: {e}")))?;
-        let constraints = PoolConstraints::new(2, 16)
+            .map_err(|_| FlightSqlError::CatalogStore("Invalid CATALOG_MYSQL_URL".into()))?;
+        let constraints = PoolConstraints::new(min, max)
             .ok_or_else(|| FlightSqlError::CatalogStore("Invalid MySQL pool constraints".into()))?;
         let pool_opts = PoolOpts::default().with_constraints(constraints);
         let builder = mysql_async::OptsBuilder::from_opts(opts).pool_opts(pool_opts);
         let pool = Pool::new(builder);
         Ok(Self {
             pool,
+            verify_only,
             last_pruned_rev: AtomicI64::new(0),
         })
+    }
+
+    /// Deliberately isolated from every migration, advisory lock and data repair.
+    async fn verify_schema(conn: &mut mysql_async::Conn) -> Result<(), FlightSqlError> {
+        let fail = |msg: String| FlightSqlError::CatalogStore(format!("verify-only: {msg}"));
+        const ALLOC: &str = "engine_catalog_rev_alloc";
+        const VIEWS: &str = "engine_catalog_views";
+        const COMMENTS: &str = "engine_catalog_column_comments";
+        let tables: Vec<(String, String)> = conn.query(
+            "SELECT TABLE_NAME, TABLE_COLLATION FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE'
+             AND TABLE_NAME IN ('engine_catalog_rev_alloc','engine_catalog_views','engine_catalog_column_comments')"
+        ).await.map_err(|e| fail(e.to_string()))?;
+        for table in [ALLOC, VIEWS, COMMENTS] {
+            if !tables.iter().any(|(t,c)| t == table && (table == ALLOC || c == "utf8mb4_bin")) {
+                return Err(fail(format!("missing table or incorrect collation: {table}")));
+            }
+        }
+        type Column = (String, String, String, String, Option<String>, String, String);
+        let columns: Vec<Column> = conn.query(
+            "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLLATION_NAME, COLUMN_TYPE, EXTRA
+             FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+             AND TABLE_NAME IN ('engine_catalog_rev_alloc','engine_catalog_views','engine_catalog_column_comments')"
+        ).await.map_err(|e| fail(e.to_string()))?;
+        for (table, name, ty, nullable) in [
+            (ALLOC, "rev", "bigint", false),
+            (VIEWS, "view_name", "varchar(255)", false),
+            (VIEWS, "canonical_key", "varchar(255)", true),
+            (VIEWS, "view_sql", "longtext", false),
+            (VIEWS, "view_comment", "text", true),
+            (VIEWS, "depends_on_json", "text", false),
+            (VIEWS, "deleted", "tinyint", false),
+            (VIEWS, "revision", "bigint", false),
+            (VIEWS, "updated_by", "varchar(64)", false),
+            (VIEWS, "updated_at", "timestamp", false),
+            (COMMENTS, "view_name", "varchar(255)", false),
+            (COMMENTS, "column_name", "varchar(255)", false),
+            (COMMENTS, "comment_text", "text", true),
+            (COMMENTS, "revision", "bigint", false),
+            (COMMENTS, "updated_at", "timestamp", false),
+        ] {
+            let valid = columns.iter().any(|(t,n,dt,null,coll,ct,extra)| {
+                let actual = if dt == "varchar" {ct} else {dt};
+                t == table && n == name && actual == ty && !ct.contains("unsigned")
+                    && (null == "YES") == nullable
+                    && (!matches!(dt.as_str(), "varchar" | "text" | "longtext") || coll.as_deref() == Some("utf8mb4_bin"))
+                    && (table != ALLOC || extra.contains("auto_increment"))
+            });
+            if !valid { return Err(fail(format!("missing or incompatible column {table}.{name}"))); }
+        }
+        let indexes: Vec<(String, String, i64, String, Option<i64>)> = conn.query(
+            "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART
+             FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE()
+             AND TABLE_NAME IN ('engine_catalog_rev_alloc','engine_catalog_views','engine_catalog_column_comments')
+             ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
+        ).await.map_err(|e| fail(e.to_string()))?;
+        for (table, index, non_unique, expected) in [
+            (ALLOC, "PRIMARY", 0, &["rev"][..]),
+            (VIEWS, "PRIMARY", 0, &["view_name"]),
+            (VIEWS, "uk_views_canonical_key", 0, &["canonical_key"]),
+            (VIEWS, "idx_views_revision", 1, &["revision"]),
+            (COMMENTS, "PRIMARY", 0, &["view_name", "column_name"]),
+            (COMMENTS, "idx_col_comments_revision", 1, &["revision"]),
+        ] {
+            let actual = indexes.iter().filter(|(t,i, ..)| t == table && i == index)
+                .map(|(_,_,u,c,part)| (*u, c.as_str(), *part));
+            if !actual.eq(expected.iter().map(|c| (non_unique, *c, None))) {
+                return Err(fail(format!("missing or incompatible index {table}.{index}")));
+            }
+        }
+        tracing::info!("verify-only catalog schema verified");
+        Ok(())
     }
 
     /// Lockless revision allocation via InnoDB/OceanBase `AUTO_INCREMENT`.
@@ -250,6 +324,10 @@ impl CatalogStore for MysqlCatalogStore {
             .await
             .map_err(|e| FlightSqlError::CatalogStore(format!("MySQL connect failed: {e}")))?;
 
+        if self.verify_only {
+            return Self::verify_schema(&mut conn).await;
+        }
+
         // FA-P1-10: Strictly serialize concurrent pod startup DDL migrations via MySQL/OceanBase
         // advisory lock; fail closed if lock acquisition times out (`0`), fails (`None`), or errors!
         let got_lock: Option<i64> = conn
@@ -267,50 +345,14 @@ impl CatalogStore for MysqlCatalogStore {
         }
 
         let init_res: Result<(), FlightSqlError> = async {
-            conn.query_drop(
-                "CREATE TABLE IF NOT EXISTS engine_catalog_rev_alloc ( \
-                    rev BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY \
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-            )
-            .await
-            .map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Create rev_alloc table failed: {e}"))
-            })?;
-
-            conn.query_drop(
-                "CREATE TABLE IF NOT EXISTS engine_catalog_views ( \
-                    view_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY, \
-                    canonical_key VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL, \
-                    view_sql LONGTEXT NOT NULL, \
-                    view_comment TEXT NULL, \
-                    depends_on_json TEXT NOT NULL, \
-                    deleted TINYINT(1) NOT NULL DEFAULT 0, \
-                    revision BIGINT NOT NULL, \
-                    updated_by VARCHAR(64) NOT NULL DEFAULT '', \
-                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
-                    UNIQUE KEY uk_views_canonical_key (canonical_key), \
-                    INDEX idx_views_revision (revision), \
-                    INDEX idx_views_updated_at (updated_at) \
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
-            )
-            .await
-            .map_err(|e| FlightSqlError::CatalogStore(format!("Create views table failed: {e}")))?;
-
-            conn.query_drop(
-                "CREATE TABLE IF NOT EXISTS engine_catalog_column_comments ( \
-                    view_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
-                    column_name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
-                    comment_text TEXT NULL, \
-                    revision BIGINT NOT NULL, \
-                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
-                    PRIMARY KEY (view_name, column_name), \
-                    INDEX idx_col_comments_revision (revision) \
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
-            )
-            .await
-            .map_err(|e| {
-                FlightSqlError::CatalogStore(format!("Create column comments table failed: {e}"))
-            })?;
+            // The DBA bootstrap and automatic creation share one DDL source.
+            for ddl in include_str!("../../migrations/catalog_v2_schema.sql")
+                .split(';').map(str::trim).filter(|sql| !sql.is_empty())
+            {
+                conn.query_drop(ddl).await.map_err(|e| {
+                    FlightSqlError::CatalogStore(format!("Create catalog table failed: {e}"))
+                })?;
+            }
 
             // Inspect existing columns & FULL-LENGTH index compositions strictly (FA-P1-10: SUB_PART must be NULL!)
             let existing_stats: Vec<(String, i64, String, Option<i64>)> = conn

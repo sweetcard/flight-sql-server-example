@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+data:
+  {{- with .Values.config.adminUsername }}
+  ADMIN_USERNAME: {{ . | quote }}
+  {{- end }}
+  FLIGHT_USERNAME: {{ .Values.config.username | quote }}
+  FLIGHT_PORT: {{ .Values.service.grpcPort | quote }}
+  HEALTH_PORT: {{ .Values.service.healthPort | quote }}
+  RUN_MODE: {{ .Values.config.runMode | quote }}
+  DATABASE_FILENAME: {{ .Values.config.databasePath | quote }}
+  DEFAULT_CATALOG: {{ .Values.config.defaultCatalog | quote }}
+  ADMIN_RESTRICT_TO_MANAGED_ACTIONS: {{ .Values.config.adminRestrictToManagedActions | quote }}
+  DUCKDB_SANDBOX: {{ .Values.config.duckdbSandbox | quote }}
+  SANDBOX_ALLOWED_DIRECTORIES: {{ .Values.config.sandboxAllowedDirectories | quote }}
+  MAX_EXEC_MEMORY_BYTES: {{ .Values.config.maxExecMemoryBytes | quote }}
+  DUCKDB_TEMP_DIRECTORY: {{ .Values.config.duckdbTempDirectory | quote }}
+  DUCKDB_MAX_TEMP_SIZE: {{ .Values.config.duckdbMaxTempSize | quote }}
+  PREPARE_TIMEOUT_SECS: {{ .Values.config.prepareTimeoutSecs | quote }}
+  METADATA_TIMEOUT_SECS: {{ .Values.config.metadataTimeoutSecs | quote }}
+  CONNECTION_POOL_SIZE: {{ .Values.config.connectionPoolSize | quote }}
+  QUERY_TIMEOUT: {{ .Values.config.queryTimeout | quote }}
+  QUERY_CONCURRENCY_LIMIT: {{ .Values.config.queryConcurrencyLimit | quote }}
+  GRACEFUL_SHUTDOWN_TIMEOUT: {{ .Values.config.gracefulShutdownTimeout | quote }}
+  MAX_INSTANCE_LIFETIME_SECS: {{ .Values.config.maxInstanceLifetime | quote }}
+  DUCKDB_MEMORY_LIMIT: {{ .Values.config.duckdbMemoryLimit | quote }}
+  DUCKDB_THREADS: {{ .Values.config.duckdbThreads | quote }}
+  DUCKDB_AUTOINSTALL: {{ .Values.config.duckdbAutoinstall | quote }}
+  LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  LOG_FORMAT: {{ .Values.config.logFormat | quote }}
+  PRINT_QUERIES: {{ .Values.config.printQueries | quote }}
+  READONLY: {{ .Values.config.readonly | quote }}
+  CATALOG_SCHEMA_MODE: {{ .Values.catalog.schemaMode | quote }}
+  CATALOG_POOL_MIN_CONNECTIONS: {{ .Values.catalog.poolMinConnections | quote }}
+  CATALOG_POOL_MAX_CONNECTIONS: {{ .Values.catalog.poolMaxConnections | quote }}
+  CATALOG_SYNC_INTERVAL_MS: {{ .Values.catalog.syncIntervalMs | quote }}
+  CRITICAL_VIEWS: {{ .Values.catalog.criticalViews | quote }}
+  S3_ENDPOINT: {{ .Values.s3.endpoint | quote }}
+  S3_REGION: {{ .Values.s3.region | quote }}
+  S3_USE_SSL: {{ .Values.s3.useSsl | quote }}
+  S3_URL_STYLE: {{ .Values.s3.urlStyle | quote }}
+  S3_CA_CERT_PATH: {{ .Values.s3.caCertPath | quote }}

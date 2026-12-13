@@ -65,22 +65,22 @@ impl TxnConn {
     pub fn new_readwrite(raw: RawConn, initial_txid: String) -> Self {
         let interrupt_handle = ExecInterruptHandle::Raw(raw.interrupt_handle());
         Self {
+            exec_slot: raw.exec_slot.clone(),
             raw,
             readonly: false,
             initial_txid,
             interrupt_handle,
-            exec_slot: Arc::new(Mutex::new(ExecSlot::default())),
         }
     }
 
     pub fn new_readonly(raw: RawConn, initial_txid: String) -> Self {
         let interrupt_handle = ExecInterruptHandle::Raw(raw.interrupt_handle());
         Self {
+            exec_slot: raw.exec_slot.clone(),
             raw,
             readonly: true,
             initial_txid,
             interrupt_handle,
-            exec_slot: Arc::new(Mutex::new(ExecSlot::default())),
         }
     }
 
@@ -236,7 +236,8 @@ impl PendingCancelContext {
     /// Declaration order matters: callers bind (raw, _active) so _active drops first.
     pub(crate) fn open_guarded(&self, engine: &Engine) -> Result<(RawConn, ExecActiveDrop), Status> {
         self.check_abort(None)?;
-        let raw = engine.borrow_raw().map_err(Status::internal)?;
+        let mut raw = engine.borrow_raw().map_err(Status::internal)?;
+        raw.exec_slot = self.slot.clone();
         let active = self.bind_raw(&raw)?;
         engine.initialize_raw(&raw).map_err(Status::internal)?;
         self.check_abort(None)?;
@@ -1703,7 +1704,7 @@ impl Executor {
                         "Query timed out opening read-only execution connection",
                     )
                     .await?;
-                let slot = Arc::new(Mutex::new(ExecSlot::default()));
+                let slot = raw.exec_slot.clone();
                 let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
                 (RoLease::PooledRaw(raw, raw_permit, active_guard), slot, ih)
             }
@@ -2106,7 +2107,7 @@ impl Executor {
                         "Query timed out opening execution connection",
                     )
                     .await?;
-                let slot = Arc::new(Mutex::new(ExecSlot::default()));
+                let slot = raw.exec_slot.clone();
                 let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
                 (Lease::PooledRaw(raw, raw_permit, active_guard), slot, ih)
             }
@@ -2740,7 +2741,7 @@ impl Executor {
                 "Metadata query timed out opening execution connection",
             )
             .await?;
-        let slot = Arc::new(Mutex::new(ExecSlot::default()));
+        let slot = raw.exec_slot.clone();
         let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
         let epoch = ConnCancelGuard::start_epoch(&slot);
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -3056,7 +3057,7 @@ impl Executor {
                         "Update timed out opening execution connection",
                     )
                     .await?;
-                let slot = Arc::new(Mutex::new(ExecSlot::default()));
+                let slot = raw.exec_slot.clone();
                 let ih = ExecInterruptHandle::Raw(raw.interrupt_handle());
                 (Lease::PooledRaw(raw, raw_permit, active_guard), slot, ih)
             }
@@ -5009,6 +5010,7 @@ mod tests {
                 resume.send(()).unwrap();
             }
             let raw = tokio::time::timeout(Duration::from_secs(3), worker).await.unwrap().unwrap();
+            assert!(Arc::ptr_eq(&slot, &raw.exec_slot));
             assert_eq!(slot.lock().unwrap().epoch, 2);
             let stale = ConnCancelGuard::armed_with(slot.clone(), ExecInterruptHandle::Raw(raw.interrupt_handle()),
                 1, Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));

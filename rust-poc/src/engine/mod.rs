@@ -93,6 +93,7 @@ impl RawInterruptHandle {
 
 /// RAII wrapper for a raw `libduckdb_sys::duckdb_connection` with safe interrupt coordination.
 pub struct RawConn {
+    exec_slot: Arc<std::sync::Mutex<pool::ExecSlot>>,
     allowed_directories: Arc<[String]>,
     managed_views: crate::catalog::ManagedViews,
     ptr: libduckdb_sys::duckdb_connection,
@@ -105,6 +106,7 @@ impl RawConn {
     fn from_ptr(ptr: libduckdb_sys::duckdb_connection) -> Self {
         Self {
             ptr,
+            exec_slot: Default::default(),
             allowed_directories: Default::default(),
             managed_views: Default::default(),
             interrupt_cell: Arc::new(std::sync::Mutex::new(Some(ptr as usize))),

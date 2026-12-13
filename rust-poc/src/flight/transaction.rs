@@ -181,10 +181,11 @@ impl TransactionManager {
         let readonly_txn = engine.config.readonly
             || (engine.config.has_admin_password && owner_role != "admin");
 
+        let (mut opening, ctx) = crate::engine::executor::ConnCancelGuard::new_pending();
         let (txn_conn, slot_guard) =
             tokio::task::spawn_blocking(move || -> Result<(TxnConn, Arc<TxnSlotGuard>), String> {
                 let slot_guard = slot_guard;
-                let raw = engine.open_raw_connection()?;
+                let (raw, active) = ctx.open_guarded(&engine).map_err(|e| e.to_string())?;
                 let conn = if readonly_txn {
                     // P0-01: Kernel-enforced READ ONLY transaction backed by RawConn for single-handle
                     // zero-TOCTOU prepare + verify + streaming execution!
@@ -205,12 +206,14 @@ impl TransactionManager {
                         .map_err(|e| format!("Failed to capture transaction ID: {e}"))?;
                     TxnConn::new_readwrite(raw, initial_txid)
                 };
+                drop(active);
                 Ok((conn, slot_guard))
             })
             .await
             .map_err(|e| Status::internal(format!("Begin transaction join error: {e}")))?
             .map_err(Status::internal)?;
 
+        opening.disarm();
         tracing::info!(
             txn_id = %hex_encode(&txn_id),
             sub = owner_sub,

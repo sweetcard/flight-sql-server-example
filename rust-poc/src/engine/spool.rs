@@ -99,6 +99,16 @@ impl MemoryReservation {
             other.bytes = 0;
         }
     }
+
+    /// Atomically shrink this reservation down to `target_bytes`, releasing the difference
+    /// immediately back to the shared `MemoryBudget` with zero double-charge window (FA-P1-04).
+    pub fn shrink_to(&mut self, target_bytes: usize) {
+        if target_bytes < self.bytes {
+            let release = self.bytes - target_bytes;
+            self.budget.used.fetch_sub(release, Ordering::AcqRel);
+            self.bytes = target_bytes;
+        }
+    }
 }
 
 /// Shared immutable Arrow batch bundle coupled tightly to its `MemoryReservation` (FA-P1-04).

@@ -168,6 +168,9 @@ pub struct PreparedSchemaResult {
     pub parameter_schema: Arc<Schema>,
     /// Present only if an unpreparable read-only query (e.g. PIVOT) was spooled during prepare.
     pub spooled_key: Option<Vec<u8>>,
+    /// Resident `MemoryReservation` carried forward from pre-export schema admission until the
+    /// caller finishes serializing or storing the schema (FA-P1-04).
+    pub _schema_reservation: MemoryReservation,
 }
 
 /// Drop guard inside `spawn_blocking` that clears `in_duckdb = false` as soon as DuckDB exits.
@@ -935,6 +938,7 @@ impl Executor {
                 let worker_slot = slot.clone();
                 let worker_cancelled = cancelled.clone();
                 let worker_timed_out = timed_out.clone();
+                let budget_tx = self.engine.memory_budget.clone();
                 let introspect_res = await_with_deadline(
                     prepare_deadline,
                     tokio::task::spawn_blocking(move || -> Result<crate::engine::schema::IntrospectedSchema, Result<String, Status>> {
@@ -952,7 +956,7 @@ impl Executor {
                             let _ = done_tx.send(());
                             return Err(Err(st));
                         }
-                        let out = introspect_prepared_schemas(&guard.raw, &sql_owned, &cls_clone, false)
+                        let out = introspect_prepared_schemas(&guard.raw, &sql_owned, &cls_clone, false, &budget_tx)
                             .map_err(Ok);
                         let _ = done_tx.send(());
                         out
@@ -977,12 +981,16 @@ impl Executor {
                             dataset_schema: info.dataset_schema,
                             parameter_schema: info.parameter_schema,
                             spooled_key: None,
+                            _schema_reservation: info.schema_reservation,
                         });
                     }
                     Err(Err(status)) => return Err(status),
                     Err(Ok(err_msg)) => {
                         if let Some(msg) = err_msg.strip_prefix("PERMISSION_DENIED:") {
                             return Err(Status::permission_denied(sanitize_error_message(msg.trim())));
+                        }
+                        if let Some(msg) = err_msg.strip_prefix("RESOURCE_EXHAUSTED:") {
+                            return Err(Status::resource_exhausted(sanitize_error_message(msg.trim())));
                         }
                         if let Some(msg) = err_msg.strip_prefix("INVALID_ARGUMENT:") {
                             return Err(Status::invalid_argument(sanitize_error_message(msg.trim())));
@@ -1057,7 +1065,7 @@ impl Executor {
                     }
                     let raw = engine.open_raw_connection().map_err(Ok)?;
                     let _active = cancel_ctx.bind_raw(&raw).map_err(Err)?;
-                    let out = introspect_prepared_schemas(&raw, &sql_owned, &cls_clone, false)
+                    let out = introspect_prepared_schemas(&raw, &sql_owned, &cls_clone, false, &engine.memory_budget)
                         .map_err(Ok);
                     let _ = done_tx.send(());
                     out
@@ -1082,6 +1090,7 @@ impl Executor {
                         dataset_schema: info.dataset_schema,
                         parameter_schema: info.parameter_schema,
                         spooled_key: None,
+                        _schema_reservation: info.schema_reservation,
                     });
                 }
                 Err(Err(status)) => return Err(status),
@@ -1247,7 +1256,7 @@ impl Executor {
                                         Some(&audit.binder_prepare_starts),
                                         &budget_tx,
                                     )?;
-                                    verified.introspect_schemas()
+                                    verified.introspect_schemas(&budget_tx)
                                 })()
                                 .map_err(Ok);
                                 let _ = done_tx.send(());
@@ -1301,7 +1310,7 @@ impl Executor {
                                         Some(&audit.binder_prepare_starts),
                                         &engine.memory_budget,
                                     )?;
-                                    verified.introspect_schemas()
+                                    verified.introspect_schemas(&engine.memory_budget)
                                 })()
                                 .map_err(Ok);
                                 let _ = done_tx.send(());
@@ -1331,6 +1340,7 @@ impl Executor {
                         dataset_schema: info.dataset_schema,
                         parameter_schema: info.parameter_schema,
                         spooled_key: None,
+                        _schema_reservation: info.schema_reservation,
                     });
                 }
                 Err(Err(status)) => return Err(status),
@@ -1404,6 +1414,7 @@ impl Executor {
             dataset_schema: schema,
             parameter_schema: Arc::new(Schema::empty()),
             spooled_key: Some(key),
+            _schema_reservation: MemoryReservation::empty(self.engine.memory_budget.clone()),
         })
     }
 
@@ -1783,7 +1794,7 @@ impl Executor {
                     check_worker_abort(&worker_cancelled, &worker_timed_out, deadline)?;
 
                     let mut stream = verified
-                        .bind_and_execute_streaming_checked(row_params, || {
+                        .bind_and_execute_streaming_checked(row_params, Some(&memory_budget), || {
                             check_worker_abort(&worker_cancelled, &worker_timed_out, deadline)
                                 .map_err(|st| {
                                     if st.code() == tonic::Code::DeadlineExceeded {
@@ -2211,7 +2222,7 @@ impl Executor {
                                 // Native single-statement & txn-control pre-check already ran fail-closed
                                 // before acquiring this connection (FA-P1-01 / FA-P1-07).
                                 audit.stream_exec_starts.fetch_add(1, Ordering::AcqRel);
-                                let mut stream = execute_raw_query_streaming(&t.raw, &sql_owned)
+                                let mut stream = execute_raw_query_streaming(&t.raw, &sql_owned, Some(&memory_budget))
                                     .map_err(|e| {
                                         if worker_timed_out.load(Ordering::Acquire)
                                             && (e.contains("INTERRUPT") || e.contains("Interrupted"))
@@ -2267,7 +2278,7 @@ impl Executor {
                             let mut run_row = |row: &[duckdb::types::Value]| -> Result<bool, Status> {
                                 check_worker_abort(&worker_cancelled, &worker_timed_out, deadline)?;
                                 let mut stream = raw_stmt
-                                    .bind_and_execute_streaming_checked(row, || {
+                                    .bind_and_execute_streaming_checked(row, Some(&memory_budget), || {
                                         check_worker_abort(
                                             &worker_cancelled,
                                             &worker_timed_out,
@@ -2377,7 +2388,7 @@ impl Executor {
                         let mut run_row = |row: &[duckdb::types::Value]| -> Result<bool, Status> {
                             check_worker_abort(&worker_cancelled, &worker_timed_out, deadline)?;
                             let mut stream = raw_stmt
-                                .bind_and_execute_streaming_checked(row, || {
+                                .bind_and_execute_streaming_checked(row, Some(&memory_budget), || {
                                     check_worker_abort(
                                         &worker_cancelled,
                                         &worker_timed_out,
@@ -3341,6 +3352,9 @@ fn map_raw_duckdb_err(msg: String, deadline: Option<Instant>) -> Status {
     }
     if let Some(rest) = msg.strip_prefix("PERMISSION_DENIED:") {
         return Status::permission_denied(sanitize_error_message(rest.trim()));
+    }
+    if let Some(rest) = msg.strip_prefix("RESOURCE_EXHAUSTED:") {
+        return Status::resource_exhausted(sanitize_error_message(rest.trim()));
     }
     if let Some(rest) = msg.strip_prefix("INVALID_ARGUMENT:") {
         return Status::invalid_argument(sanitize_error_message(rest.trim()));

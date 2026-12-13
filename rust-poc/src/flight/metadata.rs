@@ -378,7 +378,7 @@ pub async fn do_get_tables(
                     let list_stmt = RawPreparedStmt::prepare(&raw, &sql)
                         .map_err(|e| Status::internal(sanitize_error_message(&e)))?;
                     let mut list_stream = list_stmt
-                        .bind_and_execute_streaming_checked(&params, || {
+                        .bind_and_execute_streaming_checked(&params, Some(&memory_budget), || {
                             cancel_ctx.check_abort(deadline).map_err(|st| {
                                 if st.code() == tonic::Code::DeadlineExceeded {
                                     "INTERRUPT_DEADLINE_EXCEEDED".to_string()
@@ -468,14 +468,14 @@ pub async fn do_get_tables(
 
                         for (cat, sch, tbl, ttype) in table_rows {
                             cancel_ctx.check_abort(deadline)?;
-                            let tbl_schema = match introspect_table_schema_cached(
+                            let (raw_tbl_schema, _raw_schema_res) = match introspect_table_schema_cached(
                                 &raw,
                                 &snapshot_cache,
                                 if cat.is_empty() { None } else { Some(cat.as_str()) },
                                 if sch.is_empty() { None } else { Some(sch.as_str()) },
                                 &tbl,
                             ) {
-                                Ok(s) => Arc::new(hydrate_schema_for_flight(s.as_ref())),
+                                Ok((s, res)) => (s, res),
                                 Err(e) => {
                                     if e.contains("RESOURCE_EXHAUSTED") {
                                         return Err(Status::resource_exhausted(
@@ -503,11 +503,23 @@ pub async fn do_get_tables(
                                         error = %sanitize_error_message(&e),
                                         "Table schema introspection failed during GetTables(include_schema=true); returning empty schema"
                                     );
-                                    Arc::new(empty_schema.clone())
+                                    (
+                                        Arc::new(empty_schema.clone()),
+                                        MemoryReservation::empty(memory_budget.clone()),
+                                    )
                                 }
                             };
-                            let schema_bytes = validate_schema_nesting_and_bytes(tbl_schema.as_ref())
-                                .map_err(Status::invalid_argument)?;
+                            let schema_bytes =
+                                validate_schema_nesting_and_bytes(raw_tbl_schema.as_ref())
+                                    .map_err(Status::invalid_argument)?;
+                            // Budget hydrated schema clone before running `hydrate_schema_for_flight`
+                            let _hydrated_res = memory_budget
+                                .try_reserve(schema_bytes)
+                                .map_err(Status::resource_exhausted)?;
+                            let tbl_schema = Arc::new(hydrate_schema_for_flight(raw_tbl_schema.as_ref()));
+                            drop(raw_tbl_schema);
+                            drop(_raw_schema_res);
+
                             let append_bytes = cat
                                 .len()
                                 .saturating_add(sch.len())
@@ -534,6 +546,8 @@ pub async fn do_get_tables(
                                     Status::internal(format!("GetTablesBuilder append: {e}"))
                                 })?;
                             drop(_schema_enc_res);
+                            drop(tbl_schema);
+                            drop(_hydrated_res);
                         }
                     } else {
                         for (cat, sch, tbl, ttype) in table_rows {
@@ -556,9 +570,14 @@ pub async fn do_get_tables(
                     }
 
                     let out_schema = builder.schema();
+                    // Reserve transient builder finish copy scratch around `GetTablesBuilder::build`
+                    let _build_scratch = memory_budget
+                        .try_reserve(out_res.bytes())
+                        .map_err(Status::resource_exhausted)?;
                     let batch = builder
                         .build()
                         .map_err(|e| Status::internal(format!("GetTablesBuilder build: {e}")))?;
+                    drop(_build_scratch);
                     let actual_bytes = batch.get_array_memory_size().max(64);
                     if actual_bytes > out_res.bytes() {
                         out_res

@@ -5107,20 +5107,16 @@ mod tests {
             assert_eq!(ok_4m.used_bytes(), 0, "{mode}: wide schema must refund to 0 on EOF");
             assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
         }
-        // FlightInfo transient reservation check on real DuckDB 2.0.1 SQL with 80 x 8,192 B names
+        // FlightInfo pre-export admission check on real DuckDB 2.0.1 SQL with 80 x 8,192 B names:
+        // 1. Under 1 MiB budget: MUST reject BEFORE calling `duckdb_to_arrow_schema`
+        //    (`arrow_schema_export_call_count()` delta == 0!) and refund to 0!
+        // 2. Under 4 MiB budget: MUST succeed (export count delta == 1), preserve all 80 exact
+        //    8,192+ B field names, and refund budget to 0!
         {
+            use crate::engine::schema::arrow_schema_export_call_count;
             use crate::engine::{Engine, EngineConfig};
             use crate::middleware::query_gate::QueryGate;
 
-            let mut cfg = EngineConfig::default();
-            cfg.max_exec_memory_bytes = 1024 * 1024;
-            let engine = Arc::new(Engine::open(cfg).unwrap());
-            let ms = MetricsState::new();
-            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
-            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
-            let txns = TransactionManager::new(60, ms.metrics.clone());
-            let write_execs = WriteExecRegistry::new();
-            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
             let cols_sql: String = (0..80)
                 .map(|i| format!("1 AS c{i}"))
                 .collect::<Vec<_>>()
@@ -5129,30 +5125,87 @@ mod tests {
                 "SELECT COLUMNS(*) AS \"{}\\0\" FROM (SELECT {cols_sql}) t",
                 wide_prefix
             );
-            let mut req = Request::new(FlightDescriptor::default());
-            req.extensions_mut().insert(AuthResult {
+
+            // 1 MiB tight budget -> rejected during column loop BEFORE duckdb_to_arrow_schema!
+            let mut cfg_1m = EngineConfig::default();
+            cfg_1m.max_exec_memory_bytes = 1024 * 1024;
+            let engine_1m = Arc::new(Engine::open(cfg_1m).unwrap());
+            let ms_1m = MetricsState::new();
+            let gate_1m = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor_1m = Executor::new(engine_1m.clone(), gate_1m, ms_1m.metrics.clone(), None, None);
+            let txns_1m = TransactionManager::new(60, ms_1m.metrics.clone());
+            let write_execs_1m = WriteExecRegistry::new();
+            let signer_1m = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let mut req_1m = Request::new(FlightDescriptor::default());
+            req_1m.extensions_mut().insert(AuthResult {
                 username: "admin".into(),
                 role: "admin".into(),
             });
+            let exports_before = arrow_schema_export_call_count();
             let err = get_flight_info_statement(
-                &executor,
-                &txns,
-                &write_execs,
-                &signer,
+                &executor_1m,
+                &txns_1m,
+                &write_execs_1m,
+                &signer_1m,
                 CommandStatementQuery {
-                    query: wide_sql,
+                    query: wide_sql.clone(),
                     transaction_id: None,
                 },
-                req,
+                req_1m,
             )
             .await
             .unwrap_err();
+            let exports_after = arrow_schema_export_call_count();
             assert_eq!(
                 err.code(),
                 tonic::Code::ResourceExhausted,
                 "GetFlightInfoStatement must reject 80x8KiB Schema under 1 MiB budget: {err}"
             );
-            assert_eq!(engine.memory_budget.used_bytes(), 0);
+            assert_eq!(
+                exports_after, exports_before,
+                "FA-P1-04 VIOLATED: duckdb_to_arrow_schema was invoked ({exports_before} -> {exports_after}) before pre-export admission rejected 80x8KiB Schema!"
+            );
+            assert_eq!(engine_1m.memory_budget.used_bytes(), 0);
+
+            // 4 MiB generous budget -> succeeds, preserves all 80 names, refunds to 0!
+            let mut cfg_4m = EngineConfig::default();
+            cfg_4m.max_exec_memory_bytes = 4 * 1024 * 1024;
+            let engine_4m = Arc::new(Engine::open(cfg_4m).unwrap());
+            let ms_4m = MetricsState::new();
+            let gate_4m = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor_4m = Executor::new(engine_4m.clone(), gate_4m, ms_4m.metrics.clone(), None, None);
+            let txns_4m = TransactionManager::new(60, ms_4m.metrics.clone());
+            let write_execs_4m = WriteExecRegistry::new();
+            let signer_4m = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let mut req_4m = Request::new(FlightDescriptor::default());
+            req_4m.extensions_mut().insert(AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            });
+            let exports_4m_before = arrow_schema_export_call_count();
+            let fi_4m = get_flight_info_statement(
+                &executor_4m,
+                &txns_4m,
+                &write_execs_4m,
+                &signer_4m,
+                CommandStatementQuery {
+                    query: wide_sql,
+                    transaction_id: None,
+                },
+                req_4m,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert!(
+                arrow_schema_export_call_count() > exports_4m_before,
+                "Expected duckdb_to_arrow_schema to run under 4 MiB budget"
+            );
+            let fi_schema = fi_4m.try_decode_schema().unwrap();
+            assert_eq!(fi_schema.fields().len(), 80);
+            assert_eq!(fi_schema.field(0).name(), &format!("{wide_prefix}c0"));
+            assert_eq!(fi_schema.field(79).name(), &format!("{wide_prefix}c79"));
+            assert_eq!(engine_4m.memory_budget.used_bytes(), 0);
         }
 
         // 8c. Codex R8 Section 2.3a: Double-nested `Dictionary<UInt8, Dictionary<UInt8, List<Int32>>>`
@@ -5583,5 +5636,265 @@ mod tests {
             estimate_ipc_slice_budget(&dict_ree_batch).is_err(),
             "Dictionary<RunEndEncoded> must fail closed before cast"
         );
+
+        // 8g. Codex R9 Section 2.3 Counterexample B:
+        //     `Dictionary<UInt8, Dictionary<UInt8, Struct<v: List<Int32>>>>`:
+        //     Physical Struct has 1,000 rows (row 0 = `[]`, row 1 = `[0..100_000)`, rows 2..1000 = `[]`),
+        //     inner dict keys `[0, 1]`, outer dict keys `[0; 64]`. After casting inner dict to a 2-row
+        //     Struct, outer `take_list` sees 2 rows -> preallocates `(100_000 / 2) * 64 * 4 = 12,800,000 B`!
+        //     MUST reject under 8 MiB BEFORE hydration on BOTH stream & vec, and decode 64 empty lists under 32 MiB!
+        use arrow::array::StructArray;
+        let b_item_field = Arc::new(Field::new("item", DataType::Int32, false));
+        let mut b_offsets = Vec::with_capacity(1001);
+        b_offsets.push(0i32);
+        b_offsets.push(0i32);
+        b_offsets.extend(std::iter::repeat_n(100_000i32, 999));
+        let b_list = ListArray::try_new(
+            b_item_field.clone(),
+            OffsetBuffer::new(b_offsets.into()),
+            Arc::new(Int32Array::from((0..100_000i32).collect::<Vec<_>>())),
+            None::<NullBuffer>,
+        )
+        .unwrap();
+        let b_struct_fields = arrow_schema::Fields::from(vec![Field::new(
+            "v",
+            DataType::List(b_item_field.clone()),
+            false,
+        )]);
+        let b_struct = StructArray::try_new(
+            b_struct_fields.clone(),
+            vec![Arc::new(b_list) as arrow::array::ArrayRef],
+            None,
+        )
+        .unwrap();
+        let b_inner_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0u8, 1u8]),
+            Arc::new(b_struct),
+        )
+        .unwrap();
+        let b_outer_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0u8; 64]),
+            Arc::new(b_inner_dict),
+        )
+        .unwrap();
+        let b_schema = Arc::new(Schema::new(vec![Field::new(
+            "dds",
+            DataType::Dictionary(
+                Box::new(DataType::UInt8),
+                Box::new(DataType::Dictionary(
+                    Box::new(DataType::UInt8),
+                    Box::new(DataType::Struct(b_struct_fields)),
+                )),
+            ),
+            false,
+        )]));
+        let b_batch = RecordBatch::try_new(b_schema.clone(), vec![Arc::new(b_outer_dict)]).unwrap();
+        let raw_b = b_batch.get_array_memory_size();
+        let est_b = estimate_ipc_slice_budget(&b_batch).unwrap();
+        assert!(
+            est_b.take_scratch_bytes >= 12_800_000,
+            "FA-P1-04 VIOLATED (R9 B): nested Dictionary<Dictionary<Struct<List>>> avg prealloc missing ({est_b:?})"
+        );
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = cap_8m.try_reserve(raw_b.max(64)).unwrap();
+            let mut out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    b_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((b_batch.clone(), in_res))])),
+                    cap_8m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    b_schema.clone(),
+                    vec![b_batch.clone()],
+                    in_res,
+                    cap_8m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let mut saw_re = false;
+            let mut data_frames = 0usize;
+            while let Some(item) = out.next().await {
+                match item {
+                    Ok(fd) if !fd.data_body.is_empty() => data_frames += 1,
+                    Ok(_) => {}
+                    Err(st) => {
+                        assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{mode}: {st}");
+                        saw_re = true;
+                    }
+                }
+            }
+            drop(out);
+            assert!(
+                saw_re && data_frames == 0,
+                "{mode}: R9 Counterexample B must reject under 8 MiB before hydration"
+            );
+            assert_eq!(cap_8m.used_bytes(), 0);
+            assert!(ms.encode().contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"));
+            assert!(!ms.encode().contains("method=\"DoGet\",status=\"OK\""));
+        }
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = ok_32m.try_reserve(raw_b.max(64)).unwrap();
+            let out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    b_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((b_batch.clone(), in_res))])),
+                    ok_32m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    b_schema.clone(),
+                    vec![b_batch.clone()],
+                    in_res,
+                    ok_32m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                out.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap();
+            let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(total_rows, 64);
+            for b in &batches {
+                let sa = b.column(0).as_any().downcast_ref::<StructArray>().unwrap();
+                let la = sa.column(0).as_any().downcast_ref::<ListArray>().unwrap();
+                for i in 0..la.len() {
+                    assert_eq!(la.value(i).len(), 0);
+                }
+            }
+            assert_eq!(ok_32m.used_bytes(), 0);
+            assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
+        }
+
+        // 8h. Codex R9 Section 2.3 Counterexample C:
+        //     1-row `List<Dictionary<UInt8, Struct<v: Utf8>>>`, 256 valid keys all `0`, single
+        //     Struct row is NULL while child `v` is non-null 8,192-byte string: `take_struct`
+        //     copies 256 * 8,192 = 2,097,152 B into child `v` before applying Struct null bitmap!
+        //     MUST reject under 1 MiB BEFORE hydration on BOTH stream & vec, and decode 1 List of
+        //     256 NULL Structs under 8 MiB!
+        let c_str_8k = "S".repeat(8192);
+        let c_child_v = Arc::new(StringArray::from(vec![c_str_8k.as_str()]));
+        let c_struct_fields = arrow_schema::Fields::from(vec![Field::new("v", DataType::Utf8, false)]);
+        let c_null_struct = StructArray::try_new(
+            c_struct_fields.clone(),
+            vec![c_child_v],
+            Some(NullBuffer::from(vec![false])),
+        )
+        .unwrap();
+        let c_dict = DictionaryArray::<UInt8Type>::try_new(
+            UInt8Array::from(vec![0u8; 256]),
+            Arc::new(c_null_struct),
+        )
+        .unwrap();
+        let c_list_item = Arc::new(Field::new(
+            "item",
+            DataType::Dictionary(
+                Box::new(DataType::UInt8),
+                Box::new(DataType::Struct(c_struct_fields)),
+            ),
+            true,
+        ));
+        let c_list = ListArray::try_new(
+            c_list_item.clone(),
+            OffsetBuffer::new(vec![0i32, 256i32].into()),
+            Arc::new(c_dict),
+            None::<NullBuffer>,
+        )
+        .unwrap();
+        let c_schema = Arc::new(Schema::new(vec![Field::new(
+            "ld_null_struct",
+            DataType::List(c_list_item),
+            true,
+        )]));
+        let c_batch = RecordBatch::try_new(c_schema.clone(), vec![Arc::new(c_list)]).unwrap();
+        let raw_c = c_batch.get_array_memory_size();
+        let est_c = estimate_ipc_slice_budget(&c_batch).unwrap();
+        assert!(
+            est_c.hydrated_bytes >= 256 * 8192 && est_c.ipc_peak_bytes > 1024 * 1024,
+            "FA-P1-04 VIOLATED (R9 C): NULL Struct non-null child materialization missing ({est_c:?})"
+        );
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = tight_1m.try_reserve(raw_c.max(64)).unwrap();
+            let mut out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    c_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((c_batch.clone(), in_res))])),
+                    tight_1m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    c_schema.clone(),
+                    vec![c_batch.clone()],
+                    in_res,
+                    tight_1m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let mut saw_re = false;
+            let mut data_frames = 0usize;
+            while let Some(item) = out.next().await {
+                match item {
+                    Ok(fd) if !fd.data_body.is_empty() => data_frames += 1,
+                    Ok(_) => {}
+                    Err(st) => {
+                        assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{mode}: {st}");
+                        saw_re = true;
+                    }
+                }
+            }
+            drop(out);
+            assert!(
+                saw_re && data_frames == 0,
+                "{mode}: R9 Counterexample C must reject under 1 MiB before hydration"
+            );
+            assert_eq!(tight_1m.used_bytes(), 0);
+            assert!(ms.encode().contains("error_type=\"RESOURCE_EXHAUSTED\"} 1"));
+            assert!(!ms.encode().contains("method=\"DoGet\",status=\"OK\""));
+        }
+        for mode in ["stream", "vec"] {
+            let ms = MetricsState::new();
+            let in_res = ok_8m.try_reserve(raw_c.max(64)).unwrap();
+            let out = if mode == "stream" {
+                encode_reserved_result_stream(
+                    c_schema.clone(),
+                    Box::pin(stream::iter(vec![Ok((c_batch.clone(), in_res))])),
+                    ok_8m.clone(),
+                    ms.metrics.clone(),
+                )
+            } else {
+                encode_vec_batches_reserved(
+                    c_schema.clone(),
+                    vec![c_batch.clone()],
+                    in_res,
+                    ok_8m.clone(),
+                    ms.metrics.clone(),
+                )
+            };
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                out.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap();
+            assert_eq!(batches.len(), 1);
+            let out_list = batches[0].column(0).as_any().downcast_ref::<ListArray>().unwrap();
+            let inner = out_list.value(0);
+            let sa = inner.as_any().downcast_ref::<StructArray>().unwrap();
+            assert_eq!(sa.len(), 256);
+            for i in 0..256 {
+                assert!(sa.is_null(i));
+            }
+            assert_eq!(ok_8m.used_bytes(), 0);
+            assert!(ms.encode().contains("method=\"DoGet\",status=\"OK\"} 1"));
+        }
     }
 }

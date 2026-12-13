@@ -2956,15 +2956,403 @@ impl DuckDbSetValueNode {
     }
 }
 
+#[inline]
+fn duckdb_hash_vector_bytes(count: usize) -> Result<usize, String> {
+    count
+        .checked_mul(8)
+        .and_then(|v| v.checked_add(duckdb_validity_mask_bytes(count)))
+        .and_then(|v| v.checked_add(DUCKDB_VECTOR_BUFFER_OVERHEAD_BYTES))
+        .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB hash vector size overflow".to_string())
+}
+
+#[inline]
+fn duckdb_scalar_key_hash_peak(plan: &ColumnExportPlan) -> Result<usize, String> {
+    let slot_bytes = match plan {
+        ColumnExportPlan::Null | ColumnExportPlan::Bool { .. } => 1,
+        ColumnExportPlan::FixedWidth { elem_bytes } => *elem_bytes,
+        ColumnExportPlan::UuidString { .. } => 16,
+        ColumnExportPlan::Enum { index_bytes, .. } => *index_bytes,
+        _ => return Err("Non-scalar plan passed to duckdb_scalar_key_hash_peak".to_string()),
+    };
+    let input_vec = slot_bytes
+        .checked_add(duckdb_validity_mask_bytes(1))
+        .and_then(|v| v.checked_add(DUCKDB_VECTOR_BUFFER_OVERHEAD_BYTES))
+        .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB scalar key hash vector overflow".to_string())?;
+    let result_vec = duckdb_hash_vector_bytes(1)?;
+    input_vec
+        .checked_add(result_vec)
+        .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB scalar key hash peak overflow".to_string())
+}
+
+#[derive(Clone, Copy)]
+struct VectorHashExtra {
+    /// Peak transient extra bytes allocated inside `VectorOperations::Hash` / `CombineHash`
+    /// beyond the caller's already-live `input` and initial `hashes` buffer.
+    peak: usize,
+    /// True iff `hashes` may leave this call as `CONSTANT_VECTOR`.
+    out_may_const: bool,
+    /// True iff `FlattenHashesForCombine` replaced the caller's `hashes` buffer with a fresh
+    /// `max(std_vec_size, count)` flat `HASH` buffer.
+    flattened_hashes: bool,
+}
+
+fn estimate_struct_children_hash_extra<'a>(
+    children: impl IntoIterator<Item = &'a DuckDbSetValueNode>,
+    count: usize,
+    hashes_cap: usize,
+    is_constant: bool,
+    first_hash: bool,
+    hashes_may_be_constant: bool,
+    std_vec_size: usize,
+) -> Result<VectorHashExtra, String> {
+    let initial_hashes_bytes = duckdb_hash_vector_bytes(hashes_cap)?;
+    let mut peak = 0usize;
+    let mut cur_may_const = hashes_may_be_constant;
+    let mut cur_hashes_cap = hashes_cap;
+    let mut cur_grown = 0usize;
+    let mut any_flattened = false;
+    let mut seen_any = false;
+
+    for (idx, c) in children.into_iter().enumerate() {
+        seen_any = true;
+        let child_first = first_hash && idx == 0;
+        let child_may_const_in = if child_first { false } else { cur_may_const };
+        let res = estimate_vector_hash_extra_bytes(
+            c,
+            count,
+            cur_hashes_cap,
+            is_constant,
+            child_first,
+            child_may_const_in,
+            std_vec_size,
+        )?;
+        let step_peak = cur_grown.checked_add(res.peak).ok_or_else(|| {
+            "RESOURCE_EXHAUSTED: DuckDB StructLoopHash peak overflow".to_string()
+        })?;
+        peak = peak.max(step_peak);
+        if res.flattened_hashes {
+            let new_cap = cur_hashes_cap.max(std_vec_size.max(count));
+            let new_bytes = duckdb_hash_vector_bytes(new_cap)?;
+            cur_grown = cur_grown.max(new_bytes.saturating_sub(initial_hashes_bytes));
+            cur_hashes_cap = new_cap;
+            any_flattened = true;
+        }
+        cur_may_const = res.out_may_const;
+    }
+
+    if !seen_any {
+        // `StructLoopHash` (`vector_hash.cpp:107-114`): empty struct sets `hashes` to
+        // `CONSTANT_VECTOR` on `FIRST_HASH`, otherwise leaves it unchanged.
+        return Ok(VectorHashExtra {
+            peak: 0,
+            out_may_const: if first_hash { true } else { hashes_may_be_constant },
+            flattened_hashes: false,
+        });
+    }
+
+    Ok(VectorHashExtra {
+        peak,
+        out_may_const: cur_may_const,
+        flattened_hashes: any_flattened,
+    })
+}
+
+/// Recursive peak extra bytes allocated inside `VectorOperations::Hash(input, hashes, count)` /
+/// `CombineHash` (`vector_hash.cpp:100-310`) beyond the caller's live `input` and initial `hashes`
+/// buffer of capacity `hashes_cap` (closes FA-P1-04 R17 §2.1 for arbitrarily nested keys!).
+fn estimate_vector_hash_extra_bytes(
+    node: &DuckDbSetValueNode,
+    count: usize,
+    hashes_cap: usize,
+    is_constant: bool,
+    first_hash: bool,
+    hashes_may_be_constant: bool,
+    std_vec_size: usize,
+) -> Result<VectorHashExtra, String> {
+    let initial_hashes_bytes = duckdb_hash_vector_bytes(hashes_cap)?;
+    let flatten_caller_hashes = |may_const: bool| -> Result<(usize, usize, bool), String> {
+        if !may_const {
+            return Ok((0, 0, false));
+        }
+        // `FlattenHashesForCombine` (`vector_hash.cpp:138`) -> `StandardVectorBuffer::Flatten`
+        // allocates a fresh `max(STANDARD_VECTOR_SIZE, count)` flat `HASH` buffer while the old
+        // `hashes` buffer is still alive!
+        let new_cap = std_vec_size.max(count);
+        let new_bytes = duckdb_hash_vector_bytes(new_cap)?;
+        let grown = new_bytes.saturating_sub(initial_hashes_bytes);
+        Ok((new_bytes, grown, true))
+    };
+
+    match &node.kind {
+        SetValueNodeKind::Leaf { .. } => {
+            let out_may_const = if is_constant {
+                if first_hash {
+                    true
+                } else {
+                    hashes_may_be_constant
+                }
+            } else {
+                false
+            };
+            Ok(VectorHashExtra {
+                peak: 0,
+                out_may_const,
+                flattened_hashes: false,
+            })
+        }
+        SetValueNodeKind::List { child_size, child } => {
+            let (flatten_transient, flatten_grown, flattened_hashes) =
+                flatten_caller_hashes(hashes_may_be_constant)?;
+            let child_count = *child_size;
+            let child_hashes_bytes = duckdb_hash_vector_bytes(child_count)?;
+            let mut inner_peak = child_hashes_bytes;
+            let mut post_flatten_child_hashes = child_hashes_bytes;
+            if child_count > 0 {
+                let child_res = estimate_vector_hash_extra_bytes(
+                    child,
+                    child_count,
+                    child_count,
+                    false,
+                    true,
+                    false,
+                    std_vec_size,
+                )?;
+                let with_child = child_hashes_bytes
+                    .checked_add(child_res.peak)
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB ListLoopHash child peak overflow".to_string()
+                    })?;
+                inner_peak = inner_peak.max(with_child);
+                if child_res.flattened_hashes {
+                    post_flatten_child_hashes =
+                        duckdb_hash_vector_bytes(std_vec_size.max(child_count))?;
+                }
+                if child_res.out_may_const {
+                    let flat_new = duckdb_hash_vector_bytes(std_vec_size.max(child_count))?;
+                    let with_flat = post_flatten_child_hashes
+                        .checked_add(flat_new)
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: DuckDB ListLoopHash flatten peak overflow"
+                                .to_string()
+                        })?;
+                    inner_peak = inner_peak.max(with_flat);
+                    post_flatten_child_hashes = flat_new;
+                }
+            }
+            // `SelectionVector unprocessed(count)` + `SelectionVector cursor(count)` (`2 * 4 * count`).
+            let sel_bytes = count.checked_mul(8).ok_or_else(|| {
+                "RESOURCE_EXHAUSTED: DuckDB ListLoopHash selection overflow".to_string()
+            })?;
+            let with_sel = post_flatten_child_hashes
+                .checked_add(sel_bytes)
+                .ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB ListLoopHash selection peak overflow".to_string()
+                })?;
+            let during_body = flatten_grown
+                .checked_add(inner_peak.max(with_sel))
+                .ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB ListLoopHash total peak overflow".to_string()
+                })?;
+            Ok(VectorHashExtra {
+                peak: flatten_transient.max(during_body),
+                out_may_const: false,
+                flattened_hashes,
+            })
+        }
+        SetValueNodeKind::Map {
+            child_size,
+            key,
+            value,
+            ..
+        } => {
+            // MAP physical layout is `LIST<STRUCT(key, value)>` (`ListLoopHash` -> `StructLoopHash`).
+            let (flatten_transient, flatten_grown, flattened_hashes) =
+                flatten_caller_hashes(hashes_may_be_constant)?;
+            let child_count = *child_size;
+            let child_hashes_bytes = duckdb_hash_vector_bytes(child_count)?;
+            let mut inner_peak = child_hashes_bytes;
+            let mut post_flatten_child_hashes = child_hashes_bytes;
+            if child_count > 0 {
+                let child_res = estimate_struct_children_hash_extra(
+                    [key.as_ref(), value.as_ref()],
+                    child_count,
+                    child_count,
+                    false,
+                    true,
+                    false,
+                    std_vec_size,
+                )?;
+                let with_child = child_hashes_bytes
+                    .checked_add(child_res.peak)
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB Map ListLoopHash child peak overflow"
+                            .to_string()
+                    })?;
+                inner_peak = inner_peak.max(with_child);
+                if child_res.flattened_hashes {
+                    post_flatten_child_hashes =
+                        duckdb_hash_vector_bytes(std_vec_size.max(child_count))?;
+                }
+                if child_res.out_may_const {
+                    let flat_new = duckdb_hash_vector_bytes(std_vec_size.max(child_count))?;
+                    let with_flat = post_flatten_child_hashes
+                        .checked_add(flat_new)
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: DuckDB Map ListLoopHash flatten peak overflow"
+                                .to_string()
+                        })?;
+                    inner_peak = inner_peak.max(with_flat);
+                    post_flatten_child_hashes = flat_new;
+                }
+            }
+            let sel_bytes = count.checked_mul(8).ok_or_else(|| {
+                "RESOURCE_EXHAUSTED: DuckDB Map ListLoopHash selection overflow".to_string()
+            })?;
+            let with_sel = post_flatten_child_hashes
+                .checked_add(sel_bytes)
+                .ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB Map ListLoopHash selection peak overflow".to_string()
+                })?;
+            let during_body = flatten_grown
+                .checked_add(inner_peak.max(with_sel))
+                .ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB Map ListLoopHash total peak overflow".to_string()
+                })?;
+            Ok(VectorHashExtra {
+                peak: flatten_transient.max(during_body),
+                out_may_const: false,
+                flattened_hashes,
+            })
+        }
+        SetValueNodeKind::FixedSizeList { array_size, child } => {
+            let (flatten_transient, flatten_grown, flattened_hashes) =
+                flatten_caller_hashes(hashes_may_be_constant)?;
+            let child_count = array_size
+                .checked_mul(if is_constant { 1 } else { count })
+                .ok_or_else(|| {
+                    "RESOURCE_EXHAUSTED: DuckDB ArrayLoopHash child count overflow".to_string()
+                })?;
+            let child_hashes_bytes = duckdb_hash_vector_bytes(child_count)?;
+            let mut inner_peak = child_hashes_bytes;
+            if child_count > 0 {
+                let child_res = estimate_vector_hash_extra_bytes(
+                    child,
+                    child_count,
+                    child_count,
+                    false,
+                    true,
+                    false,
+                    std_vec_size,
+                )?;
+                let with_child = child_hashes_bytes
+                    .checked_add(child_res.peak)
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB ArrayLoopHash child peak overflow".to_string()
+                    })?;
+                inner_peak = inner_peak.max(with_child);
+                if child_res.out_may_const {
+                    let cur_child_hashes = if child_res.flattened_hashes {
+                        duckdb_hash_vector_bytes(std_vec_size.max(child_count))?
+                    } else {
+                        child_hashes_bytes
+                    };
+                    let flat_new = duckdb_hash_vector_bytes(std_vec_size.max(child_count))?;
+                    let with_flat = cur_child_hashes.checked_add(flat_new).ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: DuckDB ArrayLoopHash flatten peak overflow".to_string()
+                    })?;
+                    inner_peak = inner_peak.max(with_flat);
+                }
+            }
+            let during_body = flatten_grown.checked_add(inner_peak).ok_or_else(|| {
+                "RESOURCE_EXHAUSTED: DuckDB ArrayLoopHash total peak overflow".to_string()
+            })?;
+            Ok(VectorHashExtra {
+                peak: flatten_transient.max(during_body),
+                out_may_const: false,
+                flattened_hashes,
+            })
+        }
+        SetValueNodeKind::Struct { children } => estimate_struct_children_hash_extra(
+            children.iter(),
+            count,
+            hashes_cap,
+            is_constant,
+            first_hash,
+            hashes_may_be_constant,
+            std_vec_size,
+        ),
+        SetValueNodeKind::Union { tag, members } => estimate_struct_children_hash_extra(
+            std::iter::once(tag.as_ref()).chain(members.iter()),
+            count,
+            hashes_cap,
+            is_constant,
+            first_hash,
+            hashes_may_be_constant,
+            std_vec_size,
+        ),
+    }
+}
+
+/// Exact transient peak for a single `MapKeyCheck` -> `Value::Hash()` call (`value.cpp:825-836`,
+/// `value.cpp:1713-1725`, `constant_vector.cpp:14-38`, `vector_hash.cpp:100-536`).
+/// `Vector input(*this, count_t(1))` allocates a capacity-1 buffer whose nested `LIST`/`MAP`
+/// children still allocate default `STANDARD_VECTOR_SIZE = 2,048` slots, populates `input` via
+/// `SetValue(0, value)` (expanding nested `LIST`/`MAP`/`StringHeap` arenas), and then executes
+/// `VectorOperations::Hash(input, result)` — all while the enclosing `Value::MAP` entries,
+/// `unique_keys`, and `UNION` `child_vectors` remain live (closes FA-P1-04 R17 §2.1!).
+fn estimate_single_map_key_hash_peak(
+    key_vec: libduckdb_sys::duckdb_vector,
+    key_plan: &ColumnExportPlan,
+    entry_idx: usize,
+    std_vec_size: usize,
+    budget: &Arc<MemoryBudget>,
+    live_base: usize,
+) -> Result<usize, String> {
+    if key_vec.is_null() {
+        return Err("Null DuckDB map key vector in Value::Hash admission".to_string());
+    }
+    let key_validity = unsafe { libduckdb_sys::duckdb_vector_get_validity(key_vec) };
+    if !all_valid_at(&[], key_validity, entry_idx) {
+        return Ok(0);
+    }
+    let result_vec_bytes = duckdb_hash_vector_bytes(1)?;
+    let mut key_tracker = SetValueTracker {
+        budget,
+        fixed_base: live_base,
+        std_vec_size,
+        live_total: 0,
+        peak_total: 0,
+        active_val_retained: 0,
+    };
+    let mut key_node = DuckDbSetValueNode::init(key_plan, 1, &mut key_tracker)?;
+    key_node.apply_value(key_vec, key_plan, entry_idx, &mut key_tracker)?;
+    let hash_res = estimate_vector_hash_extra_bytes(
+        &key_node,
+        1,
+        1,
+        true,
+        true,
+        false,
+        std_vec_size,
+    )?;
+    let during_hash_extra = result_vec_bytes
+        .checked_add(hash_res.peak)
+        .ok_or_else(|| "RESOURCE_EXHAUSTED: DuckDB MAP key Value::Hash peak overflow".to_string())?;
+    key_tracker.observe_transient(during_hash_extra)?;
+    Ok(key_tracker.peak_total)
+}
+
 /// Recursive retained + construction-peak estimator for a single row's `Vector::GetValue(row_idx)`
 /// inside `ArrowUnionData::Append` (`union_data.cpp:33`, `list_vector.cpp:249-265`,
 /// `array_vector.cpp:207-221`, `struct_vector.cpp:204-245`, `value.cpp:785-956`).
 /// Closes FA-P1-04 R13 §2.2, R14 §2.2 (all `members.len() + 1` UNION slots + `CopyMemberTypes`),
-/// and R14 §2.3 (`Value::MAP` dual layers + dual `value_set_t` + rebuilt `STRUCT` entries)!
+/// R14 §2.3 (`Value::MAP` dual layers + dual `value_set_t` + rebuilt `STRUCT` entries), and
+/// R17 §2.1 (`MapKeyCheck` -> `Value::Hash()` temporary `Vector` + nested hash buffers)!
 fn estimate_single_row_value_tree_bytes(
     vec: libduckdb_sys::duckdb_vector,
     plan: &ColumnExportPlan,
     row_idx: usize,
+    std_vec_size: usize,
     budget: &Arc<MemoryBudget>,
     base_bytes: usize,
 ) -> Result<ValueTreeEstimate, String> {
@@ -3046,8 +3434,14 @@ fn estimate_single_row_value_tree_bytes(
                     let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION nested list Value overflow".to_string()
                     })?;
-                    let elem =
-                        estimate_single_row_value_tree_bytes(child_vec, child, i, budget, cur_base)?;
+                    let elem = estimate_single_row_value_tree_bytes(
+                        child_vec,
+                        child,
+                        i,
+                        std_vec_size,
+                        budget,
+                        cur_base,
+                    )?;
                     let elem_ret_extra = elem.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
                     let elem_peak = retained
                         .checked_add(elem_ret_extra)
@@ -3138,7 +3532,14 @@ fn estimate_single_row_value_tree_bytes(
                             peak_extra: 0,
                         }
                     } else {
-                        estimate_single_row_value_tree_bytes(key_vec, key, i, budget, cur_base)?
+                        estimate_single_row_value_tree_bytes(
+                            key_vec,
+                            key,
+                            i,
+                            std_vec_size,
+                            budget,
+                            cur_base,
+                        )?
                     };
                     let k_ret_extra = k_est.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
                     let v_base = cur_base.checked_add(k_ret_extra).ok_or_else(|| {
@@ -3150,7 +3551,14 @@ fn estimate_single_row_value_tree_bytes(
                             peak_extra: 0,
                         }
                     } else {
-                        estimate_single_row_value_tree_bytes(val_vec, value, i, budget, v_base)?
+                        estimate_single_row_value_tree_bytes(
+                            val_vec,
+                            value,
+                            i,
+                            std_vec_size,
+                            budget,
+                            v_base,
+                        )?
                     };
                     let v_ret_extra = v_est.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
                     let kv_child_peak = retained
@@ -3170,6 +3578,46 @@ fn estimate_single_row_value_tree_bytes(
                     max_peak = max_peak.max(kv_child_peak).max(with_map_build);
                     check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
                 }
+            }
+            // FA-P1-04 (R17 §2.1): after all `len` entries are materialized in `values`, BOTH
+            // outer `Value::MAP` (`value.cpp:849`) and inner `Value::MAP` (`value.cpp:878`) call
+            // `MapKeyCheck(unique_keys, key)` -> `Value::Hash()` (`value.cpp:1717-1719`) for each
+            // non-NULL key WHILE the full `retained + map_build_extra` stays live! Take the MAX
+            // single-key hash peak across keys (temporary `Vector input`/`result` drop on return).
+            if len > 0 {
+                let max_key_hash_peak = if is_scalar_value_leaf(key) {
+                    duckdb_scalar_key_hash_peak(key)?
+                } else {
+                    let key_vec =
+                        unsafe { libduckdb_sys::duckdb_struct_vector_get_child(struct_child, 0) };
+                    let hash_live_base = base_bytes
+                        .checked_add(retained)
+                        .and_then(|v| v.checked_add(map_build_extra))
+                        .ok_or_else(|| {
+                            "RESOURCE_EXHAUSTED: UNION map key hash base overflow".to_string()
+                        })?;
+                    let mut peak = 0usize;
+                    for i in off..end {
+                        let k_peak = estimate_single_map_key_hash_peak(
+                            key_vec,
+                            key,
+                            i,
+                            std_vec_size,
+                            budget,
+                            hash_live_base,
+                        )?;
+                        peak = peak.max(k_peak);
+                    }
+                    peak
+                };
+                let with_map_build_and_hash = retained
+                    .checked_add(map_build_extra)
+                    .and_then(|v| v.checked_add(max_key_hash_peak))
+                    .ok_or_else(|| {
+                        "RESOURCE_EXHAUSTED: UNION map key hash peak overflow".to_string()
+                    })?;
+                max_peak = max_peak.max(with_map_build_and_hash);
+                check_export_budget_ceiling(budget, base_bytes, 0, max_peak)?;
             }
             Ok(ValueTreeEstimate {
                 retained,
@@ -3199,8 +3647,14 @@ fn estimate_single_row_value_tree_bytes(
                     let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                         "RESOURCE_EXHAUSTED: UNION nested array Value overflow".to_string()
                     })?;
-                    let elem =
-                        estimate_single_row_value_tree_bytes(child_vec, child, i, budget, cur_base)?;
+                    let elem = estimate_single_row_value_tree_bytes(
+                        child_vec,
+                        child,
+                        i,
+                        std_vec_size,
+                        budget,
+                        cur_base,
+                    )?;
                     let elem_ret_extra = elem.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
                     let elem_peak = retained
                         .checked_add(elem_ret_extra)
@@ -3245,8 +3699,14 @@ fn estimate_single_row_value_tree_bytes(
                 let cur_base = base_bytes.checked_add(retained).ok_or_else(|| {
                     "RESOURCE_EXHAUSTED: UNION nested struct Value overflow".to_string()
                 })?;
-                let child =
-                    estimate_single_row_value_tree_bytes(cvec, child_plan, row_idx, budget, cur_base)?;
+                let child = estimate_single_row_value_tree_bytes(
+                    cvec,
+                    child_plan,
+                    row_idx,
+                    std_vec_size,
+                    budget,
+                    cur_base,
+                )?;
                 let child_ret_extra = child.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
                 let child_peak = retained
                     .checked_add(child_ret_extra)
@@ -3325,8 +3785,14 @@ fn estimate_single_row_value_tree_bytes(
             let cur_base = base_bytes
                 .checked_add(wrapper_retained)
                 .ok_or_else(|| "RESOURCE_EXHAUSTED: Nested UNION Value overflow".to_string())?;
-            let member =
-                estimate_single_row_value_tree_bytes(mvec, &members[tag], row_idx, budget, cur_base)?;
+            let member = estimate_single_row_value_tree_bytes(
+                mvec,
+                &members[tag],
+                row_idx,
+                std_vec_size,
+                budget,
+                cur_base,
+            )?;
             let member_ret_extra = member.retained.saturating_sub(DUCKDB_VALUE_SLOT_BYTES);
             let retained = wrapper_retained
                 .checked_add(member_ret_extra)
@@ -4408,6 +4874,7 @@ fn estimate_vector_arrow_export(
                             vec,
                             plan,
                             row_idx,
+                            std_vec_size,
                             budget,
                             val_base,
                         )?;
@@ -7015,5 +7482,157 @@ mod tests {
             validate_schema_nesting_and_bytes(&deep_ree).is_err(),
             "FA-P1-04 VIOLATED: deeply nested RunEndEncoded value escaped depth check!"
         );
+    }
+
+    /// Direct unit verification for Codex R17 §3.3 & §2.1:
+    /// 1. `duckdb_vector_slice_estimate` on `count = 1` `BIGINT[1]` yields exact `retained == 17,152`
+    ///    and `build_extra == 4`, independently distinguishing `FlattenSliceInternal`'s 2,048-slot
+    ///    leaf floor (`flat_vector.cpp:205`) from `child_copy` default construction.
+    /// 2. `estimate_vector_hash_extra_bytes` on `LIST<BIGINT[128]>` with 16 elements accurately
+    ///    accounts for both `ListLoopHash` (`child_hashes(16)`) and nested `ArrayLoopHash`
+    ///    (`child_hashes(16 * 128)` = 16,384 B + validity + header), plus `FlattenHashesForCombine`
+    ///    when a `STRUCT` mixes a constant scalar field with a subsequent `LIST` field.
+    #[test]
+    fn test_r18_duckdb_vector_slice_small_leaf_floor_and_hash_extra_unit() {
+        let bigint_arr_1 = ColumnExportPlan::FixedSizeList {
+            array_size: 1,
+            child: Box::new(ColumnExportPlan::FixedWidth { elem_bytes: 8 }),
+        };
+        let slice_est =
+            duckdb_vector_slice_estimate(&bigint_arr_1, 1, 2048, 8 * 1024 * 1024).unwrap();
+        assert_eq!(
+            slice_est.retained, 17_152,
+            "count=1 BIGINT[1] slice must preserve FlattenSliceInternal's 2,048-slot leaf floor (128+256 + 128+256+16384 = 17,152 B)"
+        );
+        assert_eq!(
+            slice_est.build_extra, 4,
+            "count=1 BIGINT[1] slice build_extra must equal 1 * 1 * 4 B child SelectionVector"
+        );
+
+        let list_of_arr = DuckDbSetValueNode {
+            cur_cap: 1,
+            kind: SetValueNodeKind::List {
+                child_size: 16,
+                child: Box::new(DuckDbSetValueNode {
+                    cur_cap: 2048,
+                    kind: SetValueNodeKind::FixedSizeList {
+                        array_size: 128,
+                        child: Box::new(DuckDbSetValueNode {
+                            cur_cap: 2048 * 128,
+                            kind: SetValueNodeKind::Leaf {
+                                slot_bytes: 8,
+                                arena: None,
+                            },
+                        }),
+                    },
+                }),
+            },
+        };
+        let hash_res =
+            estimate_vector_hash_extra_bytes(&list_of_arr, 1, 1, true, true, false, 2048).unwrap();
+        let expected_list_child_hashes = duckdb_hash_vector_bytes(16).unwrap(); // 264
+        let expected_arr_child_hashes = duckdb_hash_vector_bytes(16 * 128).unwrap(); // 16,768
+        assert_eq!(
+            hash_res.peak,
+            expected_list_child_hashes + expected_arr_child_hashes,
+            "ListLoopHash(16) -> ArrayLoopHash(2048) must account for both nested child_hashes vectors"
+        );
+        assert!(!hash_res.out_may_const);
+
+        // STRUCT(scalar_const, list_empty): scalar sets hashes to CONSTANT_VECTOR, then list calls
+        // FlattenHashesForCombine -> allocates 2048-slot flat HASH buffer (16,768 B)!
+        let struct_const_then_list = DuckDbSetValueNode {
+            cur_cap: 1,
+            kind: SetValueNodeKind::Struct {
+                children: vec![
+                    DuckDbSetValueNode {
+                        cur_cap: 1,
+                        kind: SetValueNodeKind::Leaf {
+                            slot_bytes: 8,
+                            arena: None,
+                        },
+                    },
+                    DuckDbSetValueNode {
+                        cur_cap: 1,
+                        kind: SetValueNodeKind::List {
+                            child_size: 0,
+                            child: Box::new(DuckDbSetValueNode {
+                                cur_cap: 2048,
+                                kind: SetValueNodeKind::Leaf {
+                                    slot_bytes: 8,
+                                    arena: None,
+                                },
+                            }),
+                        },
+                    },
+                ],
+            },
+        };
+        let struct_res = estimate_vector_hash_extra_bytes(
+            &struct_const_then_list,
+            1,
+            1,
+            true,
+            true,
+            false,
+            2048,
+        )
+        .unwrap();
+        let flat_2048 = duckdb_hash_vector_bytes(2048).unwrap(); // 16,768
+        assert_eq!(
+            struct_res.peak, flat_2048,
+            "Struct(const scalar, empty list) peak occurs during FlattenSliceInternal (new 2048-slot flat HASH buffer = 16,768 B while old 144 B buffer lives)"
+        );
+        assert!(struct_res.flattened_hashes);
+        assert!(!struct_res.out_may_const);
+
+        // With 32 list elements, post-flatten body (grown 16,624 + child_hashes(32) 392 + sel 8 = 17,024)
+        // exceeds FlattenSliceInternal's transient 16,768!
+        let struct_const_then_list_32 = DuckDbSetValueNode {
+            cur_cap: 1,
+            kind: SetValueNodeKind::Struct {
+                children: vec![
+                    DuckDbSetValueNode {
+                        cur_cap: 1,
+                        kind: SetValueNodeKind::Leaf {
+                            slot_bytes: 8,
+                            arena: None,
+                        },
+                    },
+                    DuckDbSetValueNode {
+                        cur_cap: 1,
+                        kind: SetValueNodeKind::List {
+                            child_size: 32,
+                            child: Box::new(DuckDbSetValueNode {
+                                cur_cap: 2048,
+                                kind: SetValueNodeKind::Leaf {
+                                    slot_bytes: 8,
+                                    arena: None,
+                                },
+                            }),
+                        },
+                    },
+                ],
+            },
+        };
+        let struct_res_32 = estimate_vector_hash_extra_bytes(
+            &struct_const_then_list_32,
+            1,
+            1,
+            true,
+            true,
+            false,
+            2048,
+        )
+        .unwrap();
+        let initial_1 = duckdb_hash_vector_bytes(1).unwrap(); // 144
+        let expected_struct_peak_32 =
+            (flat_2048 - initial_1) + duckdb_hash_vector_bytes(32).unwrap() + 8;
+        assert_eq!(
+            struct_res_32.peak, expected_struct_peak_32,
+            "Struct(const scalar, 32-elem list) must retain post-flatten grown buffer while ListLoopHash allocates child_hashes(32) + SelectionVectors"
+        );
+        assert!(struct_res_32.flattened_hashes);
+        assert!(!struct_res_32.out_may_const);
     }
 }

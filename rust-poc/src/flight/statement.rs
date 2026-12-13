@@ -8767,13 +8767,37 @@ mod tests {
         let (nz_batches, _) =
             run_expect_ok("R17_NONZERO_OFF_8MiB", sql_nonzero_off, 8 * 1024 * 1024).await;
         let mut nz_lens = Vec::new();
+        let mut nz_sentinels: Vec<((i64, i64), (i64, i64))> = Vec::new();
         for b in &nz_batches {
             let l = b.column(0).as_any().downcast_ref::<ListArray>().unwrap();
             for row in 0..l.len() {
-                nz_lens.push(l.value(row).len());
+                let elem = l.value(row);
+                let st = elem.as_any().downcast_ref::<StructArray>().unwrap();
+                let n = st.len();
+                nz_lens.push(n);
+                let x_fsl = st.column(0).as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+                let y_fsl = st.column(1).as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+                assert_eq!(x_fsl.value_length(), 4);
+                assert_eq!(y_fsl.value_length(), 4);
+                let x_vals = x_fsl.values().as_any().downcast_ref::<Int64Array>().unwrap();
+                let y_vals = y_fsl.values().as_any().downcast_ref::<Int64Array>().unwrap();
+                let first = (x_vals.value(0), y_vals.value(0));
+                let last_off = (n - 1) * 4;
+                let last = (x_vals.value(last_off), y_vals.value(last_off));
+                for k in 0..4usize {
+                    assert_eq!(x_vals.value(k), first.0);
+                    assert_eq!(y_vals.value(k), first.1);
+                    assert_eq!(x_vals.value(last_off + k), last.0);
+                    assert_eq!(y_vals.value(last_off + k), last.1);
+                }
+                nz_sentinels.push((first, last));
             }
         }
         assert_eq!(nz_lens, vec![1, 8192]);
+        assert_eq!(
+            nz_sentinels,
+            vec![((7, -7), (7, -7)), ((0, 0), (8191, -8191))]
+        );
 
         // 5. `< 2048`-slot leaf minimum allocation (`flat_vector.cpp:205` `max(2048, count)`):
         //    1-element LIST of 64-field STRUCT of BIGINT[1] allocates 64 x 2048 x 8 = 1 MiB in Slice!
@@ -8800,5 +8824,314 @@ mod tests {
                 k as i64
             );
         }
+    }
+
+    /// Regression test for FA-P1-04 (Codex R17 §2.1):
+    /// `ArrowUnionData::Append` -> `Vector::GetValue` -> `Value::MAP` -> `MapKeyCheck` ->
+    /// `Value::Hash()` creates `Vector input(*this, count_t(1))` (whose nested `LIST`/`MAP`
+    /// children still allocate `STANDARD_VECTOR_SIZE = 2,048` slots, `constant_vector.cpp:22`)
+    /// + populates `input` via `SetValue` + runs `VectorOperations::Hash(input, result)` WHILE
+    /// `UNION`'s `child_vectors` and the full `Value::MAP` entries remain live simultaneously!
+    /// 1. Codex R17 §2.1 exact SQL (`union_value(a := map([CAST([] AS BIGINT[128][])], [range(16384) TINYINT]))`):
+    ///    - Rejected pre-export under 4,500,000 B (`arrow_chunk_export_calls == 0`, 0 data frames,
+    ///      1 `RESOURCE_EXHAUSTED`, 0 DoGet OK, budget balance 0).
+    ///    - Passes under 8 MiB verifying tag 0, 1 empty-list key, and all 16,384 alternating values.
+    /// 2. Narrow-key + short-value positive control passes under 4,500,000 B.
+    /// 3. Reversed multi-entry ordering (huge key on entry 0, 16,384-elem value on entry 1) rejects
+    ///    pre-export under 4,500,000 B and passes under 8 MiB.
+    /// 4. Non-empty `VARCHAR` key triggering `ArenaAllocator` during `Value::Hash()` rejects
+    ///    pre-export under 1,500,000 B and passes under 8 MiB.
+    /// 5. Non-empty `LIST<BIGINT[128]>` key exercising `ListLoopHash` -> `ArrayLoopHash` passes
+    ///    under 8 MiB with full element verification.
+    #[tokio::test]
+    async fn test_r18_fa_p1_04_union_map_key_hash_vector_admission() {
+        use arrow::array::{
+            Array, FixedSizeListArray, Int32Array, Int64Array, Int8Array, ListArray, MapArray,
+            StringArray, UnionArray,
+        };
+        use arrow_flight::decode::FlightRecordBatchStream;
+        use arrow_flight::error::FlightError;
+        use crate::engine::{Engine, EngineConfig};
+        use crate::middleware::metrics::MetricsState;
+        use crate::middleware::query_gate::QueryGate;
+        use futures::TryStreamExt;
+        use prost::Message as ProstMessage;
+
+        async fn run_expect_pre_export_reject(label: &str, sql: &str, budget_bytes: usize) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let mut stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+
+            let mut first_err = None;
+            let mut data_frames = 0usize;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(fd) => {
+                        if !fd.data_body.is_empty() {
+                            data_frames += 1;
+                        }
+                    }
+                    Err(st) => {
+                        first_err = Some(st);
+                        break;
+                    }
+                }
+            }
+            drop(stream);
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let st = first_err.unwrap_or_else(|| {
+                panic!("{label}: expected RESOURCE_EXHAUSTED under {budget_bytes} B!")
+            });
+            assert_eq!(st.code(), tonic::Code::ResourceExhausted, "{label}: {st:?}");
+            assert!(
+                st.message().contains("Global execution memory budget exceeded"),
+                "{label}: unexpected message: {}",
+                st.message()
+            );
+            assert_eq!(data_frames, 0, "{label}: leaked data frames before reject");
+            assert_eq!(
+                engine.memory_budget.arrow_chunk_export_calls(),
+                0,
+                "{label}: FA-P1-04 VIOLATED: native Arrow export ran before reject!"
+            );
+            assert_eq!(
+                engine.memory_budget.used_bytes(),
+                0,
+                "{label}: memory budget must refund to 0"
+            );
+            let m = ms.encode();
+            assert!(
+                m.lines().any(|l| {
+                    l.trim() == "flight_sql_requests_total{method=\"DoGet\",status=\"RESOURCE_EXHAUSTED\"} 1"
+                }),
+                "{label}: expected DoGet RESOURCE_EXHAUSTED == 1:\n{m}"
+            );
+            assert!(
+                !m.lines()
+                    .any(|l| l.starts_with("flight_sql_requests_total{method=\"DoGet\",status=\"OK\"}")),
+                "{label}: must NOT record DoGet OK:\n{m}"
+            );
+        }
+
+        async fn run_expect_ok(
+            label: &str,
+            sql: &str,
+            budget_bytes: usize,
+        ) -> (Vec<RecordBatch>, usize) {
+            let mut cfg = EngineConfig::default();
+            cfg.max_exec_memory_bytes = budget_bytes;
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let ms = MetricsState::new();
+            let gate = Arc::new(QueryGate::new(8, tokio_util::sync::CancellationToken::new()));
+            let executor = Executor::new(engine.clone(), gate, ms.metrics.clone(), None, None);
+            let txns = TransactionManager::new(60, ms.metrics.clone());
+            let write_execs = WriteExecRegistry::new();
+            let signer = TicketSigner::new(b"secret-key-32-bytes-long-xxxxxxx".to_vec(), None);
+            let auth = AuthResult {
+                username: "admin".into(),
+                role: "admin".into(),
+            };
+
+            let mut fi_req = Request::new(FlightDescriptor::default());
+            fi_req.extensions_mut().insert(auth.clone());
+            let fi = get_flight_info_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                CommandStatementQuery {
+                    query: sql.to_string(),
+                    transaction_id: None,
+                },
+                fi_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let any = arrow_flight::sql::Any::decode(
+                fi.endpoint[0].ticket.as_ref().unwrap().ticket.clone(),
+            )
+            .unwrap();
+            let stmt_ticket: TicketStatementQuery = any.unpack().unwrap().unwrap();
+            let mut dg_req = Request::new(Ticket::default());
+            dg_req.extensions_mut().insert(auth);
+            let stream = do_get_statement(
+                &executor,
+                &txns,
+                &write_execs,
+                &signer,
+                stmt_ticket,
+                dg_req,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let batches: Vec<RecordBatch> = FlightRecordBatchStream::new_from_flight_data(
+                stream.map_err(|st| FlightError::Tonic(Box::new(st))),
+            )
+            .try_collect()
+            .await
+            .unwrap_or_else(|e| panic!("{label}: raised-budget stream failed: {e:?}"));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while engine.memory_budget.used_bytes() > 0 && tokio::time::Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let peak = engine.memory_budget.peak_used_bytes();
+            assert!(
+                engine.memory_budget.arrow_chunk_export_calls() >= 1,
+                "{label}: expected >= 1 export"
+            );
+            assert!(peak <= budget_bytes, "{label}: peak {peak} > {budget_bytes}");
+            assert_eq!(engine.memory_budget.used_bytes(), 0, "{label}: leaked budget");
+            assert!(
+                ms.encode()
+                    .lines()
+                    .any(|l| l.trim() == "flight_sql_requests_total{method=\"DoGet\",status=\"OK\"} 1"),
+                "{label}: expected DoGet OK == 1"
+            );
+            (batches, peak)
+        }
+
+        // 1. Codex R17 §2.1 exact SQL: UNION(a: MAP<BIGINT[128][], TINYINT[]>)
+        let sql_r17_21 = "SELECT union_value(a := map([CAST([] AS BIGINT[128][])], [list_transform(range(16384), lambda i: (i % 2)::TINYINT)])) AS u";
+        run_expect_pre_export_reject("R18_2.1_UNION_MAP_KEY_HASH_4500000", sql_r17_21, 4_500_000)
+            .await;
+        let (b1, p1) = run_expect_ok("R18_2.1_UNION_MAP_KEY_HASH_8MiB", sql_r17_21, 8 * 1024 * 1024)
+            .await;
+        assert!(p1 > 4_500_000 && p1 <= 8 * 1024 * 1024, "peak={p1}");
+        assert_eq!(b1.len(), 1);
+        let u1 = b1[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(u1.len(), 1);
+        assert_eq!(u1.type_id(0), 0);
+        let m1 = u1.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let e1 = m1.value(0);
+        assert_eq!(e1.len(), 1);
+        let k1_list = e1.column(0).as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(k1_list.value(0).len(), 0);
+        let v1_list = e1.column(1).as_any().downcast_ref::<ListArray>().unwrap();
+        let v1_elem = v1_list.value(0);
+        let v1_i8 = v1_elem.as_any().downcast_ref::<Int8Array>().unwrap();
+        assert_eq!(v1_i8.len(), 16_384);
+        for i in 0..16_384usize {
+            assert_eq!(v1_i8.value(i), (i % 2) as i8);
+        }
+
+        // 2. Narrow-key + short-value positive control MUST pass under 4,500,000 B!
+        let sql_narrow = "SELECT union_value(a := map([CAST([] AS BIGINT[4][])], [list_transform(range(128), lambda i: (i % 2)::TINYINT)])) AS u";
+        let (bn, pn) = run_expect_ok("R18_NARROW_CTRL_4500000", sql_narrow, 4_500_000).await;
+        assert!(pn < 4_500_000, "narrow peak={pn}");
+        let un = bn[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(un.type_id(0), 0);
+        let mn = un.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let en = mn.value(0);
+        assert_eq!(en.len(), 1);
+        assert_eq!(en.column(0).as_any().downcast_ref::<ListArray>().unwrap().value(0).len(), 0);
+        let vn_elem = en.column(1).as_any().downcast_ref::<ListArray>().unwrap().value(0);
+        let vn_i8 = vn_elem.as_any().downcast_ref::<Int8Array>().unwrap();
+        assert_eq!(vn_i8.len(), 128);
+        for i in 0..128usize {
+            assert_eq!(vn_i8.value(i), (i % 2) as i8);
+        }
+
+        // 3. Reversed multi-entry ordering: entry 0 has empty BIGINT[128][] key + tiny value,
+        //    entry 1 has 1-elem key + 16,384 TINYINT value -> post-extraction hash sees BOTH entries!
+        let sql_rev = "SELECT union_value(a := map([CAST([] AS BIGINT[128][]), [CAST(list_transform(range(128), lambda j: j) AS BIGINT[128])]], [[1::TINYINT], list_transform(range(16384), lambda i: (i % 2)::TINYINT)])) AS u";
+        run_expect_pre_export_reject("R18_REVERSED_ORDER_4500000", sql_rev, 4_500_000).await;
+        let (br, pr) = run_expect_ok("R18_REVERSED_ORDER_8MiB", sql_rev, 8 * 1024 * 1024).await;
+        assert!(pr > 4_500_000 && pr <= 8 * 1024 * 1024, "rev peak={pr}");
+        let ur = br[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(ur.type_id(0), 0);
+        let mr = ur.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let er = mr.value(0);
+        assert_eq!(er.len(), 2);
+        let kr = er.column(0).as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(kr.value(0).len(), 0);
+        assert_eq!(kr.value(1).len(), 1);
+        let vr = er.column(1).as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(vr.value(0).len(), 1);
+        assert_eq!(vr.value(1).len(), 16_384);
+
+        // 4. Non-empty VARCHAR key triggering ArenaAllocator inside Value::Hash()
+        let sql_str_key = "SELECT union_value(a := map([repeat('k', 400000)], [list_transform(range(8192), lambda i: (i % 2)::TINYINT)])) AS u";
+        run_expect_pre_export_reject("R18_VARCHAR_KEY_1500000", sql_str_key, 1_500_000).await;
+        let (bs, ps) = run_expect_ok("R18_VARCHAR_KEY_8MiB", sql_str_key, 8 * 1024 * 1024).await;
+        assert!(ps > 1_500_000 && ps <= 8 * 1024 * 1024, "str key peak={ps}");
+        let us = bs[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(us.type_id(0), 0);
+        let ms = us.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let es = ms.value(0);
+        assert_eq!(es.len(), 1);
+        let ks = es.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(ks.value(0).len(), 400_000);
+        assert!(ks.value(0).bytes().all(|b| b == b'k'));
+
+        // 5. Non-empty LIST<BIGINT[128]> key exercising ListLoopHash -> ArrayLoopHash
+        let sql_nested_hash = "SELECT union_value(a := map([list_transform(range(16), lambda i: CAST(list_transform(range(128), lambda j: i * 128 + j) AS BIGINT[128]))], [42::INT])) AS u";
+        let (bh, _) =
+            run_expect_ok("R18_LIST_ARR_KEY_8MiB", sql_nested_hash, 8 * 1024 * 1024).await;
+        let uh = bh[0].column(0).as_any().downcast_ref::<UnionArray>().unwrap();
+        assert_eq!(uh.type_id(0), 0);
+        let mh = uh.child(0).as_any().downcast_ref::<MapArray>().unwrap();
+        let eh = mh.value(0);
+        assert_eq!(eh.len(), 1);
+        let kh_list = eh.column(0).as_any().downcast_ref::<ListArray>().unwrap();
+        let kh_elem = kh_list.value(0);
+        let kh_fsl = kh_elem.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+        assert_eq!(kh_fsl.len(), 16);
+        assert_eq!(kh_fsl.value_length(), 128);
+        let kh_vals = kh_fsl.values().as_any().downcast_ref::<Int64Array>().unwrap();
+        for idx in 0..(16 * 128) {
+            assert_eq!(kh_vals.value(idx), idx as i64);
+        }
+        let vh_i32 = eh.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(vh_i32.value(0), 42);
     }
 }

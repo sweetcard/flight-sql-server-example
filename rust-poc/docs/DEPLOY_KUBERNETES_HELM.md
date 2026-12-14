@@ -1,6 +1,6 @@
 # 部署分册三：Kubernetes（Helm）部署手册
 
-> **适用场景**：在 Kubernetes 集群中通过 Helm Chart 部署与治理 Rust v2 超算引擎多副本服务（支持 PDB 高可用保障、Secret 凭据注入、NetworkPolicy 隔离与版本一键回退）。
+> **适用场景**：在 Kubernetes 集群中通过 Helm Chart 部署与治理超算引擎 v2.0 多副本服务（支持 PDB 高可用保障、Secret 凭据注入、NetworkPolicy 隔离与版本一键回退）。
 > **前置要求**：开始前请确认已具备目标集群 `kubectl` / `helm` 权限、内网私有镜像仓写权限，并已按 [公共总册](./DEPLOYMENT_AND_MIGRATION_MANUAL.md) 第 1 章准备好 4 个独立账号、`SECRET_KEY` 及共享目录库（`catalog_v2`）。
 
 ---
@@ -17,14 +17,14 @@
 | `helm/flight-sql-server/` | Kubernetes Helm Chart（含 `values.yaml` 与全套模板） |
 | `k8s/` | 基础 Kubernetes YAML 清单参考 |
 | `migrations/` | `catalog_v2_schema.sql`（共享目录建表 SQL） |
-| `tools/` | `migrate_db_to_catalog.py`（旧版 C++ 迁移与对账工具） |
+| `tools/` | `migrate_db_to_catalog.py`（v1.x 迁移与对账工具） |
 | `docs/` | 公共总册、本分册、对外审阅版与高清插图 |
 
 ### 1.2 校验、解包并推送至内网私有镜像仓
 
 ```bash
 # 替换为实际交付版本号与内网镜像仓地址
-export VERSION="v2.0.1-rust-v2.0.4"
+export VERSION="v2.0.5"
 export REGISTRY="registry.internal.local/data-workshop"
 
 cd "/opt/releases/${VERSION}"
@@ -79,7 +79,7 @@ cp /opt/flight-sql-pkg/helm/flight-sql-server/values.yaml /opt/flight-sql-pkg/va
 | `values-prod.yaml` 键路径 | 生产建议值 | 说明 |
 |---|---|---|
 | `replicaCount` | `2`（或更多） | 生产至少 2 副本，配合 `pdb.enabled: true` |
-| `image.repository` / `image.tag` | 内网仓地址 / `v2.0.1-rust-v2.0.4` | 不可变版本号，严禁 `:latest` |
+| `image.repository` / `image.tag` | 内网仓地址 / `v2.0.5` | 不可变版本号，严禁 `:latest` |
 | `secrets.existingSecret` | `"flight-sql-secret"` | 引用第 2.1 节创建的 Secret |
 | `config.runMode` / `config.databasePath` | `"multi-instance"` / `""` | 无状态多副本纯内存启动 |
 | `config.username` / `config.adminUsername` | `"reader"` / `"operator"` | 普通与管理员用户名禁同名 |
@@ -129,7 +129,7 @@ kubectl -n "$NS" logs -l app=flight-sql --tail=40
    - 业务查询入口（`:31337`）走支持 TCP 会话亲和的 Service / 四层负载均衡（不要用按单次 RPC 轮询的七层代理）；
    - **严禁将 `ADMIN_PORT` 或 `/admin/v1/*` 暴露至对外业务 Ingress**；配置 `NetworkPolicy` 限制管理端口仅允许发布服务 Pod 访问。
 
-> **下一步**：如为全新部署，请转公共总册第 3 章配置监控告警后上线；如需从旧版 C++ 平滑迁移，请回到 [公共总册](./DEPLOYMENT_AND_MIGRATION_MANUAL.md) 第 2 章按 Step 0~7 执行迁移。
+> **下一步**：如为全新部署，请转公共总册第 3 章配置监控告警后上线；如需从 v1.x 平滑迁移，请回到 [公共总册](./DEPLOYMENT_AND_MIGRATION_MANUAL.md) 第 2 章按 Step 0~7 执行迁移。
 
 ---
 

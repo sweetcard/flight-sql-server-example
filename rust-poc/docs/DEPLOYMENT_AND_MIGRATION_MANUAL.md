@@ -1,8 +1,8 @@
-# Rust v2 超算引擎上线准备、平滑迁移与运维总册（运维 / DBA 版）
+# 超算引擎 v2.0 上线准备、平滑迁移与运维总册（运维 / DBA 版）
 
-> **适用版本**：`v2.0.1-rust-v2.0.1` 及以上（双形态离线包均已内置迁移工具与建表脚本）
+> **适用版本**：`v2.0.x` 系列（当前交付版本 `v2.0.5`，双形态离线包均已内置迁移工具与建表脚本）
 > **架构一句话**：服务本身无状态，不存本地数据文件；数据文件存放在对象存储（S3/OSS），视图定义、字段注释与发布记录统一存放在共享目录库（OceanBase 4.2.5 或 MySQL 8.0），多副本启动时自动同步并在内存中重建视图。
-> **文档分工**：本总册负责**公共上线准备、旧版 C++ 平滑迁移、日常监控排障与全量参数表**；具体安装部署请按实际环境**只阅读对应的一份独立部署分册**，互不干扰。
+> **文档分工**：本总册负责**公共上线准备、v1.x 平滑迁移、日常监控排障与全量参数表**；具体安装部署请按实际环境**只阅读对应的一份独立部署分册**，互不干扰。
 
 ---
 
@@ -21,8 +21,8 @@
 | 场景 | 按什么顺序做 |
 |---|---|
 | **路线 A：全新部署** | 本总册第 1 章公共准备 → **对应部署分册**完成上线（直接开启权限锁定）→ 本总册第 3 章巡检验收 |
-| **路线 B：旧版 C++ 平滑迁移到 Rust v2** | 本总册第 1 章公共准备 → **对应部署分册**先起新集群（**暂不锁定管理员 SQL**）→ **本总册第 2 章完整迁移 SOP** |
-| **路线 C：已有旧版 Rust 目录升级到当前版本** | 先按本总册 **附录 B** 完成目录表升级，再按**对应部署分册**的滚动升级章节逐台替换服务 |
+| **路线 B：v1.x（如 `v1.4.0.3`）平滑迁移到 v2.0** | 本总册第 1 章公共准备 → **对应部署分册**先起新集群（**暂不锁定管理员 SQL**）→ **本总册第 2 章完整迁移 SOP** |
+| **路线 C：已有早期 v2.0 目录升级到当前版本** | 先按本总册 **附录 B** 完成目录表升级，再按**对应部署分册**的滚动升级章节逐台替换服务 |
 
 ---
 
@@ -90,7 +90,7 @@ SHOW CREATE TABLE engine_catalog_rev_alloc;
 | 2 | `DATABASE_FILENAME` | **留空**（纯内存启动，禁止挂本地 `.db` 文件） |
 | 3 | `FLIGHT_USERNAME` / `FLIGHT_PASSWORD` | 普通只读查询账号与密码 |
 | 4 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 管理员账号与密码（严禁与普通账号同名或同密码） |
-| 5 | `ADMIN_RESTRICT_TO_MANAGED_ACTIONS` | **全新部署直接填 `true`**；**需从旧版 C++ 迁移时先填 `false`**，等第 2 章 Step 5 再改回 `true` |
+| 5 | `ADMIN_RESTRICT_TO_MANAGED_ACTIONS` | **全新部署直接填 `true`**；**需从 v1.x 迁移时先填 `false`**，等第 2 章 Step 5 再改回 `true` |
 | 6 | `SECRET_KEY` | 至少 32 字节随机串，所有副本完全一致 |
 | 7 | `CATALOG_MYSQL_URL` | 共享目录连接串（如 `mysql://user%40tenant:pass@host:2881/catalog_v2`，用户名含 `@` 须编码为 `%40`） |
 | 8 | `CATALOG_SCHEMA_MODE` | 固定填 `verify-only`（生产只校验表结构，不执行任何建表/改表） |
@@ -99,18 +99,18 @@ SHOW CREATE TABLE engine_catalog_rev_alloc;
 | 11 | `S3_CA_CERT_PATH` | 内网私有 HTTPS CA 证书绝对路径；公网可信证书可留空 |
 | 12 | `DUCKDB_MEMORY_LIMIT` / `DUCKDB_TEMP_DIRECTORY` | 内存上限建议为单机/容器限额的 ~65%（如 6GB 填 `4GB`）；每副本独享独立临时溢写盘 |
 
-> 完成第 1 章后，请转到**对应的唯一部署分册**完成集群安装启动与 `/ready=200` 验收。如为全新部署，验收后直接看第 3 章巡检；如需从旧版 C++ 平滑迁移，回到下方第 2 章继续。
+> 完成第 1 章后，请转到**对应的唯一部署分册**完成集群安装启动与 `/ready=200` 验收。如为全新部署，验收后直接看第 3 章巡检；如需从 v1.x 平滑迁移，回到下方第 2 章继续。
 
 ---
 
-## 第 2 章　旧版 C++ 平滑迁移到 Rust v2 标准操作流程（SOP）
+## 第 2 章　v1.x 平滑迁移到 v2.0 标准操作流程（SOP）
 
 ### 迁移全局流程图
 
-![旧版 C++ 平滑迁移到 Rust v2 全局流程图](./images/migration-flow-internal.png)
+![v1.x 平滑迁移到 v2.0 全局流程图](./images/migration-flow-internal.png)
 
 > **为什么推荐在线抽取（`--source-flight`）而不是直接读旧 `.db` 文件？**
-> 现役旧版 C++ `1.4.0.3` 内嵌的是 DuckDB `v1.0.0`，新版 Rust 是 DuckDB `v2.0.1`。直接在线连旧服务（或由旧服务导出 JSON 中转）完全不受跨大版本 `.db` 存储文件格式差异影响，且全程只读、不锁旧库。
+> 现役 `v1.4.0.3` 内嵌的是 DuckDB `v1.0.0`，新版 `v2.0` 内嵌的是 DuckDB `v2.0.1`。直接在线连旧服务（或由旧服务导出 JSON 中转）完全不受跨大版本 `.db` 存储文件格式差异影响，且全程只读、不锁旧库。
 
 ---
 
@@ -128,19 +128,19 @@ mkdir -p /opt/migration-work
 export MIG_TOOL="/opt/flight-sql/tools/migrate_db_to_catalog.py"
 export WORK_DIR="/opt/migration-work"
 
-# 旧版 C++ 服务地址与只读账号
+# 旧版 v1.x 服务地址与只读账号
 export OLD_URI="grpc://10.0.0.10:31337"
 export OLD_USER="legacy_user"
 export OLD_PASS="<旧服务密码>"
 
-# 新版 Rust v2 集群地址与账号（Step 3~4 期间目标集群须为 ADMIN_RESTRICT_TO_MANAGED_ACTIONS=false）
+# 新版 v2.0 集群地址与账号（Step 3~4 期间目标集群须为 ADMIN_RESTRICT_TO_MANAGED_ACTIONS=false）
 export NEW_URI="grpc://10.0.0.20:31337"
 export ADMIN_USER="operator"
 export ADMIN_PASS="<新服务管理员密码>"
 export READER_USER="reader"
 export READER_PASS="<新服务普通只读密码>"
 
-# 新版 Rust v2 每个副本的直连地址（用于 Step 5 逐副本对账，逗号分隔）
+# 新版 v2.0 每个副本的直连地址（用于 Step 5 逐副本对账，逗号分隔）
 export READER_URIS="grpc://10.0.0.21:31337,grpc://10.0.0.22:31337"
 
 # 共享目录只读对账账号（仅需 SELECT 与 SHOW CREATE TABLE）
@@ -284,7 +284,7 @@ python3 "$MIG_TOOL" \
 #### Step 5：【停写窗口】锁死管理权限并执行最终全量对账
 
 **1. 滚动锁死生产管理权限**：
-将目标 Rust v2 集群所有副本的配置修改为：
+将目标 v2.0 集群所有副本的配置修改为：
 - `ADMIN_RESTRICT_TO_MANAGED_ACTIONS=true`
 - `CATALOG_SCHEMA_MODE=verify-only`
 
@@ -320,10 +320,10 @@ python3 "$MIG_TOOL" \
 #### Step 6：灰度切流与上线签收
 
 1. **排空旧连接并切换入口**：按“内部运维验证 → 小比例业务流量 → 全量业务流量”逐步将应用入口切向新版四层负载均衡；应用需**重建连接并重新准备预编译语句**（新旧版本句柄不可混用）。
-2. **保留旧版待命**：旧版 C++ 服务与原 `.db` 文件**保持只读待命**（建议保留至少 24~72 小时观察期），经业务方签字确认稳定后再下线。
+2. **保留旧版待命**：`v1.x` 旧服务与原 `.db` 文件**保持只读待命**（建议保留至少 24~72 小时观察期），经业务方签字确认稳定后再下线。
 
 **上线签收检查单（全部打勾后解除停写）**：
-- [ ] 所有 Rust v2 副本 `/ready` 为 `200`，零重启，运行于非 root 账号
+- [ ] 所有 v2.0 副本 `/ready` 为 `200`，零重启，运行于非 root 账号
 - [ ] `CATALOG_SCHEMA_MODE=verify-only` 且 `ADMIN_RESTRICT_TO_MANAGED_ACTIONS=true`
 - [ ] `SANDBOX_ALLOWED_DIRECTORIES` 已收紧至最小业务前缀，对象存储 HTTPS 校验已开启
 - [ ] Step 5 四端全量对账命令退出 `0`，核心业务报表人工抽查无误
@@ -336,8 +336,8 @@ python3 "$MIG_TOOL" \
 **触发条件**：切流后出现数据口径异常、核心视图不可查、副本持续 `/ready != 200` 或权限异常。
 
 1. **立即停写止损**：停止业务写入与数据发布任务，保全当前新版目录库快照、发布回执表与服务日志（切勿直接删库）。
-2. **直连验证旧版待命服务**：确认旧版 C++ 服务进程正常、核心视图可查且数据完整。
-3. **切回入口并重建连接**：将四层负载均衡切回旧版 C++ 服务，排空新版连接；通知应用刷新连接池、重建预处理句柄。
+2. **直连验证旧版待命服务**：确认 `v1.x` 旧服务进程正常、核心视图可查且数据完整。
+3. **切回入口并重建连接**：将四层负载均衡切回 `v1.x` 旧服务，排空新版连接；通知应用刷新连接池、重建预处理句柄。
 4. **核对差异后解冻**：若切流后新环境已有新增发布记录，由 DBA 按回执表核对补偿后再恢复写入。**不要用新版数据逆向覆盖旧 `.db`**；下次重新上线前需重新从 Step 1 开始审计与增量对账。
 
 ---
@@ -373,7 +373,7 @@ python3 "$MIG_TOOL" \
 
 ## 附录 A　全量环境变量速查表
 
-以程序源码 `rust-poc/src/config.rs` 及 Flight 服务实现为准，按使用频率分三层，一行一个变量：
+以当前 v2.0 服务端配置定义为准，按使用频率分三层，一行一个变量：
 
 ### A.1 生产核心必填与常用配置（24 项）
 
@@ -451,9 +451,9 @@ python3 "$MIG_TOOL" \
 
 ---
 
-## 附录 B　已有旧版 Rust 目录库升级至 `verify-only`（DBA 专用）
+## 附录 B　已有早期 v2.0 目录库升级至 `verify-only`（DBA 专用）
 
-> **仅当已存在旧版 Rust 目录库（如早期测试库或非 `utf8mb4_bin` 旧库）时执行；全新建库直接走第 1.3 节即可。**
+> **仅当已存在早期 v2.0 目录库（如历史测试库或非 `utf8mb4_bin` 旧库）时执行；全新建库直接走第 1.3 节即可。**
 
 1. **停写并备份**：暂停所有旧服务与发布写者，备份整库和表结构。
 2. **补齐增量列与回执表**：按 `migrations/catalog_v2_schema.sql` 顶部注释，给 `engine_catalog_views` 补齐缺失的 `publish_gen`、`definition_digest`、`manifest_digest`、`allowed_manifest_uris` 列，再执行 `catalog_v2_schema.sql` 创建 `engine_catalog_publish_receipts` 等缺失表。

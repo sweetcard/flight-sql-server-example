@@ -1,6 +1,6 @@
 # 部署分册一：Linux 裸机 / 虚拟机（systemd）部署手册
 
-> **适用场景**：在 Linux 物理机或虚拟机上以 `systemd` 服务方式直接运行 Rust v2 超算引擎，不依赖任何容器运行时。
+> **适用场景**：在 Linux 物理机或虚拟机上以 `systemd` 服务方式直接运行超算引擎 v2.0，不依赖任何容器运行时。
 > **前置要求**：开始前请确认已按 [公共总册](./DEPLOYMENT_AND_MIGRATION_MANUAL.md) 第 1 章准备好四层负载均衡、4 个独立账号、`SECRET_KEY` 及共享目录库（`catalog_v2`）。
 
 ---
@@ -18,7 +18,7 @@
 | `systemd/` | `flight-sql-server.service` 单元文件与 `.env.example` 配置模板 |
 | `migrations/` | `catalog_v2_schema.sql`（共享目录建表 SQL） |
 | `scripts/` | `backup_database.sh` 运维辅助脚本 |
-| `tools/` | `migrate_db_to_catalog.py`（旧版 C++ 迁移与对账工具） |
+| `tools/` | `migrate_db_to_catalog.py`（v1.x 迁移与对账工具） |
 | `docs/` | 公共总册、本分册、对外审阅版与高清插图 |
 
 ### 1.2 校验、解包与断网自检
@@ -27,7 +27,7 @@
 
 ```bash
 # 替换为实际交付版本号
-export VERSION="v2.0.1-rust-v2.0.4"
+export VERSION="v2.0.5"
 cd "/opt/releases/${VERSION}"
 sha256sum -c SHA256SUMS.txt
 
@@ -117,7 +117,7 @@ journalctl -u flight-sql-server -n 50 --no-pager
 
 所有裸机节点均就绪后，将各节点 `31337` 端口加入前置四层（TCP）负载均衡后端并开启**会话亲和**，健康检查指向各节点 `HTTP :8080/ready`。
 
-> **下一步**：如为全新部署，请转公共总册第 3 章配置监控告警后上线；如需从旧版 C++ 平滑迁移，请回到 [公共总册](./DEPLOYMENT_AND_MIGRATION_MANUAL.md) 第 2 章按 Step 0~7 执行迁移。
+> **下一步**：如为全新部署，请转公共总册第 3 章配置监控告警后上线；如需从 v1.x 平滑迁移，请回到 [公共总册](./DEPLOYMENT_AND_MIGRATION_MANUAL.md) 第 2 章按 Step 0~7 执行迁移。
 
 ---
 
@@ -144,7 +144,7 @@ curl -fsS http://127.0.0.1:8080/ready && echo " HOST A READY"
 
 ```bash
 # 升级示例（逐台执行，替换新版本二进制与扩展目录后重启）
-export NEW_VERSION="v2.0.1-rust-v2.0.4"
+export NEW_VERSION="v2.0.5"
 install -m 0755 "/opt/flight-sql-${NEW_VERSION}/bin/flight_sql_server" /usr/local/bin/flight_sql_server
 systemctl restart flight-sql-server
 curl -fsS http://127.0.0.1:8080/ready && echo " UPGRADE READY"

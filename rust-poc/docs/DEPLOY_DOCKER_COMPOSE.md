@@ -1,6 +1,6 @@
 # 部署分册二：Docker / Docker Compose 部署手册
 
-> **适用场景**：在单机或多机 Linux 服务器上通过 Docker 与 Docker Compose 运行 Rust v2 超算引擎双副本集群（可选内置 Nginx 四层代理或对接外部四层 LB）。
+> **适用场景**：在单机或多机 Linux 服务器上通过 Docker 与 Docker Compose 运行超算引擎 v2.0 双副本集群（可选内置 Nginx 四层代理或对接外部四层 LB）。
 > **前置要求**：开始前请确认宿主机已安装 Docker Engine 与 `docker compose` 插件，并已按 [公共总册](./DEPLOYMENT_AND_MIGRATION_MANUAL.md) 第 1 章准备好 4 个独立账号、`SECRET_KEY` 及共享目录库（`catalog_v2`）。
 
 ---
@@ -16,14 +16,14 @@
 | `image/` | 离线容器镜像 tar（导入后带不可变版本号标签） |
 | `docker-compose/` | `docker-compose.yml`、`.env.example` 与 `nginx-stream.conf` 四层代理模板 |
 | `migrations/` | `catalog_v2_schema.sql`（共享目录建表 SQL） |
-| `tools/` | `migrate_db_to_catalog.py`（旧版 C++ 迁移与对账工具） |
+| `tools/` | `migrate_db_to_catalog.py`（v1.x 迁移与对账工具） |
 | `docs/` | 公共总册、本分册、对外审阅版与高清插图 |
 
 ### 1.2 校验、解包并导入离线镜像
 
 ```bash
 # 替换为实际交付版本号
-export VERSION="v2.0.1-rust-v2.0.4"
+export VERSION="v2.0.5"
 cd "/opt/releases/${VERSION}"
 sha256sum -c SHA256SUMS.txt
 
@@ -60,7 +60,7 @@ mkdir -p ./config
 
 | 配置项 | Compose 生产建议值 | 说明 |
 |---|---|---|
-| `FLIGHT_IMAGE` | `flight-sql-server:v2.0.1-rust-v2.0.4` | 填已导入的不可变版本，禁止 `:latest` |
+| `FLIGHT_IMAGE` | `flight-sql-server:v2.0.5` | 填已导入的不可变版本，禁止 `:latest` |
 | `NGINX_IMAGE` | `nginx:1.27.5-alpine`（内网已导入镜像） | 仅启用 `--profile lb` 内置代理时需要 |
 | `BIND_ADDRESS` | 宿主机内网业务 IP（如 `10.0.0.20`） | 模板默认 `127.0.0.1`，对外提供服务须改为内网 IP |
 | `MEMORY_LIMIT` | `6g`（按宿主机配额） | 单容器内存硬限额，同时禁用 swap 膨胀 |
@@ -114,7 +114,7 @@ docker compose logs --tail=40 flight-a flight-b
 2. 两个副本 `/ready` 均返回 HTTP `200`；
 3. 启动日志可见 `verify-only catalog schema verified` 与 `Server ready`，零报错与重启。
 
-> **下一步**：如为全新部署，请转公共总册第 3 章配置监控告警后上线；如需从旧版 C++ 平滑迁移，请回到 [公共总册](./DEPLOYMENT_AND_MIGRATION_MANUAL.md) 第 2 章按 Step 0~7 执行迁移。
+> **下一步**：如为全新部署，请转公共总册第 3 章配置监控告警后上线；如需从 v1.x 平滑迁移，请回到 [公共总册](./DEPLOYMENT_AND_MIGRATION_MANUAL.md) 第 2 章按 Step 0~7 执行迁移。
 
 ---
 
@@ -138,4 +138,4 @@ docker compose exec -T flight-b curl -fsS http://127.0.0.1:8080/ready && echo " 
 
 ### 4.2 镜像版本回退
 
-如需回退上一稳定镜像版本：将 `.env` 中 `FLIGHT_IMAGE` 改回上一不可变版本号（如 `flight-sql-server:v2.0.1-rust-v2.0.3`），按第 4.1 节顺序逐台重建 `flight-a`、`flight-b` 并确认 `/ready` 返回 `200`。
+如需回退上一稳定镜像版本：将 `.env` 中 `FLIGHT_IMAGE` 改回上一不可变版本号（如 `flight-sql-server:v2.0.4`），按第 4.1 节顺序逐台重建 `flight-a`、`flight-b` 并确认 `/ready` 返回 `200`。

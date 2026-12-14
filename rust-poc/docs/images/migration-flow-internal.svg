@@ -32,7 +32,7 @@
   <rect width="960" height="574" fill="#FFFFFF"/>
 
   <!-- Main Title -->
-  <text x="480" y="34" text-anchor="middle" class="title">旧版 C++ 平滑迁移到 Rust v2 全局流程图</text>
+  <text x="480" y="34" text-anchor="middle" class="title">超算引擎 v1.x 平滑迁移到 v2.0 全局流程图</text>
 
   <!-- Phase 1 Container -->
   <rect x="24" y="54" width="912" height="148" rx="10" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.2" stroke-dasharray="6 4"/>
@@ -112,5 +112,5 @@
   <!-- Step 7 Rollback Box -->
   <rect x="24" y="480" width="912" height="72" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.6" stroke-dasharray="6 4"/>
   <text x="480" y="508" text-anchor="middle" class="warn-title">Step 7 应急回退预案（10 分钟内恢复旧服务）</text>
-  <text x="480" y="532" text-anchor="middle" class="warn-sub">1. 立即停写止损并保全日志快照　→　2. 直连核验待命旧版 C++ 服务　→　3. 切回四层入口并重建连接　→　4. 核对补偿后解冻</text>
+  <text x="480" y="532" text-anchor="middle" class="warn-sub">1. 立即停写止损并保全日志快照　→　2. 直连核验待命 v1.x 旧服务　→　3. 切回四层入口并重建连接　→　4. 核对补偿后解冻</text>
 </svg>

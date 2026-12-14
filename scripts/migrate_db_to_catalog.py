@@ -274,7 +274,34 @@ def definition_tokens(sql):
             if (re.fullmatch(r"[^\W\d]\w*", name)
                     and ascii_upper(name) not in ASCII_SQL_KEYWORDS | {"CURRENT_DATE", "CURRENT_TIMESTAMP", "CURRENT_TIME", "DEFAULT"}):
                 tokens[i] = ("WORD", name)
-    return tokens
+    # 2.0 prints ((a INNER JOIN b ON ...) INNER JOIN c ON ...).
+    # Only unwrap the unaliased left spine of FROM. Never flatten the
+    # right operand of a join or expression/subquery parentheses.
+    pairs = parentheses(tokens)
+    remove = set()
+    for pos, token in enumerate(tokens):
+        if token != ("WORD", "FROM"):
+            continue
+        i = pos + 1
+        while i in pairs:
+            end = pairs[i]
+            if end + 1 < len(tokens) and tokens[end + 1][1] not in (
+                    ")", "INNER", "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "QUALIFY"):
+                break
+            j = i + 1
+            join = False
+            while j < end:
+                if tokens[j][1] in ("SELECT", "WITH", "UNION", "EXCEPT", "INTERSECT", ","):
+                    join = False
+                    break
+                if tokens[j:j+2] == [("WORD", "INNER"), ("WORD", "JOIN")]:
+                    join = True
+                j = pairs.get(j, j) + 1
+            if not join:
+                break
+            remove.update((i, end))
+            i += 1
+    return [token for i, token in enumerate(tokens) if i not in remove]
 
 
 def same_definition(left, right):

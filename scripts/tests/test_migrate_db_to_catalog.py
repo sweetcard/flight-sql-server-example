@@ -82,6 +82,13 @@ class Audit(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.validate_snapshot_schemas(snap(a=dict(rec("a"), schema_name="other")))
 
+    def test_rendered_join_spine_only(self):
+        a = "a INNER JOIN b ON ((a.x = b.x))"
+        b = " INNER JOIN c ON ((a.y = c.y))"
+        self.assertTrue(m.same_definition(f"SELECT * FROM {a}{b}", f"SELECT * FROM (({a}){b})"))
+        self.assertFalse(m.same_definition(f"SELECT * FROM {a}{b}", f"SELECT * FROM (({a}){b.replace('c.y','c.z')})"))
+        self.assertFalse(m.same_definition("SELECT (i+2)*3 FROM t", "SELECT i+2*3 FROM t"))
+
     def test_equivalence(self):
         self.assertTrue(m.same_definition('CREATE VIEW main."v" AS SELECT "id" FROM "t";',
                                           'CREATE VIEW v AS SELECT id FROM t'))

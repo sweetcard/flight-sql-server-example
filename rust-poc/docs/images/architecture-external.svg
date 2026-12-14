@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="470" viewBox="0 0 960 470">
+
+  <defs>
+    <style>
+      text { font-family: Noto Sans CJK SC, Heiti SC, Microsoft YaHei, sans-serif; }
+      .title { font-size: 18px; font-weight: 700; fill: #111827; }
+      .phase-badge { font-size: 13px; font-weight: 700; }
+      .node-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+      .node-title-w { font-size: 13.5px; font-weight: 700; fill: #FFFFFF; }
+      .node-sub { font-size: 11.5px; font-weight: 400; fill: #334155; }
+      .node-sub-w { font-size: 11.5px; font-weight: 400; fill: #E0ECFF; }
+      .divider-txt { font-size: 12.5px; font-weight: 700; fill: #92400E; }
+      .warn-title { font-size: 13px; font-weight: 700; fill: #92400E; }
+      .warn-sub { font-size: 11.5px; font-weight: 400; fill: #78350F; }
+      .edge-label { font-size: 11px; font-weight: 400; fill: #475569; }
+      .edge-label-warn { font-size: 11px; font-weight: 700; fill: #B45309; }
+    </style>
+    <marker id="tip-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#1D63DC"/>
+    </marker>
+    <marker id="tip-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0D9468"/>
+    </marker>
+    <marker id="tip-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="tip-gray" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="470" fill="#FFFFFF"/>
+
+  <text x="480" y="34" text-anchor="middle" class="title">计算无状态、元数据共享分布式架构示意图</text>
+
+  <!-- Top Row: Access Channels -->
+  <!-- Business Client -->
+  <rect x="34" y="58" width="276" height="68" rx="8" fill="#ECFDF5" stroke="#0D9468" stroke-width="1.6"/>
+  <text x="172" y="84" text-anchor="middle" class="node-title">业务应用 / 报表与分析端</text>
+  <text x="172" y="106" text-anchor="middle" class="node-sub">普通只读查询账号（业务面全面只读）</text>
+
+  <!-- LB -->
+  <line x1="310" y1="92" x2="346" y2="92" stroke="#1D63DC" stroke-width="2" marker-end="url(#tip-blue)"/>
+  <rect x="350" y="58" width="260" height="68" rx="8" fill="#1D63DC" stroke="#1E40AF" stroke-width="1.6"/>
+  <text x="480" y="84" text-anchor="middle" class="node-title-w">四层负载均衡（端口 31337）</text>
+  <text x="480" y="106" text-anchor="middle" class="node-sub-w">开启会话连接亲和，转发至多副本</text>
+
+  <!-- Publish & Monitoring -->
+  <rect x="650" y="58" width="276" height="68" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.6" stroke-dasharray="5 3"/>
+  <text x="788" y="84" text-anchor="middle" class="warn-title">受控发布系统 / 运维监控系统</text>
+  <text x="788" y="106" text-anchor="middle" class="warn-sub">独立管理接口（受控发布）与探活端口 8080</text>
+
+  <!-- Connectors down to Cluster -->
+  <line x1="480" y1="126" x2="480" y2="164" stroke="#1D63DC" stroke-width="2" marker-end="url(#tip-blue)"/>
+  <text x="492" y="150" text-anchor="start" class="edge-label">查询请求（会话亲和）</text>
+
+  <line x1="788" y1="126" x2="788" y2="164" stroke="#D97706" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#tip-orange)"/>
+  <text x="800" y="150" text-anchor="start" class="edge-label-warn">网络隔离管控</text>
+
+  <!-- Middle Tier: Stateless Compute Cluster -->
+  <rect x="34" y="168" width="892" height="134" rx="10" fill="#F8FAFC" stroke="#1D63DC" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <rect x="52" y="178" width="388" height="26" rx="13" fill="#EFF6FF" stroke="#1D63DC" stroke-width="1.2"/>
+  <text x="246" y="195.5" text-anchor="middle" class="phase-badge" fill="#1E40AF">无状态计算服务集群（支持裸机 / Docker / K8s 部署）</text>
+
+  <!-- Replica A -->
+  <rect x="52" y="216" width="264" height="72" rx="8" fill="#EFF6FF" stroke="#1D63DC" stroke-width="1.6"/>
+  <text x="184" y="242" text-anchor="middle" class="node-title">服务副本 A</text>
+  <text x="184" y="265" text-anchor="middle" class="node-sub">独立内存计算 + 独立本地临时盘</text>
+
+  <!-- Replica B -->
+  <rect x="348" y="216" width="264" height="72" rx="8" fill="#EFF6FF" stroke="#1D63DC" stroke-width="1.6"/>
+  <text x="480" y="242" text-anchor="middle" class="node-title">服务副本 B</text>
+  <text x="480" y="265" text-anchor="middle" class="node-sub">独立内存计算 + 独立本地临时盘</text>
+
+  <!-- Replica N -->
+  <rect x="644" y="216" width="264" height="72" rx="8" fill="#EFF6FF" stroke="#1D63DC" stroke-width="1.6"/>
+  <text x="776" y="242" text-anchor="middle" class="node-title">服务副本 N（按需水平扩展）</text>
+  <text x="776" y="265" text-anchor="middle" class="node-sub">独立内存计算 + 独立本地临时盘</text>
+
+  <!-- Connectors down to Storage Layer -->
+  <line x1="250" y1="302" x2="250" y2="346" stroke="#1D63DC" stroke-width="2" marker-end="url(#tip-blue)"/>
+  <text x="262" y="329" text-anchor="start" class="edge-label">启动校验结构 + 持续增量同步</text>
+
+  <line x1="710" y1="302" x2="710" y2="346" stroke="#0D9468" stroke-width="2" marker-end="url(#tip-green)"/>
+  <text x="722" y="329" text-anchor="start" class="edge-label">最小目录前缀只读访问</text>
+
+  <!-- Bottom Tier: Shared Metadata & Object Storage -->
+  <rect x="34" y="350" width="430" height="92" rx="8" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.6"/>
+  <text x="249" y="378" text-anchor="middle" class="node-title">共享元数据目录</text>
+  <text x="249" y="401" text-anchor="middle" class="node-sub">统一保存视图定义、字段说明、发布回执与单调版本状态</text>
+  <text x="249" y="422" text-anchor="middle" class="node-sub">生产仅执行只读结构校验，不执行建表或改表操作</text>
+
+  <rect x="496" y="350" width="430" height="92" rx="8" fill="#ECFDF5" stroke="#0D9468" stroke-width="1.6"/>
+  <text x="711" y="378" text-anchor="middle" class="node-title">对象存储数据层</text>
+  <text x="711" y="401" text-anchor="middle" class="node-sub">以列式数据格式统一存放业务数据，副本本地不落持久化库</text>
+  <text x="711" y="422" text-anchor="middle" class="node-sub">强制传输加密与证书校验，按最小业务目录前缀隔离访问</text>
+</svg>

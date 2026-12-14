@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="554" viewBox="0 0 960 554">
+
+  <defs>
+    <style>
+      text { font-family: Noto Sans CJK SC, Heiti SC, Microsoft YaHei, sans-serif; }
+      .title { font-size: 18px; font-weight: 700; fill: #111827; }
+      .phase-badge { font-size: 13px; font-weight: 700; }
+      .node-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+      .node-title-w { font-size: 13.5px; font-weight: 700; fill: #FFFFFF; }
+      .node-sub { font-size: 11.5px; font-weight: 400; fill: #334155; }
+      .node-sub-w { font-size: 11.5px; font-weight: 400; fill: #E0ECFF; }
+      .divider-txt { font-size: 12.5px; font-weight: 700; fill: #92400E; }
+      .warn-title { font-size: 13px; font-weight: 700; fill: #92400E; }
+      .warn-sub { font-size: 11.5px; font-weight: 400; fill: #78350F; }
+      .edge-label { font-size: 11px; font-weight: 400; fill: #475569; }
+      .edge-label-warn { font-size: 11px; font-weight: 700; fill: #B45309; }
+    </style>
+    <marker id="tip-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#1D63DC"/>
+    </marker>
+    <marker id="tip-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0D9468"/>
+    </marker>
+    <marker id="tip-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="tip-gray" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="554" fill="#FFFFFF"/>
+
+  <text x="480" y="34" text-anchor="middle" class="title">平滑迁移六步法全局流程图</text>
+
+  <!-- Phase 1 Container -->
+  <rect x="24" y="54" width="912" height="146" rx="10" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.2" stroke-dasharray="6 4"/>
+  <rect x="40" y="64" width="318" height="26" rx="13" fill="#ECFDF5" stroke="#0D9468" stroke-width="1.2"/>
+  <text x="199" y="81.5" text-anchor="middle" class="phase-badge" fill="#065F46">阶段一：不停服准备（不影响现役业务）</text>
+
+  <!-- Step 1 -->
+  <rect x="40" y="104" width="260" height="80" rx="8" fill="#ECFDF5" stroke="#0D9468" stroke-width="1.6"/>
+  <text x="170" y="128" text-anchor="middle" class="node-title">Step 1 资产摸底</text>
+  <text x="170" y="149" text-anchor="middle" class="node-sub">在线读取视图、字段说明与依赖关系</text>
+  <text x="170" y="168" text-anchor="middle" class="node-sub">业务方核准资产清单与访问范围</text>
+
+  <line x1="300" y1="144" x2="340" y2="144" stroke="#1D63DC" stroke-width="2" marker-end="url(#tip-blue)"/>
+
+  <!-- Step 2 -->
+  <rect x="344" y="104" width="272" height="80" rx="8" fill="#EFF6FF" stroke="#1D63DC" stroke-width="1.6"/>
+  <text x="480" y="128" text-anchor="middle" class="node-title">Step 2 问题处置</text>
+  <text x="480" y="149" text-anchor="middle" class="node-sub">本地表转存列式数据并重建同名视图</text>
+  <text x="480" y="168" text-anchor="middle" class="node-sub">清理非法命名，提前确认跨版本口径</text>
+
+  <line x1="616" y1="144" x2="656" y2="144" stroke="#1D63DC" stroke-width="2" marker-end="url(#tip-blue)"/>
+
+  <!-- Step 3 -->
+  <rect x="660" y="104" width="260" height="80" rx="8" fill="#EFF6FF" stroke="#1D63DC" stroke-width="1.6"/>
+  <text x="790" y="128" text-anchor="middle" class="node-title">Step 3 全量预迁移与核验</text>
+  <text x="790" y="149" text-anchor="middle" class="node-sub">按依赖顺序全量导入定义与字段说明</text>
+  <text x="790" y="168" text-anchor="middle" class="node-sub">定义、字段结构与查询计划 100% 一致</text>
+
+  <!-- Connector -->
+  <line x1="480" y1="200" x2="480" y2="272" stroke="#1D63DC" stroke-width="2.2" marker-end="url(#tip-blue)"/>
+
+  <!-- Stop-Write Divider -->
+  <line x1="24" y1="230" x2="210" y2="230" stroke="#D97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <line x1="750" y1="230" x2="936" y2="230" stroke="#D97706" stroke-width="2" stroke-dasharray="7 4"/>
+  <rect x="210" y="214" width="540" height="32" rx="16" fill="#FFFBEB" stroke="#D97706" stroke-width="1.6"/>
+  <text x="480" y="234.5" text-anchor="middle" class="divider-txt">业务停写切换窗口（预计 5~15 分钟：暂停源端变更并排空在途写入）</text>
+
+  <!-- Phase 2 Container -->
+  <rect x="24" y="276" width="912" height="148" rx="10" fill="#F8FAFC" stroke="#1D63DC" stroke-width="1.2" stroke-dasharray="6 4"/>
+  <rect x="40" y="286" width="236" height="26" rx="13" fill="#EFF6FF" stroke="#1D63DC" stroke-width="1.2"/>
+  <text x="158" y="303.5" text-anchor="middle" class="phase-badge" fill="#1E40AF">阶段二：停写切流与验收</text>
+
+  <!-- Step 4 -->
+  <rect x="40" y="326" width="260" height="82" rx="8" fill="#EFF6FF" stroke="#1D63DC" stroke-width="1.6"/>
+  <text x="170" y="350" text-anchor="middle" class="node-title">Step 4 增量同步</text>
+  <text x="170" y="371" text-anchor="middle" class="node-sub">仅同步窗口内新增与修改对象</text>
+  <text x="170" y="390" text-anchor="middle" class="node-sub">默认不自动删除，未纳管对象零误删</text>
+
+  <line x1="300" y1="367" x2="340" y2="367" stroke="#1D63DC" stroke-width="2" marker-end="url(#tip-blue)"/>
+
+  <!-- Step 5 -->
+  <rect x="344" y="326" width="272" height="82" rx="8" fill="#1D63DC" stroke="#1E40AF" stroke-width="1.6"/>
+  <text x="480" y="350" text-anchor="middle" class="node-title-w">Step 5 锁死权限与全量对账</text>
+  <text x="480" y="371" text-anchor="middle" class="node-sub-w">锁定管理权限，仅放行受控发布接口</text>
+  <text x="480" y="390" text-anchor="middle" class="node-sub-w">全部副本普通账号逐视图、计数、样本对账</text>
+
+  <line x1="616" y1="367" x2="656" y2="367" stroke="#0D9468" stroke-width="2" marker-end="url(#tip-green)"/>
+
+  <!-- Step 6 -->
+  <rect x="660" y="326" width="260" height="82" rx="8" fill="#ECFDF5" stroke="#0D9468" stroke-width="1.8"/>
+  <text x="790" y="350" text-anchor="middle" class="node-title">Step 6 灰度切流与签收</text>
+  <text x="790" y="371" text-anchor="middle" class="node-sub">内部验证 → 小流量 → 全量（应用重建连接）</text>
+  <text x="790" y="390" text-anchor="middle" class="node-sub">旧服务保持只读待命直至业务签收</text>
+
+  <!-- Rollback Connectors -->
+  <line x1="480" y1="424" x2="480" y2="464" stroke="#D97706" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#tip-orange)"/>
+  <text x="494" y="449" text-anchor="start" class="edge-label-warn">发现未解释的数据口径差异或持续异常</text>
+
+  <!-- Rollback Box -->
+  <rect x="24" y="468" width="912" height="68" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <text x="480" y="495" text-anchor="middle" class="warn-title">应急保障：独立回退能力（10 分钟内恢复旧服务）</text>
+  <text x="480" y="518" text-anchor="middle" class="warn-sub">立即停写止损并留存现场日志　→　核验只读待命旧服务　→　切回统一入口并重建连接　→　核对补偿后解冻</text>
+</svg>

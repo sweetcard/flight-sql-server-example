@@ -15,25 +15,20 @@
 
 ### 离线交付包目录结构
 
-```text
-容器离线包 (flight-sql-server-<tag>-linux-amd64-container.tar.gz)
-├── image/               # 离线容器镜像 tar
-├── docker-compose/      # Docker Compose 编排模板与 Nginx 四层代理配置
-├── helm/                # Kubernetes Helm Chart
-├── k8s/                 # 基础 K8s 清单参考
-├── migrations/          # catalog_v2_schema.sql（共享目录建表 SQL）
-├── tools/               # migrate_db_to_catalog.py（迁移与对账工具）
-└── docs/                # 本手册（内部版 + 对外版）
-
-裸机离线包 (flight-sql-server-<tag>-linux-amd64-standalone.tar.gz)
-├── bin/                 # flight_sql_server 可执行程序（Linux amd64）
-├── extensions/          # 预装的离线扩展目录（无需联网下载）
-├── systemd/             # systemd 服务单元与环境变量模板
-├── migrations/          # catalog_v2_schema.sql
-├── scripts/             # backup_database.sh
-├── tools/               # migrate_db_to_catalog.py
-└── docs/                # 本手册（内部版 + 对外版）
-```
+| 离线包类型 | 包含目录 | 用途说明 |
+|---|---|---|
+| **容器离线包**<br>`flight-sql-server-<tag>-linux-amd64-container.tar.gz` | `image/` | 离线容器镜像 tar |
+| | `docker-compose/` | Docker Compose 编排模板与 Nginx 四层代理配置 |
+| | `helm/`、`k8s/` | Kubernetes Helm Chart 与基础清单参考 |
+| | `migrations/` | `catalog_v2_schema.sql`（共享目录建表 SQL） |
+| | `tools/` | `migrate_db_to_catalog.py`（迁移与对账工具） |
+| | `docs/` | 本手册（内部版、对外版及高清插图 `docs/images/`） |
+| **裸机离线包**<br>`flight-sql-server-<tag>-linux-amd64-standalone.tar.gz` | `bin/` | `flight_sql_server` 可执行程序（Linux amd64） |
+| | `extensions/` | 预装离线扩展目录（无需联网下载） |
+| | `systemd/` | `systemd` 服务单元与环境变量模板 |
+| | `migrations/`、`scripts/` | `catalog_v2_schema.sql` 与备份脚本 `backup_database.sh` |
+| | `tools/` | `migrate_db_to_catalog.py`（迁移与对账工具） |
+| | `docs/` | 本手册（内部版、对外版及高清插图 `docs/images/`） |
 
 ---
 
@@ -66,7 +61,7 @@
 
 ```bash
 # 在目标服务器执行（替换为实际版本号）
-export VERSION="v2.0.1-rust-v2.0.2"
+export VERSION="v2.0.1-rust-v2.0.3"
 cd "/opt/releases/${VERSION}"
 sha256sum -c SHA256SUMS.txt
 
@@ -83,7 +78,7 @@ mkdir -p /tmp/duckdb_spill
 **情况 B：Docker / Kubernetes 部署**
 
 ```bash
-export VERSION="v2.0.1-rust-v2.0.2"
+export VERSION="v2.0.1-rust-v2.0.3"
 cd "/opt/releases/${VERSION}"
 sha256sum -c SHA256SUMS.txt
 
@@ -235,35 +230,16 @@ kubectl -n data-workshop get pods -o wide
 
 ### 迁移全局流程图
 
-```text
-【阶段一：不停服准备（可提前白天完成）】
-  Step 0 配置迁移机变量
-    ↓
-  Step 1 旧库摸底审计（只读，约 1 分钟）
-    ↓
-  Step 2 处置阻断项（物理表转文件 / 非法命名 / 跨版本字段确认）
-    ↓
-  Step 3 全量预迁移 + 全量核验（500+ 视图约 5~7 分钟）
-
-══════════════════════ 业务停写窗口开始（预计 5~15 分钟） ══════════════════════
-
-【阶段二：停写切换与锁死权限】
-  Step 4 冻结旧库写入 → 增量同步（diff，约 2 秒）
-    ↓
-  Step 5 逐台开启 ADMIN_RESTRICT_TO_MANAGED_ACTIONS=true → 只读账号全量对账
-    ↓
-  Step 6 灰度切流（内部验证 → 小流量 → 全量）并签收
-
-【应急预案（任意一步发现不可解释异常时立即执行）】
-  Step 7 停放量 → 切回保留待命的旧版 C++ 服务（10 分钟内恢复）
-```
+![旧版 C++ 平滑迁移到 Rust v2 全局流程图](./images/migration-flow-internal.png)
 
 > **为什么推荐在线抽取（`--source-flight`）而不是直接读旧 `.db` 文件？**
 > 现役旧版 C++ `1.4.0.3` 内嵌的是 DuckDB `v1.0.0`，新版 Rust 是 DuckDB `v2.0.1`。直接在线连旧服务（或由旧服务导出 JSON 中转）完全不受跨大版本 `.db` 存储文件格式差异影响，且全程只读、不锁旧库。
 
 ---
 
-### Step 0：准备迁移操作机与变量（一次性设置）
+### 阶段一：不停服准备（可提前白天完成）
+
+#### Step 0：准备迁移操作机与变量（一次性设置）
 
 迁移操作机需要安装 Python 3 及依赖包：`adbc-driver-flightsql`、`pyarrow`、`PyMySQL`（可提前离线安装）。然后在一个受保护的终端窗口中先配置好变量（避免在每条命令里反复手打）：
 
@@ -301,7 +277,7 @@ export ALLOWED_PREFIX="s3://my-bucket/lake/"
 
 ---
 
-### Step 1：【不停服】旧库摸底审计（约 1 分钟）
+#### Step 1：【不停服】旧库摸底审计（约 1 分钟）
 
 **执行角色**：运维 + DBA（纯只读，不影响旧服务任何业务）
 
@@ -324,11 +300,11 @@ python3 "$MIG_TOOL" \
 
 ---
 
-### Step 2：【不停服】处置审计发现的问题（按需执行）
+#### Step 2：【不停服】处置审计发现的问题（按需执行）
 
 如果 Step 1 全部为 0 告警，直接跳到 **Step 3**。否则按下面 4 张处置卡逐项处理：
 
-#### 处置卡 A：旧库有残留本地物理表（`Local Tables > 0`）
+**处置卡 A：旧库有残留本地物理表（`Local Tables > 0`）**
 > 如果该表仍需要实时写入，必须先迁走写入链路；如果仅作静态数据读取，按以下 3 步转为“对象存储列式文件 + 同名视图”：
 
 ```sql
@@ -345,20 +321,20 @@ ALTER TABLE "表名" RENAME TO "表名_legacy_bak";
 CREATE VIEW "表名" AS SELECT * FROM read_parquet('s3://my-bucket/lake/migrated/表名.parquet');
 ```
 
-#### 处置卡 B：非法命名、非 `main` schema、字面量表或通配符路径
+**处置卡 B：非法命名、非 `main` schema、字面量表或通配符路径**
 - **非 `main` schema 视图**：迁回 `main` 并更新上游引用（迁移工具默认拦截非 `main` 视图，禁止强行导入）。
 - **尾随空格 / 大小写重名**：清理视图名或列名末尾的空格，消除仅大小写不同的重名对象。
 - **字面量表引用（`FROM 's3://...'`）**：改写为标准 `FROM read_parquet('s3://...')`（新版安全策略禁止普通用户使用字面量表）。
 - **通配符路径（`*.parquet`）**：建议固化为明确的文件路径列表，并将路径纳入 `SANDBOX_ALLOWED_DIRECTORIES` 允许范围。
 
-#### 处置卡 C：两项跨版本（v1.0.0 → v2.0.1）数据差异提前确认
+**处置卡 C：两项跨版本（v1.0.0 → v2.0.1）数据差异提前确认**
 1. **列式 JSON 逻辑列类型变化（`VARCHAR` → `JSON`）**：旧版 `v1.0.0` 读出为 `VARCHAR` 的列，新版 `v2.0.1` 会识别为 `JSON`（核验阶段会明确报出涉及哪几个视图和哪几列）。
    - **稳妥做法（推荐，零重写数据）**：在对应视图中显式写 `CAST(字段名 AS VARCHAR) AS 字段名`，保持与旧版完全一致的字段类型契约；
    - **或接受新类型**：由应用/业务方确认下游驱动与报表完全兼容 `JSON` 类型后签字放行。
 2. **`DECIMAL(18,2)` 求 `AVG` 的末位浮点精度**：两个版本对定点数求平均时，`COUNT` 和 `SUM` 100% 一致，但 `AVG` 结果可能相差极小浮点末位（1 ULP）。如涉及高精度金额报表，切流前需按业务分组比对原值并确认舍入口径。
 3. *(注：连续 `INNER JOIN` 的左结合括号渲染差异，迁移工具已内置精确兼容，无需人工改 SQL。)*
 
-#### 处置卡 D（可选）：源/目标网络物理隔离时的离线 JSON 中转
+**处置卡 D（可选）：源/目标网络物理隔离时的离线 JSON 中转**
 如果迁移机无法同时连到旧集群和新集群：
 1. 在旧集群侧跑 Step 1 得到 `clean_snapshot.json`，计算 `sha256sum clean_snapshot.json > clean.sha256`；
 2. 先将底层对象存储数据同步到目标区；
@@ -366,7 +342,7 @@ CREATE VIEW "表名" AS SELECT * FROM read_parquet('s3://my-bucket/lake/migrated
 
 ---
 
-### Step 3：【不停服】全量预迁移与核验（500+ 视图约 5~7 分钟）
+#### Step 3：【不停服】全量预迁移与核验（500+ 视图约 5~7 分钟）
 
 **前置确认**：Step 2 处置完毕后，先重跑一次 Step 1 确认阻断项已清零；目标新集群已按第 2 章启动且 `/ready` 为 `200`（此时保持 `ADMIN_RESTRICT_TO_MANAGED_ACTIONS=false`）。
 
@@ -395,9 +371,11 @@ python3 "$MIG_TOOL" \
 
 ---
 
-### ══════════ 业务停写窗口开始（预计 5~15 分钟）══════════
+### 阶段二：停写切换与锁死权限（预计停写 5~15 分钟）
 
-### Step 4：【停写窗口】增量同步（约 2 秒）
+> **停写窗口起点**：从 Step 4 开始须暂停旧库全部视图/注释/发布写入并排空在途请求，直至 Step 5 四端全量对账通过并完成签收后再解除停写。
+
+#### Step 4：【停写窗口】增量同步（约 2 秒）
 
 **执行前必须确认**：
 - 已暂停所有对旧版服务的新建/修改/删除视图、改注释及后台数据发布任务；
@@ -426,7 +404,7 @@ python3 "$MIG_TOOL" \
 
 ---
 
-### Step 5：【停写窗口】锁死管理权限并执行最终全量对账
+#### Step 5：【停写窗口】锁死管理权限并执行最终全量对账
 
 **1. 滚动锁死生产管理权限**：
 将目标 Rust v2 集群所有副本的配置修改为：
@@ -462,7 +440,7 @@ python3 "$MIG_TOOL" \
 
 ---
 
-### Step 6：灰度切流与上线签收
+#### Step 6：灰度切流与上线签收
 
 1. **排空旧连接并切换入口**：按“内部运维验证 → 小比例业务流量 → 全量业务流量”逐步将应用入口切向新版四层负载均衡；应用需**重建连接并重新准备预编译语句**（新旧版本句柄不可混用）。
 2. **保留旧版待命**：旧版 C++ 服务与原 `.db` 文件**保持只读待命**（建议保留至少 24~72 小时观察期），经业务方签字确认稳定后再下线。
@@ -476,7 +454,7 @@ python3 "$MIG_TOOL" \
 
 ---
 
-### Step 7：应急回退（10 分钟内恢复旧服务）
+### 应急预案：Step 7 应急回退（10 分钟内恢复旧服务）
 
 **触发条件**：切流后出现数据口径异常、核心视图不可查、副本持续 `/ready != 200` 或权限异常。
 

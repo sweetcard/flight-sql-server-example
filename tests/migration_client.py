@@ -115,12 +115,13 @@ def schema():
 
 
 def startup():
-    for attempt in range(10):
+    for attempt in range(3):
         if startup_observed():
             return
         print('Waiting for OB audit visibility', attempt+1)
         time.sleep(2)
-    raise RuntimeError('missing startup SQL evidence')
+    print("Missing information_schema statements in OB audit sample")
+    sys.exit(42)
 
 
 def startup_observed():

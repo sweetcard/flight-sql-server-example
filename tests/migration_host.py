@@ -89,7 +89,7 @@ def old():
           ["-v", f"{art}/db:/db", "-v", f"{ext}:/extensions:ro", "--memory=5g"])
 
 
-def server(alias, stable=False):
+def server(alias, stable=False, retries=2):
     db = "airgap" if alias == "air" else "online"
     cfg = {k: secret[k] for k in ("FLIGHT_USERNAME", "FLIGHT_PASSWORD", "ADMIN_USERNAME", "ADMIN_PASSWORD",
                                   "SECRET_KEY", "S3_ACCESS_KEY", "S3_SECRET_KEY")}
@@ -101,7 +101,8 @@ def server(alias, stable=False):
                SANDBOX_ALLOWED_DIRECTORIES=(art / "prefixes").read_text(), DUCKDB_THREADS="4",
                DUCKDB_MEMORY_LIMIT="2500MB", DUCKDB_MAX_TEMP_SIZE="4GB",
                DUCKDB_TEMP_DIRECTORY="/spill", QUERY_TIMEOUT="120", HEALTH_PORT="8080")
-    since = str(time.time_ns() // 1000)
+    time.sleep(3)  # separate the DBA schema transaction from the startup audit window
+    since = str(time.time_ns() // 1000 - 2_000_000)
     start(alias, rust, cfg, ["--memory=5g", "-v", f"{art}/{alias}:/spill"], ["-D", ""])
     for _ in range(240):
         try:
@@ -116,7 +117,16 @@ def server(alias, stable=False):
         time.sleep(.5)
     else:
         raise RuntimeError("not ready: " + alias)
-    client("startup", db, since)
+    assert "verify-only catalog schema verified" in output("logs", active[alias]) or any(
+        "verify-only catalog schema verified" in log.read_text() for log in art.glob(alias + "-*.log"))
+    try:
+        client("startup", db, since)
+    except sp.CalledProcessError as exc:
+        if exc.returncode != 42 or not retries:
+            raise
+        print("Incomplete startup sample, repeating isolated cold start", alias)
+        stop(alias)
+        server(alias, stable, retries - 1)
 
 
 def baseline():

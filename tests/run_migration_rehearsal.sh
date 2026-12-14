@@ -17,6 +17,6 @@ echo "LOG $PWD/$log"
   date -u
   sha256sum tests/{run_migration_rehearsal.sh,migration_host.py,migration_client.py} \
     "$MIGRATION_CODE"/{scripts/migrate_db_to_catalog.py,scripts/tests/test_migrate_db_to_catalog.py,rust-poc/migrations/catalog_v2_schema.sql}
-  python3 -B -u tests/migration_host.py
+  python3 -B -u tests/migration_host.py || exit $?
   echo ALL_MIGRATION_REHEARSAL_GATES_EXIT_0
 } 2>&1 | tee "$log"

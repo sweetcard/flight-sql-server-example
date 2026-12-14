@@ -1,7 +1,9 @@
 """Run the evaluation harness from its /ssd workspace. No published ports."""
 import hashlib
-import json
 import os
+import re
+import shutil
+import tempfile
 from pathlib import Path
 import secrets
 import subprocess as sp
@@ -14,8 +16,13 @@ E = os.environ
 root = Path.cwd()
 assert root.resolve().is_relative_to("/ssd")
 run = "migration-" + E["RUN_ID"].lower()
-art = root / "results" / run
-art.mkdir(mode=0o700)
+evidence = root / "results" / run
+evidence.mkdir(mode=0o700)
+assert sp.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", "/dev/shm"], text=True).strip() == "tmpfs"
+scratch = tempfile.TemporaryDirectory(prefix=run+"-", dir="/dev/shm")
+art = Path(scratch.name)  # includes large source objects, never bind these to results
+if not __debug__:
+    raise RuntimeError("rehearsal requires assertions")
 code = Path(E["MIGRATION_CODE"]).resolve()
 legacy = E["LEGACY_IMAGE"]
 assert legacy.endswith(":1.4.0.3")
@@ -48,7 +55,7 @@ def client(mode, *args):
         env["LIVE_PROJECT"] = E["LIVE_PROJECT"]
 
     docker("run", "--rm", "--network", E["LIVE_NETWORK"] if export else run,
-           "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{art}:/out",
+           "--user", f"{os.getuid()}:{os.getgid()}", "--tmpfs", "/tmp:rw,size=2g", "-v", f"{art}:/out",
            "-v", f"{code}:/code:ro", "-v", f"{root}/tests/migration_client.py:/client.py:ro",
            *[x for k in env for x in ("-e", k)], runner, "python3", "-Bu", "/client.py", mode, *args, env=env)
 
@@ -56,12 +63,14 @@ def client(mode, *args):
 def start(alias, image, env, options=(), command=()):
     name = run + "-" + alias
     container = docker("run", "--rm", "--network", run, "--name", name, "--network-alias", alias,
-                       *options, *[x for k in env for x in ("-e", k)], "-d", image, *command,
+                       "--log-opt", "max-size=2m", "--log-opt", "max-file=1",
+                       "--tmpfs", "/tmp:rw,exec,size=1g", *options, *[x for k in env for x in ("-e", k)], "-d", image, *command,
                        env=env, stdout=sp.PIPE).stdout.strip()
     active[alias] = container
     with (art / f"{alias}-{time.time_ns()}.log").open("w") as stream:
         logs.append(sp.Popen(["docker", "logs", "-f", container], stdout=stream, stderr=sp.STDOUT))
-    print("START", name, container, image)
+    mounts = output("inspect", "-f", "{{json .HostConfig.Tmpfs}}", container)
+    print("START", name, container, image, mounts)
 
 
 def stop(alias):
@@ -76,7 +85,7 @@ def stop(alias):
     raise RuntimeError("still running: " + container)
 
 
-def old():
+def old(snapshot=None):
     ext = Path(E["LEGACY_EXTENSIONS"]).resolve()
     for name in ("json", "httpfs"):
         f = ext / (name + ".duckdb_extension")
@@ -84,9 +93,15 @@ def old():
     init = ("LOAD '/extensions/httpfs.duckdb_extension'; LOAD '/extensions/json.duckdb_extension'; "
             "CREATE SECRET migration (TYPE S3, ENDPOINT 'store:9000', USE_SSL false, URL_STYLE 'path', "
             f"REGION 'us-east-1', KEY_ID '{secret['S3_ACCESS_KEY']}', SECRET '{secret['S3_SECRET_KEY']}');")
+    options = ["--tmpfs", "/db:rw,size=2g,uid=1001,gid=1001", "-v", f"{ext}:/extensions:ro", "--memory=7g"]
+    command = []
+    if snapshot:
+        options.extend(["-v", f"{snapshot}:/snapshot.db:ro", "--entrypoint", "/bin/sh"])
+        command = ["-ec", "cp /snapshot.db /db/legacy.db && chmod 600 /db/legacy.db && "
+                   "sha256sum /db/legacy.db && exec scripts/start_flight_sql_slim.sh"]
     start("legacy", legacy, dict(DATABASE_FILENAME="/db/legacy.db", PRINT_QUERIES="0",
           FLIGHT_USERNAME="legacy", FLIGHT_PASSWORD=secret["OLD_PASS"], INIT_SQL_COMMANDS=init),
-          ["-v", f"{art}/db:/db", "-v", f"{ext}:/extensions:ro", "--memory=5g"])
+          options, command)
 
 
 def server(alias, stable=False, retries=2):
@@ -103,7 +118,7 @@ def server(alias, stable=False, retries=2):
                DUCKDB_TEMP_DIRECTORY="/spill", QUERY_TIMEOUT="120", HEALTH_PORT="8080")
     time.sleep(3)  # separate the DBA schema transaction from the startup audit window
     since = str(time.time_ns() // 1000 - 2_000_000)
-    start(alias, rust, cfg, ["--memory=5g", "-v", f"{art}/{alias}:/spill"], ["-D", ""])
+    start(alias, rust, cfg, ["--memory=8g", "--tmpfs", "/spill:rw,size=4g,uid=999,gid=999"], ["-D", ""])
     for _ in range(240):
         try:
             if output("exec", active[alias], "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
@@ -130,9 +145,14 @@ def server(alias, stable=False, retries=2):
 
 
 def baseline():
+    states = {}
     for suffix in ("oceanbase", "flight-pod-1", "flight-pod-2", "flight-pod-3"):
         name = E["LIVE_PROJECT"] + "-" + suffix + "-1"
-        print("LIVE", name, output("inspect", "--format", "{{.Id}} {{.State.StartedAt}} {{.RestartCount}}", name))
+        states[name] = output("inspect", "--format",
+                              "{{.Id}} {{.State.StartedAt}} {{.RestartCount}} {{.State.Health.Status}}", name)
+        print("LIVE", name, states[name])
+        assert states[name].endswith(" 0 healthy")
+    return states
 
 
 def stage(number):
@@ -140,7 +160,8 @@ def stage(number):
 
 
 began = time.monotonic()
-baseline()
+since = int(time.time())
+initial = baseline()
 docker("run", "--rm", "--network", "none", "-v", f"{code}:/code:ro", runner,
        "python3", "-B", "/code/scripts/tests/test_migrate_db_to_catalog.py")
 client("export")
@@ -149,27 +170,24 @@ try:
     assert output("network", "inspect", "--format", "{{.Internal}}", run) == "true"
     for image in (legacy, ob, minio, rust, runner):
         print(image, output("image", "inspect", "-f", "{{.Id}}", image))
-    for subdir in ("db", "ob", "data", "a", "b", "air"):
-        (art / subdir).mkdir()
-    docker("run", "--rm", "--network", "none", "-v", f"{art}:/work", "--entrypoint", "bash", ob,
-           "-ec", "chown 1001:1001 /work/db && chown 999:999 /work/{a,b,air}")
     template = output("run", "--rm", "--network", "none", "--entrypoint", "bash", ob,
                       "-c", "cat templates/observer-template.yaml")
     assert "home_path: /root/ob/observer" in template
     (art / "ob.yaml").write_text(template.replace("home_path: /root/ob/observer",
                                                   "home_path: /root/ob/observer/store/instance")+"\n")
-    start("db", ob, dict(MODE="mini", OB_MEMORY_LIMIT="6G", OB_SYSTEM_MEMORY="1G", OB_DATAFILE_SIZE="5G",
-          OB_LOG_DISK_SIZE="6G", OB_TENANT_NAME="test", OB_ROOT_PASSWORD=secret["OB_PASS"],
+    start("db", ob, dict(MODE="mini", OB_MEMORY_LIMIT="6G", OB_SYSTEM_MEMORY="1G", OB_DATAFILE_SIZE="2G",
+          OB_LOG_DISK_SIZE="4G", OB_TENANT_NAME="test", OB_ROOT_PASSWORD=secret["OB_PASS"],
           OB_TENANT_PASSWORD=secret["OB_PASS"], OB_SYS_PASSWORD=secret["OB_PASS"]),
-          ["--memory=12g", "--ulimit", "nofile=65535:65535", "--ulimit", "stack=-1:-1",
+          ["--memory=20g", "--ulimit", "nofile=65535:65535", "--ulimit", "stack=-1:-1",
            "-v", f"{art}/ob.yaml:/root/templates/observer-template.yaml:ro",
-           "-v", f"{art}/ob:/root/ob/observer/store"])
+           "--tmpfs", "/root/ob/observer/store:rw,exec,size=12g"])
     start("store", minio, dict(MINIO_ROOT_USER=secret["S3_ACCESS_KEY"], MINIO_ROOT_PASSWORD=secret["S3_SECRET_KEY"]),
-          ["-v", f"{art}/data:/data"], ["server", "/data"])
+          ["--tmpfs", "/data:rw,size=4g"], ["server", "/data"])
     old()
     stage(1)
     client("seed")
     client("schema")
+    print("OB 2G/4G", output("exec", active["db"], "df", "-h", "/root/ob/observer/store"))
     server("a")
     server("b")
     client("audit")
@@ -189,20 +207,29 @@ try:
     stage(6)
     stop("a")
     stop("b")
+    stop("db")
+    # The writer has checkpointed and is quiescent. A tmpfs disappears on stop.
+    snapshot = art / "snapshot.db"
+    def legacy_hash():
+        return output("exec", active["legacy"], "sh", "-ec",
+                      "test ! -s /db/legacy.db.wal && sha256sum /db/legacy.db").split()[0]
+
+    original = legacy_hash()
+    # docker cp cannot see this daemon's tmpfs. Stream raw bytes from the
+    # running mount namespace, without a TTY or text decoding.
+    with snapshot.open("xb") as stream:
+        sp.run(["docker", "exec", active["legacy"], "cat", "/db/legacy.db"], stdout=stream, check=True)
+    assert original == hashlib.sha256(snapshot.read_bytes()).hexdigest() == legacy_hash()
+    print("CHECKPOINT no WAL", snapshot.stat().st_size, original)
+    snapshot.chmod(0o444)  # private parent; read-only bind to the two different image users
     stop("legacy")
-    docker("run", "--rm", "--network", "none", "--user", "1001:1001", "--entrypoint", "bash",
-           "-v", f"{art}/db:/db", ob, "-ec",
-           "test ! -s /db/legacy.db.wal && cp /db/legacy.db /db/snapshot.db && sha256sum /db/*.db")
-    offline = sp.run(["docker", "run", "--rm", "--network", "none", "--user", "1001:1001",
-                      "-v", f"{art}/db:/db:ro", "--entrypoint", "duckdb", rust, "-readonly", "/db/snapshot.db",
-                      "-csv", "-c", "SELECT version(),count(*) FROM duckdb_views() WHERE NOT internal"],
-                     capture_output=True, text=True)
-    print("OFFLINE 2.0.1", offline.returncode, offline.stdout, offline.stderr)
-    if offline.returncode:
-        assert "storage" in offline.stderr.lower() or "version" in offline.stderr.lower()
-    else:
-        assert "v2.0.1," + (art/"count").read_text() in offline.stdout
-    old()
+    offline = output("run", "--rm", "--network", "none", "--user", "1001:1001",
+                     "-v", f"{snapshot}:/snapshot.db:ro", "--entrypoint", "duckdb", rust,
+                     "-readonly", "/snapshot.db", "-csv", "-c",
+                     "SELECT version(),count(*) FROM duckdb_views() WHERE NOT internal")
+    print("OFFLINE 2.0.1", offline)
+    assert offline.splitlines()[-1] == "v2.0.1," + (art/"count").read_text()
+    old(snapshot)
     client("rollback")
 finally:
     for alias in list(active)[::-1]:
@@ -214,6 +241,22 @@ finally:
         log.wait(timeout=30)
     docker("network", "remove", run)
     assert not active
-    baseline()
+    assert not output("ps", "-aq", "--filter", "name=" + run)
+    assert not output("network", "ls", "-q", "--filter", "name=" + run)
+    assert baseline() == initial
     client("baseline")
+    journal = sp.check_output(["journalctl", "-k", "--since", f"@{since}", "--no-pager", "-q"], text=True)
+    faults = [line for line in journal.splitlines() if "nvme0" in line and
+              re.search(r"timeout|timed out|I/O error", line, re.I)]
+    print("KERNEL since", since, "until", int(time.time()), "lines", len(journal.splitlines()),
+          "nvme0 timeouts/errors", len(faults))
+    # Only small evidence may leave RAM. Never archive raw objects or database directories.
+    files = [f for f in art.iterdir() if f.suffix in (".log", ".json") or f.name in ("snapshot.db", "count")]
+    size = sum(f.stat().st_size for f in files)
+    print("Evidence bytes", size)
+    assert size < 19 * 1024**2
+    for f in files:
+        shutil.copyfile(f, evidence / f.name)
+    scratch.cleanup()
+    assert journal.strip() and not faults, faults[:3]
 print("CLEANED", run, "total_s", round(time.monotonic()-began, 2))

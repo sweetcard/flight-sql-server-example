@@ -281,11 +281,40 @@ def preserve_legacy_types():
         assert storage.get_object(Bucket=u.netloc, Key=u.path[1:])["Body"].read() == data
 
 
+def average_fixture():
+    # Scope this rehearsal-only conversion to the audited definition. No
+    # generic rewrite of AVG, no tolerance in the migration verifier.
+    views = json.loads((out/"raw.json").read_text())["views"]
+    sql_hash = "32a92eb470a0802fa9801a08c0f58751d1d09b1977ab9fd7c2b54f0262832dd5"
+    [(name, rec)] = [(n, r) for n, r in views.items() if digest(r["sql"].encode()) == sql_hash]
+    assert ["premium", "DECIMAL(18,2)"] in views["ds_policy_fact"]["columns"]
+    return name, rec
+
+
+def average_rows(conn, name):
+    rows = m.flight_query(conn, f"SELECT * FROM {m.quote_ident(name)} ORDER BY ALL ASC NULLS LAST")
+    assert len(rows) == 84
+    return rows
+
+
+def preserve_legacy_average(conn):
+    name, rec = average_fixture()
+    before = average_rows(conn, name)
+    assert rec["sql"].count("avg(premium)") == 1
+    # v1.0.0 divides the unscaled sum by the scaled non-null count.
+    formula = "CAST(sum(premium * 100) AS DOUBLE) / (100 * count(premium))"
+    rec["sql"] = rec["sql"].replace("avg(premium)", formula)
+    assert m.apply_view_set(conn, {name: rec}) == (1, 1, [])
+    assert average_rows(conn, name) == before
+    print("PRESERVE AVG legacy exact groups", len(before), digest(repr(before).encode()))
+
+
 def apply():
     preserve_legacy_types()
     with connect("legacy") as c:
         def q(sql):
             return m.flight_query(c, sql)
+        preserve_legacy_average(c)
         q(f"COPY (SELECT * FROM t_legacy_local_orders) TO '{file}' (FORMAT PARQUET)")
         data = q("SELECT * FROM t_legacy_local_orders ORDER BY id")
         assert data == q(f"SELECT * FROM read_parquet('{file}') ORDER BY id")
@@ -303,7 +332,7 @@ def apply():
     for key in ("local_tables","outside_allowed_prefix","incompatible_or_needs_rewrite","non_main_schemas"):
         assert not report[key], key
     cli("apply", *manifest, "--smoke-explain")
-    cli("verify")
+    cli("verify", "--smoke-explain")
 
 
 def air():
@@ -381,6 +410,13 @@ def verify():
     cli("audit", "--export-json", "/out/final.json")
     count = len(json.loads((out/"final.json").read_text())["views"])
     (out/"count").write_text(str(count))
+    name, _ = average_fixture()
+    with connect("legacy") as c:
+        expected = average_rows(c, name)
+    for alias in ("a", "b"):
+        with closing(m.connect_flight(f"grpc://{alias}:31337", env["FLIGHT_USERNAME"], env["FLIGHT_PASSWORD"])) as c:
+            assert average_rows(c, name) == expected
+            print("AVG reader", alias, "exact groups", len(expected), digest(repr(expected).encode()))
     cli("verify", "--verify-catalog-mysql-url", f"mysql://audit_online%40test:{env['OB_PASS']}@db:2881/online",
         "--reader-user", env["FLIGHT_USERNAME"], "--reader-password", env["FLIGHT_PASSWORD"],
         "--verify-reader-flights", "grpc://a:31337,grpc://b:31337", "--sample-compare", str(count), target=None)

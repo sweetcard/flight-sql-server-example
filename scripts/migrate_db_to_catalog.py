@@ -18,6 +18,9 @@ import collections
 import datetime
 import json
 import os
+import re
+from contextlib import closing
+from urllib.parse import unquote, urlsplit
 import sys
 import time
 from typing import Dict, List, Optional, Set, Tuple
@@ -43,6 +46,31 @@ ASCII_SQL_KEYWORDS: Set[str] = {
 def ascii_upper(s: str) -> str:
     """ASCII-only uppercase that NEVER folds Unicode characters like `ß` -> `SS` (closes P0-08 M12)."""
     return "".join(chr(ord(c) - 32) if "a" <= c <= "z" else c for c in s)
+
+
+_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def ascii_lower(s: str) -> str:
+    return s.translate(_LOWER)
+
+
+def within(name, prefix):
+    return ascii_lower(name).startswith(ascii_lower(prefix))
+
+
+def aligned(records, names):
+    """Retain original spellings, but line up corresponding identifiers for comparisons."""
+    preferred = {ascii_lower(n): n for n in names}
+    result = {}
+    seen = set()
+    for name, record in records.items():
+        key = ascii_lower(name)
+        if key in seen:
+            raise ValueError(f"ASCII name collision: {name}")
+        seen.add(key)
+        result[preferred.get(key, name)] = record
+    return result
 
 
 def quote_ident(name: str) -> str:
@@ -231,6 +259,28 @@ def normalize_sql_for_diff(sql: str) -> str:
     return " ".join(parts)
 
 
+def definition_tokens(sql):
+    # Separate parity from the byte contract used by existing v3 manifests.
+    tokens = [(k, t) for k, t, *_ in tokenize_sql(normalize_view_sql(sql))
+              if k not in ("COMMENT", "SPACE")]
+    if tokens[:4] == [("WORD", w) for w in ("CREATE", "OR", "REPLACE", "VIEW")] and len(tokens) > 4:
+        if (len(tokens) > 6 and ascii_lower(unquote_ident(*tokens[4])) == "main"
+                and tokens[5][1] == "."):
+            del tokens[4:6]
+        tokens[4] = ("NAME", ascii_lower(unquote_ident(*tokens[4])))
+    for i, (kind, text) in enumerate(tokens):
+        if kind == "IDENT":
+            name = unquote_ident(kind, text)
+            if (re.fullmatch(r"[^\W\d]\w*", name)
+                    and ascii_upper(name) not in ASCII_SQL_KEYWORDS | {"CURRENT_DATE", "CURRENT_TIMESTAMP", "CURRENT_TIME", "DEFAULT"}):
+                tokens[i] = ("WORD", name)
+    return tokens
+
+
+def same_definition(left, right):
+    return definition_tokens(left) == definition_tokens(right)
+
+
 def compute_view_sql_sha256(sql: str) -> str:
     import hashlib
     return hashlib.sha256(normalize_sql_for_diff(sql).encode("utf-8")).hexdigest()
@@ -275,13 +325,31 @@ def flight_exec_ddl(conn, sql: str) -> None:
         cur.fetchall()
 
 
+def name_issues(snap):
+    seen = {}
+    collisions = list(snap.get("collisions", []))
+    trailing = []
+    for name, rec in snap["views"].items():
+        key = ascii_lower(name)
+        if key in seen:
+            collisions.append(f"{seen[key]} vs {name}")
+        seen[key] = name
+        if name.endswith(" "):
+            trailing.append({"view": name})
+        columns = {col[0] for col in rec.get("columns", [])} | set(rec.get("column_comments", {}))
+        for column in sorted(columns):
+            if column.endswith(" "):
+                trailing.append({"view": name, "column": column})
+    return collisions, trailing
+
+
 def validate_snapshot_schemas(snap: dict, allow_non_main_schema: bool = False) -> None:
     """Enforce single-schema `'main'` contract across BOTH live extraction AND `--source-json` (closes P1-05 M16)."""
     if allow_non_main_schema:
         return
     non_main: Set[str] = set()
     for vname, rec in (snap.get("views") or {}).items():
-        sch = (rec.get("schema_name") or "main").strip()
+        sch = ascii_lower(rec.get("schema_name") or "main")
         if sch != "main":
             non_main.add(f"{sch}.{vname}")
     if non_main:
@@ -290,6 +358,11 @@ def validate_snapshot_schemas(snap: dict, allow_non_main_schema: bool = False) -
             f"Rust v2 stateless catalog currently manages only 'main' schema. "
             f"Refusing mutation before sending any DDL."
         )
+
+
+    collisions, trailing = name_issues(snap)
+    if collisions or trailing:
+        raise ValueError(f"ASCII collisions={collisions}, trailing_spaces={trailing}. No DDL sent.")
 
 
 def extract_from_duckdb_conn(
@@ -312,18 +385,19 @@ def extract_from_duckdb_conn(
         "SELECT database_name, schema_name, table_name, estimated_size "
         "FROM duckdb_tables() WHERE NOT internal ORDER BY database_name, schema_name, table_name"
     )
-    try:
-        macro_rows = query_fn(
-            "SELECT schema_name, function_name, function_type "
-            "FROM duckdb_functions() WHERE NOT internal AND function_type IN ('macro', 'table_macro') "
-            "ORDER BY function_name"
-        )
-    except Exception:
-        macro_rows = []
+    macro_rows = query_fn(
+        "SELECT schema_name, function_name, function_type "
+        "FROM duckdb_functions() WHERE NOT internal AND function_type IN ('macro', 'table_macro') "
+        "ORDER BY function_name"
+    )
 
     # Key column metadata by (database_name, schema_name, table_name) (P1-05)
     col_comments_map: Dict[Tuple[str, str, str], Dict[str, str]] = collections.defaultdict(dict)
     col_schema_map: Dict[Tuple[str, str, str], List[List[str]]] = collections.defaultdict(list)
+    view_ids = collections.defaultdict(list)
+    for db, sch, name, *_ in views_rows:
+        ident = (db or "", sch or "main", name)
+        view_ids[tuple(map(ascii_lower, ident))].append(ident)
     for row in col_rows:
         if len(row) == 6:
             db, sch, tname, cname, dtype, comment = row
@@ -332,10 +406,14 @@ def extract_from_duckdb_conn(
             dtype = ""
         db_key = db or ""
         sch_key = sch or "main"
+        identity = (db_key, sch_key, tname)
+        matches = view_ids.get(tuple(map(ascii_lower, identity)), [])
+        if len(matches) == 1:
+            identity = matches[0]
         if dtype:
-            col_schema_map[(db_key, sch_key, tname)].append([str(cname), str(dtype)])
+            col_schema_map[identity].append([str(cname), str(dtype)])
         if comment is not None:
-            col_comments_map[(db_key, sch_key, tname)][str(cname)] = str(comment)
+            col_comments_map[identity][str(cname)] = str(comment)
 
     views: Dict[str, dict] = {}
     non_main_schemas: Set[str] = set()
@@ -343,12 +421,12 @@ def extract_from_duckdb_conn(
     collisions: List[str] = []
 
     for db_name, schema_name, vname, sql, comment in views_rows:
-        if view_prefix and not vname.startswith(view_prefix):
+        if view_prefix and not within(vname, view_prefix):
             continue
         db_key = db_name or ""
         sch = schema_name or "main"
         schemas_seen.add(sch)
-        if sch != "main":
+        if ascii_lower(sch) != "main":
             non_main_schemas.add(sch)
         if vname in views:
             prev = views[vname]
@@ -366,14 +444,9 @@ def extract_from_duckdb_conn(
             "columns": list(col_schema_map.get((db_key, sch, vname), [])),
         }
 
-    if collisions:
-        raise ValueError(
-            f"Duplicate view names across different catalogs/schemas detected (stateless catalog is single-schema 'main'): {collisions}"
-        )
-
     local_tables = []
     for db_name, schema_name, tname, est_size in table_rows:
-        if view_prefix and not tname.startswith(view_prefix):
+        if view_prefix and not within(tname, view_prefix):
             continue
         local_tables.append(
             {
@@ -399,6 +472,7 @@ def extract_from_duckdb_conn(
             "schemas": sorted(schemas_seen) or ["main"],
         },
         "views": views,
+        "collisions": collisions,
         "local_tables": local_tables,
         "non_main_schemas": sorted(non_main_schemas),
         "custom_macros": macros,
@@ -420,7 +494,7 @@ def resolve_effective_scope(source_snap: dict, cli_prefix: str) -> str:
                 f"but CLI --view-prefix is empty (would enumerate unscoped target views!). "
                 f"Pass --view-prefix '{snap_prefix}' explicitly."
             )
-        if not cli_prefix.startswith(snap_prefix):
+        if not within(cli_prefix, snap_prefix):
             raise ValueError(
                 f"Scope mismatch (P0-07): CLI --view-prefix '{cli_prefix}' is outside snapshot scope '{snap_prefix}'."
             )
@@ -451,7 +525,7 @@ def load_source_snapshot(args) -> dict:
             eff_prefix = resolve_effective_scope(snap, args.view_prefix)
         else:
             # In audit mode, if narrowing an existing snapshot with --view-prefix, verify compatibility!
-            if snap_prefix and args.view_prefix and not args.view_prefix.startswith(snap_prefix):
+            if snap_prefix and args.view_prefix and not within(args.view_prefix, snap_prefix):
                 raise ValueError(
                     f"Scope mismatch (P0-07): CLI --view-prefix '{args.view_prefix}' conflicts with snapshot scope '{snap_prefix}'."
                 )
@@ -459,11 +533,11 @@ def load_source_snapshot(args) -> dict:
 
         if eff_prefix:
             snap["views"] = {
-                k: v for k, v in (snap.get("views") or {}).items() if k.startswith(eff_prefix)
+                k: v for k, v in (snap.get("views") or {}).items() if within(k, eff_prefix)
             }
             snap["local_tables"] = [
                 t for t in (snap.get("local_tables") or [])
-                if t.get("table_name", "").startswith(eff_prefix)
+                if within(t.get("table_name", ""), eff_prefix)
             ]
 
         # P0-07 (M01-M02): ALWAYS recompute & persist effective scope on the snapshot so any
@@ -476,7 +550,7 @@ def load_source_snapshot(args) -> dict:
             "full_export": bool(snap_full and not eff_prefix),
             "schemas": schemas_seen,
         }
-        snap["non_main_schemas"] = sorted(s for s in schemas_seen if s != "main")
+        snap["non_main_schemas"] = sorted(s for s in schemas_seen if ascii_lower(s) != "main")
 
         # P1-05 (M16): Enforce single-schema 'main' check on JSON inputs BEFORE sending any DDL!
         validate_snapshot_schemas(snap, allow_non_main_schema=allow_non_main)
@@ -519,117 +593,88 @@ def load_source_snapshot(args) -> dict:
     raise ValueError("One of --source-flight, --source-db, or --source-json is required")
 
 
+def compact_tokens(sql):
+    return [(kind, text) for kind, text, *_ in tokenize_sql(sql) if kind not in ("SPACE", "COMMENT")]
+
+
+def parentheses(tokens):
+    stack, pairs = [], {}
+    for i, (_, token) in enumerate(tokens):
+        if token == "(":
+            stack.append(i)
+        elif token == ")" and stack:
+            pairs[stack.pop()] = i
+    return pairs
+
+
 def extract_dependencies(view_name: str, sql: str, known_views: Set[str]) -> List[str]:
-    """Lexer-based relation dependency extractor (closes P2-02)."""
-    lower_map = {k.lower(): k for k in known_views}
-    self_lower = view_name.lower()
+    names = {ascii_lower(n): n for n in known_views}
+    tokens = compact_tokens(sql)
+    pairs = parentheses(tokens)
+    deps = set()
 
-    tokens = [t for t in tokenize_sql(sql) if t[0] not in ("SPACE", "COMMENT")]
+    def word(i):
+        return ascii_upper(tokens[i][1]) if i < len(tokens) else ""
 
-    paren_depth = 0
-    saw_view = False
-    body_start = 0
-    for idx, (kind, text, _s, _e) in enumerate(tokens):
-        if kind == "SYMBOL" and text == "(":
-            paren_depth += 1
-        elif kind == "SYMBOL" and text == ")":
-            paren_depth = max(0, paren_depth - 1)
-        elif paren_depth == 0 and kind == "WORD":
-            u = ascii_upper(text)
-            if not saw_view and u == "VIEW":
-                saw_view = True
-            elif saw_view and u == "AS":
-                body_start = idx + 1
-                break
+    def ident(i):
+        return ascii_lower(unquote_ident(*tokens[i]))
 
-    body = tokens[body_start:]
-
-    cte_names: Set[str] = set()
-    i = 0
-    if body and body[0][0] == "WORD" and ascii_upper(body[0][1]) == "WITH":
-        i = 1
-        if i < len(body) and body[i][0] == "WORD" and ascii_upper(body[i][1]) == "RECURSIVE":
+    def scan(i, end, inherited):
+        hidden = set(inherited)
+        if word(i) == "WITH":
             i += 1
-        while i < len(body):
-            if body[i][0] in ("WORD", "IDENT"):
-                cte_name = unquote_ident(body[i][0], body[i][1]).lower()
-                j = i + 1
-                if j < len(body) and body[j][0] == "SYMBOL" and body[j][1] == "(":
-                    d = 1
-                    j += 1
-                    while j < len(body) and d > 0:
-                        if body[j][0] == "SYMBOL" and body[j][1] == "(":
-                            d += 1
-                        elif body[j][0] == "SYMBOL" and body[j][1] == ")":
-                            d -= 1
-                        j += 1
-                if j < len(body) and body[j][0] == "WORD" and ascii_upper(body[j][1]) == "AS":
-                    cte_names.add(cte_name)
-                    j += 1
-                    if j < len(body) and body[j][0] == "WORD" and ascii_upper(body[j][1]) in ("NOT", "MATERIALIZED"):
-                        while j < len(body) and not (body[j][0] == "SYMBOL" and body[j][1] == "("):
-                            j += 1
-                    if j < len(body) and body[j][0] == "SYMBOL" and body[j][1] == "(":
-                        d = 1
-                        j += 1
-                        while j < len(body) and d > 0:
-                            if body[j][0] == "SYMBOL" and body[j][1] == "(":
-                                d += 1
-                            elif body[j][0] == "SYMBOL" and body[j][1] == ")":
-                                d -= 1
-                            j += 1
-                    if j < len(body) and body[j][0] == "SYMBOL" and body[j][1] == ",":
-                        i = j + 1
-                        continue
-            break
-
-    clause_terminators = {
-        "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET", "QUALIFY",
-        "WINDOW", "UNION", "INTERSECT", "EXCEPT", "SELECT", "ON", "USING",
-        "SET", "VALUES", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL",
-        "SEMI", "ANTI", "POSITIONAL", "ASOF", "JOIN", "PIVOT", "UNPIVOT",
-    }
-    deps: Set[str] = set()
-    n = len(body)
-    i = 0
-
-    def consume_relation(pos: int) -> int:
-        if pos < n and body[pos][0] == "WORD" and ascii_upper(body[pos][1]) == "LATERAL":
-            pos += 1
-        if pos >= n or body[pos][0] not in ("WORD", "IDENT"):
-            return pos
-        parts = [unquote_ident(body[pos][0], body[pos][1])]
-        p = pos + 1
-        while p + 1 < n and body[p][0] == "SYMBOL" and body[p][1] == "." and body[p + 1][0] in ("WORD", "IDENT"):
-            parts.append(unquote_ident(body[p + 1][0], body[p + 1][1]))
-            p += 2
-        if p < n and body[p][0] == "SYMBOL" and body[p][1] == "(":
-            return p
-        rel_name = parts[-1]
-        rl = rel_name.lower()
-        if rl != self_lower and rl not in cte_names and rl in lower_map:
-            deps.add(lower_map[rl])
-        return p
-
-    while i < n:
-        kind, text, _s, _e = body[i]
-        if kind == "WORD" and ascii_upper(text) in ("FROM", "JOIN"):
-            kw = ascii_upper(text)
-            i = consume_relation(i + 1)
-            if kw == "FROM":
-                while i < n:
-                    tk, tt, _s2, _e2 = body[i]
-                    if tk == "SYMBOL" and tt == ",":
-                        i = consume_relation(i + 1)
-                        continue
-                    if tk == "SYMBOL" and tt in (")", ";"):
-                        break
-                    if tk == "WORD" and ascii_upper(tt) in clause_terminators:
-                        break
+            recursive = word(i) == "RECURSIVE"
+            i += int(recursive)
+            while i < end:
+                name = ident(i)
+                i += 1
+                if i in pairs:  # column aliases
+                    i = pairs[i] + 1
+                if word(i) != "AS":
+                    break
+                i += 1
+                while word(i) in ("NOT", "MATERIALIZED"):
                     i += 1
-                continue
-        i += 1
+                if i not in pairs:
+                    break
+                scan(i + 1, pairs[i], hidden | {name} if recursive else hidden)
+                hidden.add(name)
+                i = pairs[i] + 1
+                if word(i) != ",":
+                    break
+                i += 1
 
+        in_from = False
+        while i < end:
+            if i in pairs:
+                scan(i + 1, pairs[i], hidden)
+                i = pairs[i] + 1
+                continue
+            kw = word(i)
+            i += 1
+            if kw in ("WHERE", "HAVING", "GROUP", "ORDER", "LIMIT", "QUALIFY", "WINDOW",
+                      "UNION", "INTERSECT", "EXCEPT", "SELECT", "OFFSET"):
+                in_from = False
+            if kw not in ("FROM", "JOIN") and not (in_from and kw == ","):
+                continue
+            in_from = True
+            if word(i) == "LATERAL":
+                i += 1
+            if i >= end or tokens[i][0] not in ("WORD", "IDENT"):
+                continue
+            first = i
+            while i + 2 < end and word(i + 1) == "." and tokens[i + 2][0] in ("WORD", "IDENT"):
+                i += 2
+            key = ident(i)
+            if (word(i + 1) != "(" and key in names and key != ascii_lower(view_name)
+                    and (i != first or key not in hidden)):
+                deps.add(names[key])
+            i += 1
+
+    start = 0
+    if word(0) == "CREATE":
+        start = next((i + 1 for i in range(len(tokens)) if word(i) == "AS"), 0)
+    scan(start, len(tokens), set())
     return sorted(deps)
 
 
@@ -645,7 +690,7 @@ def topological_sort_views(views: Dict[str, dict]) -> Tuple[List[str], List[str]
             indeg[vname] += 1
 
     def sort_key(n: str):
-        return (0 if n.startswith("ds_") else 1, n)
+        return (0 if within(n, "ds_") else 1, ascii_lower(n), n)
 
     ready = sorted([v for v, deg in indeg.items() if deg == 0], key=sort_key)
     q = collections.deque(ready)
@@ -666,43 +711,101 @@ def topological_sort_views(views: Dict[str, dict]) -> Tuple[List[str], List[str]
     return ordered + cyclic, cyclic
 
 
-def print_audit_report(snap: dict) -> None:
+def string_value(text):
+    if text.startswith("$"):
+        size = text.index("$", 1) + 1
+        return text[size:-size]
+    return text[1:-1].replace("''", "'")
+
+
+def external_references(sql):
+    tokens = compact_tokens(sql)
+    pairs = parentheses(tokens)
+    paths, reasons = set(), set()
+    for i, (kind, text) in enumerate(tokens):
+        prev = ascii_lower(tokens[i-1][1]) if i else ""
+        # Legacy duckdb_views() renders FROM 's3://...' as FROM "s3://...".
+        if kind == "IDENT" and prev in ("from", "join", "lateral"):
+            value = unquote_ident(kind, text)
+            if not re.match(r"^(?:[a-zA-Z][\w+.-]*://|/|\.\.?/|[a-zA-Z]:[\\/])", value):
+                continue
+        elif kind == "STRING":
+            value = string_value(text)
+        else:
+            continue
+        if prev in ("from", "join", "lateral"):
+            reasons.add("literal_table")
+            paths.add(value)
+        elif re.match(r"^(?:[a-zA-Z][\w+.-]*://|/|\.\.?/|[a-zA-Z]:[\\/])", value):
+            paths.add(value)
+    for start, end in pairs.items():
+        if not start:
+            continue
+        func = ascii_lower(unquote_ident(*tokens[start-1]))
+        if not (func.startswith("read_") or func in ("parquet_scan", "csv_scan", "glob")):
+            continue
+        depth = 0
+        for kind, text in tokens[start+1:end]:
+            if text == "," and not depth:
+                break
+            if text in ("[", "("):
+                depth += 1
+            elif text in ("]", ")"):
+                depth -= 1
+            elif kind == "STRING":
+                value = string_value(text)
+                paths.add(value)
+                if any(c in value for c in "*?["):
+                    reasons.add("wildcard")
+    return sorted(paths), sorted(reasons)
+
+
+def path_allowed(path, prefixes):
+    if ".." in unquote(path).replace("\\", "/").split("/"):
+        return False
+    return any(path == p or path.startswith(p if p.endswith("/") else p + "/") for p in prefixes if p)
+
+
+def audit_report(snap, prefixes):
     views = snap["views"]
-    total_views = len(views)
-    total_vcomments = sum(1 for v in views.values() if v.get("view_comment") is not None)
-    total_ccomments = sum(len(v.get("column_comments", {})) for v in views.values())
-    ordered, cyclic = topological_sort_views(views)
+    collisions, trailing = name_issues(snap)
+    report = dict(view_count=len(views),
+                  column_comment_count=sum(len(r.get("column_comments", {})) for r in views.values()),
+                  non_main_schemas=snap.get("non_main_schemas", []),
+                  non_main_views=[n for n, r in views.items() if ascii_lower(r.get("schema_name") or "main") != "main"],
+                  custom_macros=snap.get("custom_macros", []), local_tables=[],
+                  collisions=collisions, trailing_spaces=trailing,
+                  incompatible_or_needs_rewrite={}, outside_allowed_prefix={}, external_files={})
+    for t in snap.get("local_tables", []):
+        table = ".".join(quote_ident(t[k]) for k in ("database_name", "schema_name", "table_name") if t.get(k))
+        path = "'s3://<bucket>/<unique-key>.parquet'"
+        report["local_tables"].append(dict(t,
+            copy_sql=f"COPY (SELECT * FROM {table}) TO {path} (FORMAT PARQUET, COMPRESSION 'ZSTD');",
+            view_sql=f"CREATE VIEW {quote_ident(t['table_name'])} AS SELECT * FROM read_parquet({path});"))
+    for name, record in views.items():
+        paths, issues = external_references(record["sql"])
+        if paths:
+            report["external_files"][name] = paths
+        if issues:
+            report["incompatible_or_needs_rewrite"][name] = issues
+        outside = [p for p in paths if prefixes and not path_allowed(p, prefixes)]
+        if outside:
+            report["outside_allowed_prefix"][name] = outside
+    return report
 
-    print("=" * 72)
-    print(f"Legacy DuckDB Catalog Audit Report  ({snap['exported_at']})")
-    print(f"  Source            : {snap['source']}")
-    if snap.get("view_prefix_filter"):
-        print(f"  View Prefix Filter: {snap['view_prefix_filter']}")
-    print(f"  Views             : {total_views}")
-    print(f"  View Comments     : {total_vcomments}")
-    print(f"  Column Comments   : {total_ccomments}")
-    print(f"  Topological Order : {len(ordered) - len(cyclic)} acyclic, {len(cyclic)} cyclic/self-ref")
-    print(f"  Non-main Schemas  : {snap.get('non_main_schemas', [])}")
-    print(f"  Custom Macros     : {len(snap.get('custom_macros', []))}")
-    print(f"  Local Tables      : {len(snap.get('local_tables', []))}")
-    print("=" * 72)
 
-    if snap.get("local_tables"):
-        print("\n[WARNING] Leftover LOCAL PHYSICAL TABLES detected! Stateless :memory: mode forbids local tables.")
-        for t in snap["local_tables"]:
-            tn = t["table_name"]
-            qt = quote_ident(tn)
-            print(f"  - {t['schema_name']}.{tn} (estimated_rows={t['estimated_size']})")
-            print(f"      COPY (SELECT * FROM {qt}) TO 's3://<bucket>/migrated/{tn}.parquet' (FORMAT PARQUET, COMPRESSION 'ZSTD');")
-            print(f"      CREATE OR REPLACE VIEW {qt} AS SELECT * FROM read_parquet('s3://<bucket>/migrated/{tn}.parquet');")
-
-    if snap.get("custom_macros"):
-        print("\n[INFO] Custom macros detected (add to Rust v2 INIT_SQL if required):")
-        for m in snap["custom_macros"]:
-            print(f"  - {m['schema_name']}.{m['name']} ({m['type']})")
-
-    if cyclic:
-        print(f"\n[WARNING] Cyclic view dependencies detected ({len(cyclic)}): {cyclic[:10]}")
+def print_audit_report(snap: dict, prefixes=(), path="") -> None:
+    report = audit_report(snap, prefixes)
+    _, cyclic = topological_sort_views(snap["views"])
+    report["cyclic_or_blocked"] = cyclic
+    report["view_comment_count"] = sum(r.get("view_comment") is not None for r in snap["views"].values())
+    print("Legacy DuckDB Catalog Audit Report")
+    for key, value in report.items():
+        if key != "external_files":
+            print(f"  {key}: {json.dumps(value, ensure_ascii=False)}")
+    if path:
+        with open(path, "w", encoding="utf-8") as stream:
+            json.dump(report, stream, ensure_ascii=False, indent=2)
 
 
 def apply_view_set(
@@ -789,6 +892,7 @@ def load_existing_manifest(
     else:
         for name in manifest.get("managed_views") or []:
             entries[name] = {}
+    aligned(entries, ())  # reject ambiguous ownership
     return entries, manifest
 
 
@@ -808,7 +912,7 @@ def load_prune_authority(
         if manifest is None:
             raise FileNotFoundError(f"Managed manifest not found: {managed_manifest_path}")
         m_prefix = (manifest.get("scope") or {}).get("view_prefix_filter", "") or ""
-        if m_prefix and effective_prefix and not effective_prefix.startswith(m_prefix):
+        if m_prefix and effective_prefix and not within(effective_prefix, m_prefix):
             raise ValueError(
                 f"Managed manifest scope '{m_prefix}' conflicts with effective scope '{effective_prefix}'"
             )
@@ -833,7 +937,7 @@ def merge_manifest_scope_prefix(existing_manifest: Optional[dict], effective_pre
     prev_prefix = (existing_manifest.get("scope") or {}).get("view_prefix_filter", "") or ""
     if not prev_prefix:
         return ""
-    if effective_prefix.startswith(prev_prefix):
+    if within(effective_prefix, prev_prefix):
         return prev_prefix
     return effective_prefix
 
@@ -865,11 +969,16 @@ def save_managed_manifest(
     os.replace(tmp_path, path)
 
 
+def column_keys(cols):
+    return [(ascii_lower(name), dtype) for name, dtype in cols]
+
+
 def run_verify(
     source_snap: dict,
     target_conn,
     view_prefix: str = "",
     smoke_explain: bool = False,
+    verified_target=None,
 ) -> bool:
     """Verify exact dual-end parity: view set, normalized SQL definition, view/column comments,
     and MANDATORY column schema on both sides (missing columns fails verify, closes P0-08 M10-M11).
@@ -882,7 +991,9 @@ def run_verify(
     )
 
     src_views = source_snap["views"]
-    tgt_views = target_snap["views"]
+    tgt_views = aligned(target_snap["views"], src_views)
+    if verified_target is not None:
+        verified_target.update(tgt_views)
     src_names = set(src_views.keys())
     tgt_names = set(tgt_views.keys())
 
@@ -897,13 +1008,13 @@ def run_verify(
     for v in sorted(src_names & tgt_names):
         srec = src_views[v]
         trec = tgt_views[v]
-        if normalize_sql_for_diff(srec["sql"]) != normalize_sql_for_diff(trec["sql"]):
+        if not same_definition(srec["sql"], trec["sql"]):
             sql_mismatches.append(v)
         if srec.get("view_comment") != trec.get("view_comment"):
             vcomment_mismatches.append(v)
         sc = srec.get("column_comments", {})
         tc = trec.get("column_comments", {})
-        if sc != tc:
+        if sc != aligned(tc, sc):
             ccomment_mismatches.append((v, len(sc), len(tc)))
 
         # P0-08 (M10-M11): Both source AND target MUST provide non-empty column schema evidence!
@@ -911,7 +1022,7 @@ def run_verify(
         t_cols = trec.get("columns")
         if not s_cols or not t_cols:
             missing_schema_evidence.append(v)
-        elif s_cols != t_cols:
+        elif column_keys(s_cols) != column_keys(t_cols):
             schema_mismatches.append((v, len(s_cols), len(t_cols)))
 
     explain_failures = []
@@ -957,6 +1068,128 @@ def run_verify(
     return ok
 
 
+def check_zero_write(names, entries, target):
+    drifted = []
+    for name in names:
+        recorded = entries.get(name, {}).get("sql_sha256")
+        if recorded and recorded != compute_view_sql_sha256(target[name]["sql"]):
+            drifted.append(name)
+    if drifted:
+        print(f"ERROR: drifted_zero_write={sorted(drifted)}. Review ownership before explicit --adopt-existing.",
+              file=sys.stderr)
+        sys.exit(1)
+
+
+def verify_catalog(url, snap, prefix):
+    import pymysql
+    u = urlsplit(url)
+    if u.scheme != "mysql" or not u.hostname or not u.path.strip("/"):
+        raise ValueError("Expected mysql://user:password@host:port/database")
+    with closing(pymysql.connect(host=u.hostname, port=u.port or 3306, user=unquote(u.username or ""),
+                                 password=unquote(u.password or ""), database=unquote(u.path[1:]),
+                                 charset="utf8mb4", autocommit=False)) as db, db.cursor() as cur:
+        def rows(query):
+            cur.execute(query)
+            return cur.fetchall()
+
+        version = " ".join(rows("SELECT VERSION(), @@version_comment")[0])
+        order = "N/A"
+        if "oceanbase" in ascii_lower(version):
+            ddl = rows("SHOW CREATE TABLE engine_catalog_rev_alloc")[0][1]
+            if not re.search(r"\bAUTO_INCREMENT_MODE\s*=\s*['\"]?ORDER\b", ddl, re.I):
+                raise ValueError("OceanBase requires AUTO_INCREMENT_MODE=ORDER")
+            order = "ORDER"
+        allocated, required = rows("SELECT COALESCE(MAX(rev),0), "
+                                   "(SELECT COALESCE(MAX(revision),0) FROM engine_catalog_views) "
+                                   "FROM engine_catalog_rev_alloc")[0]
+        views = {}
+        missing_keys = missing_digests = 0
+        for name, key, digest, sql, comment in rows(
+                "SELECT view_name,canonical_key,definition_digest,view_sql,view_comment "
+                "FROM engine_catalog_views WHERE deleted=0"):
+            missing_keys += key is None
+            missing_digests += digest is None
+            if key != ascii_lower(name) or not digest:
+                raise ValueError(f"Invalid canonical_key or definition_digest: {name}")
+            if within(name, prefix):
+                views[name] = dict(sql=sql, view_comment=comment, column_comments={})
+        for name, col, value in rows("SELECT view_name,column_name,comment_text "
+                                     "FROM engine_catalog_column_comments WHERE comment_text IS NOT NULL"):
+            if within(name, prefix):
+                views[name]["column_comments"][col] = value
+        source = snap["views"]
+        views = aligned(views, source)
+        comments = sum(len(v["column_comments"]) for v in views.values())
+        print(f"Catalog active={len(views)} column_comments={comments} canonical_key_null={missing_keys} "
+              f"definition_digest_null={missing_digests} allocated={allocated} required={required} "
+              f"AUTO_INCREMENT_MODE={order}")
+        if allocated < required or set(views) != set(source):
+            raise ValueError("Catalog revision or active view set mismatch")
+        for name, v in views.items():
+            expected = source[name]
+            cc = expected.get("column_comments", {})
+            if (not same_definition(v["sql"], expected["sql"]) or v["view_comment"] != expected.get("view_comment")
+                    or aligned(v["column_comments"], cc) != cc):
+                raise ValueError(f"Catalog definition/comment mismatch: {name}")
+
+
+def open_endpoint(args, uri, user, password):
+    return connect_flight(uri, user, password, args.tls_skip_verify, args.tls_root_certs)
+
+
+def samples(query, names):
+    result = {}
+    for name in names:
+        table = quote_ident(name)
+        result[name] = (query(f"SELECT COUNT(*) FROM {table}"),
+                        query(f"SELECT * FROM {table} ORDER BY ALL ASC NULLS LAST LIMIT 10"))
+    return result
+
+
+def verify_endpoints(args, snap):
+    views = snap["views"]
+    if args.verify_catalog_mysql_url:
+        verify_catalog(args.verify_catalog_mysql_url, snap, args.view_prefix)
+    expected = {}
+    if args.sample_compare:
+        names = sorted(views, key=ascii_lower)[:args.sample_compare]
+        if args.source_db:
+            import duckdb
+            with closing(duckdb.connect(args.source_db, read_only=True)) as source:
+                expected = samples(lambda sql: source.execute(sql).fetchall(), names)
+        else:
+            with closing(open_endpoint(args, args.source_flight, args.source_user, args.source_password)) as source:
+                expected = samples(lambda sql: flight_query(source, sql), names)
+
+    readers = [u.strip() for u in args.verify_reader_flights.split(",")] if args.verify_reader_flights else []
+    if len(set(readers)) != len(readers) or "" in readers:
+        raise ValueError("Specify distinct reader endpoints")
+    endpoints = [(uri, args.reader_user, args.reader_password) for uri in readers]
+    if expected and not readers:
+        endpoints.append((args.target_flight, args.target_user, args.target_password))
+    for uri, user, password in endpoints:
+        with closing(open_endpoint(args, uri, user, password)) as client:
+            def query(sql):
+                return flight_query(client, sql)
+
+            if readers:
+                columns = collections.defaultdict(list)
+                for name, col, dtype in query("SELECT table_name,column_name,data_type FROM information_schema.columns "
+                                              "WHERE table_schema='main' ORDER BY table_name,ordinal_position"):
+                    columns[ascii_lower(name)].append((col, dtype))
+                for name, record in views.items():
+                    query(f"SELECT * FROM {quote_ident(name)} LIMIT 0")
+                    actual = columns[ascii_lower(name)]
+                    if not actual or column_keys(actual) != column_keys(record["columns"]):
+                        raise ValueError(f"Reader column type mismatch: {name}")
+                print(f"Reader {uri} LIMIT 0 and schema {len(views)}/{len(views)}")
+            if expected:
+                for name, value in expected.items():
+                    if samples(query, [name])[name] != value:
+                        raise ValueError(f"COUNT or ordered sample mismatch: {name}")
+                print(f"Samples {uri} count and ordered rows {len(expected)}/{len(expected)}")
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Migrate legacy DuckDB (.db / Flight SQL) views & comments to Rust v2 stateless cluster"
@@ -982,7 +1215,21 @@ def main():
     ap.add_argument("--tls-skip-verify", action="store_true", help="Skip TLS certificate verification (opt-in for self-signed certs only)")
     ap.add_argument("--tls-root-certs", default="", help="Optional custom PEM CA bundle path for TLS verification")
     ap.add_argument("--allow-non-main-schema", action="store_true", help="Allow inspecting non-'main' schemas in audit mode")
+    ap.add_argument("--audit-report-json", default="")
+    ap.add_argument("--allowed-prefix", action="append", default=[])
+    ap.add_argument("--verify-catalog-mysql-url", default=os.getenv("MIGRATION_VERIFY_URL", ""))
+    ap.add_argument("--verify-reader-flights", default="")
+    ap.add_argument("--reader-user", default="")
+    ap.add_argument("--reader-password", default=os.getenv("MIGRATION_READER_PASSWORD", ""))
+    ap.add_argument("--sample-compare", type=int, default=0, metavar="N",
+                    help="Compare COUNT(*) and first 10 ordered rows for the first N views on each endpoint")
     args = ap.parse_args()
+    if args.sample_compare < 0 or (args.sample_compare and (args.source_json or not (args.source_flight or args.source_db))):
+        ap.error("--sample-compare requires a live or file source and non-negative N")
+    if args.verify_reader_flights and not (args.reader_user and args.reader_password):
+        ap.error("Reader credentials required")
+    if args.mode != "verify" and (args.verify_reader_flights or args.sample_compare or args.verify_catalog_mysql_url):
+        ap.error("Post-migration checks require --mode verify")
 
     t0 = time.perf_counter()
     try:
@@ -996,8 +1243,24 @@ def main():
             json.dump(source_snap, f, ensure_ascii=False, indent=2)
         print(f"[EXPORT] Saved catalog snapshot to {args.export_json}")
 
-    print_audit_report(source_snap)
+    print_audit_report(source_snap, args.allowed_prefix, args.audit_report_json)
     if args.mode == "audit":
+        return
+
+    if args.mode == "verify":
+        # In steady state neither identity can query duckdb_views(). Validate
+        # definitions/comments in the shared catalog and schemas via the readers.
+        if not args.target_flight and not (args.verify_reader_flights and args.verify_catalog_mysql_url):
+            ap.error("Provide --target-flight or both catalog and reader checks")
+        try:
+            if args.target_flight:
+                with closing(open_endpoint(args, args.target_flight, args.target_user, args.target_password)) as target:
+                    if not run_verify(source_snap, target, args.view_prefix, args.smoke_explain):
+                        sys.exit(1)
+            verify_endpoints(args, source_snap)
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
         return
 
     if not args.target_flight:
@@ -1024,20 +1287,22 @@ def main():
                 if args.managed_manifest
                 else ({}, None)
             )
+            existing_entries = aligned(existing_entries, source_snap["views"])
             v_ok, c_ok, failed = apply_view_set(target_conn, source_snap["views"], dry_run=args.dry_run)
             tag = "[DRY-RUN]" if args.dry_run else "[APPLY]"
             print(f"\n{tag} Done in {time.perf_counter()-t0:.2f}s: views={v_ok}, comments={c_ok}, failed={len(failed)}")
             for fitem in failed[:15]:
                 print(f"  [FAILED] {fitem['view_name']}: {fitem['error']}")
             if not args.dry_run:
-                ok = run_verify(source_snap, target_conn, effective_prefix, smoke_explain=args.smoke_explain)
+                verified = {}
+                ok = run_verify(source_snap, target_conn, effective_prefix, args.smoke_explain, verified)
                 if failed or not ok:
                     sys.exit(1)
                 # Publish manifest atomically ONLY after verify succeeds, preserving out-of-scope entries!
                 if args.managed_manifest:
                     merged_entries = dict(existing_entries)
                     for vname, srec in source_snap["views"].items():
-                        merged_entries[vname] = {"sql_sha256": compute_view_sql_sha256(srec["sql"])}
+                        merged_entries[vname] = {"sql_sha256": compute_view_sql_sha256(verified[vname]["sql"])}
                     manifest_scope = merge_manifest_scope_prefix(existing_manifest, effective_prefix)
                     save_managed_manifest(
                         args.managed_manifest,
@@ -1058,7 +1323,8 @@ def main():
                 view_prefix=effective_prefix,
             )
             src_views = source_snap["views"]
-            tgt_views = target_snap["views"]
+            tgt_views = aligned(target_snap["views"], src_views)
+            existing_entries = aligned(existing_entries, list(src_views) + list(tgt_views))
 
             to_upsert: Dict[str, dict] = {}
             for vname, srec in src_views.items():
@@ -1066,15 +1332,20 @@ def main():
                 if trec is None:
                     to_upsert[vname] = srec
                 else:
-                    sql_changed = normalize_sql_for_diff(srec["sql"]) != normalize_sql_for_diff(trec["sql"])
+                    sql_changed = not same_definition(srec["sql"], trec["sql"])
                     vc_changed = srec.get("view_comment") != trec.get("view_comment")
-                    cc_changed = srec.get("column_comments", {}) != trec.get("column_comments", {})
+                    sc = srec.get("column_comments", {})
+                    cc_changed = sc != aligned(trec.get("column_comments", {}), sc)
                     if sql_changed or vc_changed or cc_changed:
                         to_upsert[vname] = srec
 
+            # Preflight all zero-write entries before even unrelated upserts or drops.
+            if not args.adopt_existing:
+                check_zero_write(src_views.keys() - to_upsert.keys(), existing_entries, tgt_views)
+
             extra_in_scope = sorted(
                 v for v in (set(tgt_views.keys()) - set(src_views.keys()))
-                if not effective_prefix or v.startswith(effective_prefix)
+                if not effective_prefix or within(v, effective_prefix)
             )
 
             # P0-07 (M03-M05 + legacy hashless v2 protection + independent recreation drift guard):
@@ -1105,14 +1376,17 @@ def main():
                         file=sys.stderr,
                     )
                     sys.exit(2)
+                explicit_list = set(aligned(dict.fromkeys(explicit_list), tgt_views))
+                if manifest_map is not None:
+                    manifest_map = aligned(manifest_map, tgt_views)
                 for vname in extra_in_scope:
                     if vname in explicit_list:
-                        to_delete.append((vname, None))
+                        to_delete.append((vname, compute_view_sql_sha256(tgt_views[vname]["sql"])))
                     elif manifest_map is not None and vname in manifest_map:
                         recorded_hash = manifest_map[vname]
                         if not recorded_hash:
                             if args.force_prune_drifted:
-                                to_delete.append((vname, None))
+                                to_delete.append((vname, compute_view_sql_sha256(tgt_views[vname]["sql"])))
                             else:
                                 legacy_unverified_extra.append(vname)
                         else:
@@ -1120,7 +1394,7 @@ def main():
                             if recorded_hash != current_hash and not args.force_prune_drifted:
                                 drifted_extra.append(vname)
                             else:
-                                to_delete.append((vname, None if args.force_prune_drifted else recorded_hash))
+                                to_delete.append((vname, current_hash))
                     else:
                         unmanaged_extra.append(vname)
             else:
@@ -1174,7 +1448,7 @@ def main():
                                     source_label="target-predrop-check",
                                     view_prefix=vname,
                                 )
-                                live_rec = (live_snap.get("views") or {}).get(vname)
+                                live_rec = aligned(live_snap["views"], [vname]).get(vname)
                                 if live_rec is None:
                                     actually_dropped.add(vname)
                                     continue
@@ -1200,7 +1474,8 @@ def main():
                 print(f"[DIFF] Skipped dropping {len(extra_in_scope)} extra target views (pass --prune-deleted --managed-manifest <file>): {extra_in_scope[:10]}")
 
             if not args.dry_run:
-                ok = run_verify(source_snap, target_conn, effective_prefix, smoke_explain=args.smoke_explain)
+                verified = {}
+                ok = run_verify(source_snap, target_conn, effective_prefix, args.smoke_explain, verified)
                 if upsert_failed or not ok:
                     sys.exit(1)
                 # P0-07: Publish manifest ONLY after verify passes!
@@ -1210,21 +1485,12 @@ def main():
                     merged_entries = {
                         k: v for k, v in existing_entries.items() if k not in actually_dropped
                     }
-                    for vname, srec in to_upsert.items():
-                        merged_entries[vname] = {"sql_sha256": compute_view_sql_sha256(srec["sql"])}
+                    written = set(to_upsert)
                     if args.adopt_existing:
-                        for vname, srec in src_views.items():
-                            merged_entries.setdefault(
-                                vname, {"sql_sha256": compute_view_sql_sha256(srec["sql"])}
-                            )
-                    else:
-                        # Only refresh hash for entries that ALREADY hold verified v3 sql_sha256
-                        # (NEVER auto-upgrade hashless legacy v2 entries on a zero-write diff!).
-                        for vname, srec in src_views.items():
-                            if vname in merged_entries and merged_entries[vname].get("sql_sha256"):
-                                merged_entries[vname] = {
-                                    "sql_sha256": compute_view_sql_sha256(srec["sql"])
-                                }
+                        written.update(src_views)
+                    check_zero_write(src_views.keys() - written, existing_entries, verified)
+                    for vname in written:
+                        merged_entries[vname] = {"sql_sha256": compute_view_sql_sha256(verified[vname]["sql"])}
                     manifest_scope = merge_manifest_scope_prefix(existing_manifest, effective_prefix)
                     save_managed_manifest(
                         args.managed_manifest,
@@ -1233,10 +1499,6 @@ def main():
                         target_uri=args.target_flight,
                     )
 
-        elif args.mode == "verify":
-            ok = run_verify(source_snap, target_conn, effective_prefix, smoke_explain=args.smoke_explain)
-            if not ok:
-                sys.exit(1)
     finally:
         target_conn.close()
 

@@ -1,38 +1,32 @@
-# Rust v2 超算引擎生产部署与平滑迁移手册（运维 / DBA 版）
+# Rust v2 超算引擎上线准备、平滑迁移与运维总册（运维 / DBA 版）
 
 > **适用版本**：`v2.0.1-rust-v2.0.1` 及以上（双形态离线包均已内置迁移工具与建表脚本）
 > **架构一句话**：服务本身无状态，不存本地数据文件；数据文件存放在对象存储（S3/OSS），视图定义、字段注释与发布记录统一存放在共享目录库（OceanBase 4.2.5 或 MySQL 8.0），多副本启动时自动同步并在内存中重建视图。
+> **文档分工**：本总册负责**公共上线准备、旧版 C++ 平滑迁移、日常监控排障与全量参数表**；具体安装部署请按实际环境**只阅读对应的一份独立部署分册**，互不干扰。
 
 ---
 
-## 快速导航：先确认你要做什么
+## 快速导航：先选部署形态与执行路线
+
+### 第一步：选择本次使用的唯一部署分册（三选一，其余两份无需看）
+
+| 你的运行环境 | 使用哪份离线交付包 | 只看这份部署分册 |
+|---|---|---|
+| **Linux 裸机 / 虚拟机（`systemd`）** | `flight-sql-server-<tag>-linux-amd64-standalone.tar.gz` | [部署分册一：Linux 裸机 / 虚拟机（systemd）部署手册](./DEPLOY_STANDALONE_SYSTEMD.md) |
+| **Docker / Docker Compose** | `flight-sql-server-<tag>-linux-amd64-container.tar.gz` | [部署分册二：Docker / Docker Compose 部署手册](./DEPLOY_DOCKER_COMPOSE.md) |
+| **Kubernetes（Helm）** | `flight-sql-server-<tag>-linux-amd64-container.tar.gz` | [部署分册三：Kubernetes（Helm）部署手册](./DEPLOY_KUBERNETES_HELM.md) |
+
+### 第二步：按业务场景确定执行顺序
 
 | 场景 | 按什么顺序做 |
 |---|---|
-| **路线 A：全新部署** | 第 1 章准备 → 第 2 章选一种形态部署（开启权限锁定）→ 第 4 章巡检上线 |
-| **路线 B：旧版 C++ 服务平滑迁移到 Rust v2** | 第 1 章准备 → 第 2 章先部署新集群（**暂不锁定管理员 SQL**）→ **第 3 章完整迁移 SOP** |
-| **路线 C：已有旧版 Rust 目录升级到当前版本** | 先按 **附录 B** 完成目录表升级，再按第 2 章逐台滚动替换服务 |
-
-### 离线交付包目录结构
-
-| 离线包类型 | 包含目录 | 用途说明 |
-|---|---|---|
-| **容器离线包**<br>`flight-sql-server-<tag>-linux-amd64-container.tar.gz` | `image/` | 离线容器镜像 tar |
-| | `docker-compose/` | Docker Compose 编排模板与 Nginx 四层代理配置 |
-| | `helm/`、`k8s/` | Kubernetes Helm Chart 与基础清单参考 |
-| | `migrations/` | `catalog_v2_schema.sql`（共享目录建表 SQL） |
-| | `tools/` | `migrate_db_to_catalog.py`（迁移与对账工具） |
-| | `docs/` | 本手册（内部版、对外版及高清插图 `docs/images/`） |
-| **裸机离线包**<br>`flight-sql-server-<tag>-linux-amd64-standalone.tar.gz` | `bin/` | `flight_sql_server` 可执行程序（Linux amd64） |
-| | `extensions/` | 预装离线扩展目录（无需联网下载） |
-| | `systemd/` | `systemd` 服务单元与环境变量模板 |
-| | `migrations/`、`scripts/` | `catalog_v2_schema.sql` 与备份脚本 `backup_database.sh` |
-| | `tools/` | `migrate_db_to_catalog.py`（迁移与对账工具） |
-| | `docs/` | 本手册（内部版、对外版及高清插图 `docs/images/`） |
+| **路线 A：全新部署** | 本总册第 1 章公共准备 → **对应部署分册**完成上线（直接开启权限锁定）→ 本总册第 3 章巡检验收 |
+| **路线 B：旧版 C++ 平滑迁移到 Rust v2** | 本总册第 1 章公共准备 → **对应部署分册**先起新集群（**暂不锁定管理员 SQL**）→ **本总册第 2 章完整迁移 SOP** |
+| **路线 C：已有旧版 Rust 目录升级到当前版本** | 先按本总册 **附录 B** 完成目录表升级，再按**对应部署分册**的滚动升级章节逐台替换服务 |
 
 ---
 
-## 第 1 章　上线前准备（运维 + DBA）
+## 第 1 章　公共上线准备（运维 + DBA，所有部署形态通用）
 
 ### 1.1 端口与网络策略
 
@@ -44,7 +38,7 @@
 | **8080**（默认） | 探活与监控 | 负载均衡探针、监控采集器 | `/healthz`、`/ready`、`/metrics` 无需密码 |
 | **管理端口**（默认复用 8080，可独立设 `ADMIN_PORT`） | 受控发布接口 `/admin/v1/*` | **仅限发布系统** | 强校验管理员账号；**严禁向普通业务或计算节点开放**，推荐独立设置 `ADMIN_PORT` 绑定内网管理 IP |
 
-### 1.2 提前准备 4 个独立账号
+### 1.2 提前准备 4 个独立账号与签名密钥
 
 | 账号用途 | 环境变量 / 使用方 | 权限要求 |
 |---|---|---|
@@ -55,44 +49,7 @@
 
 > 另外请用 `openssl rand -hex 32` 生成一串至少 32 字节的随机字符串作为 `SECRET_KEY`，**同一集群所有副本必须填完全相同的值**。
 
-### 1.3 校验并解包离线交付物
-
-**情况 A：裸机 / 虚拟机部署**
-
-```bash
-# 在目标服务器执行（替换为实际版本号）
-export VERSION="v2.0.1-rust-v2.0.3"
-cd "/opt/releases/${VERSION}"
-sha256sum -c SHA256SUMS.txt
-
-mkdir -p /opt/flight-sql
-tar -xzf "flight-sql-server-${VERSION}-linux-amd64-standalone.tar.gz" -C /opt/flight-sql
-
-# 断网自检：输出 "Engine self-test PASSED" 即通过
-mkdir -p /tmp/duckdb_spill
-/opt/flight-sql/bin/flight_sql_server \
-  --self-test --duckdb-sandbox=true \
-  --duckdb-extension-dir=/opt/flight-sql/extensions
-```
-
-**情况 B：Docker / Kubernetes 部署**
-
-```bash
-export VERSION="v2.0.1-rust-v2.0.3"
-cd "/opt/releases/${VERSION}"
-sha256sum -c SHA256SUMS.txt
-
-mkdir -p /opt/flight-sql-pkg
-tar -xzf "flight-sql-server-${VERSION}-linux-amd64-container.tar.gz" -C /opt/flight-sql-pkg
-
-# 导入离线镜像并确认镜像存在
-docker load -i "/opt/flight-sql-pkg/image/flight-sql-server-${VERSION}-linux-amd64.tar"
-docker image inspect "flight-sql-server:${VERSION}" --format '{{.Id}}'
-```
-
-> 如需推送至内网私有镜像仓，执行 `docker tag` 后 `docker push` 即可。
-
-### 1.4 初始化共享目录库（DBA 执行）
+### 1.3 初始化共享目录库（DBA 执行）
 
 1. 在 **OceanBase 4.2.5（MySQL 模式）** 或 **MySQL 8.0** 中新建专用库（如 `catalog_v2`），默认字符集必须为 `utf8mb4`、排序规则为 `utf8mb4_bin`：
 
@@ -102,16 +59,16 @@ CREATE DATABASE IF NOT EXISTS catalog_v2
   COLLATE utf8mb4_bin;
 ```
 
-2. 执行离线包内的建表脚本（裸机包在 `/opt/flight-sql/migrations/`，容器包在 `/opt/flight-sql-pkg/migrations/`）：
+2. 执行离线包 `migrations/catalog_v2_schema.sql` 建表脚本（先在对应部署分册完成解包，将下方 `MIGRATIONS_SQL` 指向解包后的文件路径）：
 
 ```bash
-# 替换为实际目录库地址、端口与 DBA 账号（例如 OceanBase 常用 2881、MySQL 常用 3306）
+# 替换为实际目录库地址、端口、DBA 账号与解包后的建表脚本路径
 export DB_HOST="ob-host"
 export DB_PORT="2881"
 export DBA_USER="dba_user@tenant"
+export MIGRATIONS_SQL="/path/to/migrations/catalog_v2_schema.sql"
 
-mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DBA_USER" -p catalog_v2 \
-  < /opt/flight-sql/migrations/catalog_v2_schema.sql
+mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DBA_USER" -p catalog_v2 < "$MIGRATIONS_SQL"
 ```
 
 3. **仅 OceanBase 4.2.5 必须额外执行下面 2 句（MySQL 8.0 跳过）**：
@@ -123,110 +80,30 @@ SHOW CREATE TABLE engine_catalog_rev_alloc;
 
 **通过标准**：`SHOW CREATE TABLE` 输出中必须出现 `AUTO_INCREMENT_MODE = 'ORDER'`，且库中已存在 4 张表：`engine_catalog_rev_alloc`、`engine_catalog_views`、`engine_catalog_column_comments`、`engine_catalog_publish_receipts`。
 
----
+### 1.4 生产必填的 12 个核心配置（所有形态统一口径）
 
-## 第 2 章　部署 Rust v2 服务（三选一）
+无论采用哪种部署形态，生产环境均须明确填写以下 12 项核心配置（其余参数保持默认即可，完整 59 项见附录 A；具体写入位置详见所选部署分册）：
 
-> **生产必填的 12 个核心配置**（三种形态完全一致，其余参数默认即可，完整列表见附录 A）：
-> 1. `RUN_MODE=multi-instance`（多副本无状态模式）
-> 2. `DATABASE_FILENAME=`（留空，纯内存启动）
-> 3. `FLIGHT_USERNAME` / `FLIGHT_PASSWORD`（普通只读查询账号）
-> 4. `ADMIN_USERNAME` / `ADMIN_PASSWORD`（管理员账号，禁与普通账号同名或同密码）
-> 5. `ADMIN_RESTRICT_TO_MANAGED_ACTIONS`（**全新部署直接填 `true`**；**需要从旧版 C++ 迁移时先填 `false`**，等第 3 章 Step 5 再改回 `true`）
-> 6. `SECRET_KEY`（所有副本一致，至少 32 字节随机串）
-> 7. `CATALOG_MYSQL_URL`（如 `mysql://user%40tenant:pass@host:2881/catalog_v2`，用户名含 `@` 须编码为 `%40`）
-> 8. `CATALOG_SCHEMA_MODE=verify-only`（生产只校验表结构，不执行任何建表/改表）
-> 9. `SANDBOX_ALLOWED_DIRECTORIES`（收窄到实际业务目录前缀，如 `s3://my-bucket/lake/`，不要只填 `s3://`）
-> 10. `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_URL_STYLE`（`path` 或 `vhost`）/ `S3_USE_SSL=true`
-> 11. `S3_CA_CERT_PATH`（内网私有 HTTPS 证书路径；公网可信证书可留空）
-> 12. `DUCKDB_MEMORY_LIMIT`（建议设为单机/容器内存上限的 65% 左右，如 6GB 容器填 `4GB`）与 `DUCKDB_TEMP_DIRECTORY`（每副本独享本地盘）
+| 序号 | 配置项 | 生产填法与注意事项 |
+|---|---|---|
+| 1 | `RUN_MODE` | 固定填 `multi-instance`（多副本无状态模式） |
+| 2 | `DATABASE_FILENAME` | **留空**（纯内存启动，禁止挂本地 `.db` 文件） |
+| 3 | `FLIGHT_USERNAME` / `FLIGHT_PASSWORD` | 普通只读查询账号与密码 |
+| 4 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | 管理员账号与密码（严禁与普通账号同名或同密码） |
+| 5 | `ADMIN_RESTRICT_TO_MANAGED_ACTIONS` | **全新部署直接填 `true`**；**需从旧版 C++ 迁移时先填 `false`**，等第 2 章 Step 5 再改回 `true` |
+| 6 | `SECRET_KEY` | 至少 32 字节随机串，所有副本完全一致 |
+| 7 | `CATALOG_MYSQL_URL` | 共享目录连接串（如 `mysql://user%40tenant:pass@host:2881/catalog_v2`，用户名含 `@` 须编码为 `%40`） |
+| 8 | `CATALOG_SCHEMA_MODE` | 固定填 `verify-only`（生产只校验表结构，不执行任何建表/改表） |
+| 9 | `SANDBOX_ALLOWED_DIRECTORIES` | 收窄到实际业务目录前缀（如 `s3://my-bucket/lake/`，不要只填 `s3://`） |
+| 10 | `S3_ENDPOINT` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` / `S3_URL_STYLE` / `S3_USE_SSL` | 对象存储连接与认证信息；`S3_URL_STYLE` 按存储填 `path` 或 `vhost`；生产保持 `S3_USE_SSL=true` |
+| 11 | `S3_CA_CERT_PATH` | 内网私有 HTTPS CA 证书绝对路径；公网可信证书可留空 |
+| 12 | `DUCKDB_MEMORY_LIMIT` / `DUCKDB_TEMP_DIRECTORY` | 内存上限建议为单机/容器限额的 ~65%（如 6GB 填 `4GB`）；每副本独享独立临时溢写盘 |
 
-### 2.1 方式一：Linux 裸机 / 虚拟机（`systemd`）
-
-在每台服务器上执行：
-
-```bash
-# 1. 创建非 root 运行账号与独立临时盘目录
-groupadd -r flight 2>/dev/null || true
-useradd -r -g flight -s /sbin/nologin flight 2>/dev/null || true
-install -d -o flight -g flight -m 0700 /data/duckdb_spill
-
-# 2. 安装程序与配置文件
-install -m 0755 /opt/flight-sql/bin/flight_sql_server /usr/local/bin/flight_sql_server
-install -m 0600 /opt/flight-sql/systemd/.env.example /etc/flight-sql-server.env
-install -m 0644 /opt/flight-sql/systemd/flight-sql-server.service /etc/systemd/system/flight-sql-server.service
-
-# 3. 编辑 /etc/flight-sql-server.env，填写上述 12 个必填项
-#    并确认 DUCKDB_EXTENSION_DIR=/opt/flight-sql/extensions
-#    与 DUCKDB_TEMP_DIRECTORY=/data/duckdb_spill
-
-# 4. 启动并检查就绪
-systemctl daemon-reload
-systemctl enable --now flight-sql-server
-systemctl status flight-sql-server --no-pager
-curl -fsS http://127.0.0.1:8080/ready && echo " READY OK"
-```
-
-**通过标准**：`/ready` 返回 HTTP `200`，且 `journalctl -u flight-sql-server -n 50` 中可见 `verify-only catalog schema verified` 与 `Server ready`。多台全部就绪后，加入前置 Nginx/L4 负载均衡后端。
-
-### 2.2 方式二：Docker / Docker Compose
-
-```bash
-cd /opt/flight-sql-pkg/docker-compose
-
-# 1. 复制配置模板并修改权限
-cp .env.example .env
-chmod 600 .env
-mkdir -p ./config
-# 如使用内网私有 CA 证书，将 ca.crt 放入 ./config/，并在 .env 中填 S3_CA_CERT_PATH=/etc/flight-config/ca.crt
-
-# 2. 编辑 .env：填写 12 个必填项；将 FLIGHT_IMAGE 改为已导入的不可变版本
-#    如启用内置 Nginx 代理（--profile lb），同时确认 NGINX_IMAGE 与 BIND_ADDRESS（对外服务勿留 127.0.0.1）
-
-# 3. 校验编排并启动双副本 + Nginx 四层代理（若使用外部四层 LB，去掉 --profile lb 即可）
-docker compose config --quiet
-docker compose --profile lb up -d
-docker compose ps
-
-# 4. 检查两个副本均已就绪
-docker compose exec -T flight-a curl -fsS http://127.0.0.1:8080/ready && echo " A OK"
-docker compose exec -T flight-b curl -fsS http://127.0.0.1:8080/ready && echo " B OK"
-```
-
-> 后续修改 `.env` 滚动重启时，逐台执行：`docker compose up -d --no-deps --force-recreate flight-a`，等 `/ready` 返回 `200` 后再重建 `flight-b`。
-
-### 2.3 方式三：Kubernetes（Helm）
-
-```bash
-# 1. 创建命名空间与敏感凭据 Secret（不要把密码明文写进 values.yaml）
-kubectl create namespace data-workshop --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n data-workshop create secret generic flight-sql-secret \
-  --from-literal=FLIGHT_PASSWORD='<普通查询密码>' \
-  --from-literal=ADMIN_PASSWORD='<管理员密码>' \
-  --from-literal=SECRET_KEY='<32字节以上随机密钥>' \
-  --from-literal=CATALOG_MYSQL_URL='mysql://user%40tenant:pass@ob-host:2881/catalog_v2' \
-  --from-literal=S3_ACCESS_KEY='<AK>' \
-  --from-literal=S3_SECRET_KEY='<SK>'
-
-# 2. 复制并编辑 values-prod.yaml（设定 image.repository、image.tag=<VERSION>、
-#    secrets.existingSecret=flight-sql-secret、config.sandboxAllowedDirectories 等）
-cp /opt/flight-sql-pkg/helm/flight-sql-server/values.yaml values-prod.yaml
-
-# 3. 预检渲染并安装
-helm lint /opt/flight-sql-pkg/helm/flight-sql-server -f values-prod.yaml
-helm upgrade --install flight-sql /opt/flight-sql-pkg/helm/flight-sql-server \
-  -n data-workshop -f values-prod.yaml --atomic --wait
-
-# 4. 确认所有 Pod Ready（Deployment 名称与 Helm release 名 flight-sql 一致）
-kubectl -n data-workshop rollout status deployment/flight-sql
-kubectl -n data-workshop get pods -o wide
-```
-
-> **注意**：不要把管理端口或 `/admin/v1/*` 暴露到对外业务 Ingress；用 K8s `NetworkPolicy` 限制仅发布服务可访问管理端口。
+> 完成第 1 章后，请转到**对应的唯一部署分册**完成集群安装启动与 `/ready=200` 验收。如为全新部署，验收后直接看第 3 章巡检；如需从旧版 C++ 平滑迁移，回到下方第 2 章继续。
 
 ---
 
-## 第 3 章　旧版 C++ 平滑迁移到 Rust v2 标准操作流程（SOP）
+## 第 2 章　旧版 C++ 平滑迁移到 Rust v2 标准操作流程（SOP）
 
 ### 迁移全局流程图
 
@@ -247,7 +124,7 @@ kubectl -n data-workshop get pods -o wide
 umask 077
 mkdir -p /opt/migration-work
 
-# 迁移脚本路径（按实际解包目录填写）
+# 迁移脚本路径（按实际解包目录填写，位于离线包 tools/migrate_db_to_catalog.py）
 export MIG_TOOL="/opt/flight-sql/tools/migrate_db_to_catalog.py"
 export WORK_DIR="/opt/migration-work"
 
@@ -344,7 +221,7 @@ CREATE VIEW "表名" AS SELECT * FROM read_parquet('s3://my-bucket/lake/migrated
 
 #### Step 3：【不停服】全量预迁移与核验（500+ 视图约 5~7 分钟）
 
-**前置确认**：Step 2 处置完毕后，先重跑一次 Step 1 确认阻断项已清零；目标新集群已按第 2 章启动且 `/ready` 为 `200`（此时保持 `ADMIN_RESTRICT_TO_MANAGED_ACTIONS=false`）。
+**前置确认**：Step 2 处置完毕后，先重跑一次 Step 1 确认阻断项已清零；目标新集群已按对应部署分册启动且 `/ready` 为 `200`（此时保持 `ADMIN_RESTRICT_TO_MANAGED_ACTIONS=false`）。
 
 ```bash
 # 1. 预演（dry-run，不向目标写入任何内容）
@@ -411,7 +288,7 @@ python3 "$MIG_TOOL" \
 - `ADMIN_RESTRICT_TO_MANAGED_ACTIONS=true`
 - `CATALOG_SCHEMA_MODE=verify-only`
 
-按第 2 章方式**逐台滚动重启**，确认每台 `/ready` 均返回 HTTP `200`。
+按**所选部署分册的滚动重启步骤**逐台生效，确认每台 `/ready` 均返回 HTTP `200`。
 
 **2. 验证权限锁定生效**：
 - 用管理员账号向 `:31337` 尝试执行任意 SQL（如 `SELECT 1` 或 `CREATE VIEW`），必须返回 `PERMISSION_DENIED`；
@@ -465,9 +342,9 @@ python3 "$MIG_TOOL" \
 
 ---
 
-## 第 4 章　日常监控与高频故障速查
+## 第 3 章　日常监控与高频故障速查
 
-### 4.1 必配监控与告警
+### 3.1 必配监控与告警
 
 每台副本暴露 `http://<POD_IP>:8080/healthz`（存活）、`/ready`（就绪）和 `/metrics`（Prometheus 指标）：
 
@@ -479,11 +356,11 @@ python3 "$MIG_TOOL" \
 | `flight_sql_pool_active_connections / flight_sql_pool_size` | 持续 5 分钟 `> 85%` | 排查慢查询或未关闭的客户端连接/长事务 |
 | 临时溢写盘使用率（`DUCKDB_TEMP_DIRECTORY`） | `> 80%` | 排查超大排序/聚合查询，必要时限流或扩容本地盘 |
 
-### 4.2 高频报错速查表
+### 3.2 高频报错速查表
 
 | 报错关键词 / 现象 | 常见原因 | 怎么处理 |
 |---|---|---|
-| 启动报错 `verify-only: ...` | 目录库缺表/缺列、排序规则不是 `utf8mb4_bin`、缺少摘要、水位落后或 OceanBase 未开 `ORDER` | 检查建表 SQL（第 1.4 节）或按 **附录 B** 完成旧库停写升级 |
+| 启动报错 `verify-only: ...` | 目录库缺表/缺列、排序规则不是 `utf8mb4_bin`、缺少摘要、水位落后或 OceanBase 未开 `ORDER` | 检查建表 SQL（第 1.3 节）或按 **附录 B** 完成旧库停写升级 |
 | `PERMISSION_DENIED`（管理员调 `:31337`） | 生产已开启 `ADMIN_RESTRICT_TO_MANAGED_ACTIONS=true` | 属预期保护行为；发布视图请走管理端口 `POST /admin/v1/publish-view` |
 | `CATALOG_VIEW_NOT_READY`（503） | 客户端要求的新版本视图尚未同步到该副本或视图处于隔离态 | 客户端重试其他副本；若全集群持续报错，检查目录同步日志 |
 | `CATALOG_VIEW_PROOF_MISMATCH`（412） | 查询实际访问了未在请求头声明的受管视图，或视图定义在查询中途变更 | 检查调用方 `x-required-views` 清单是否漏传传递依赖视图 |
@@ -576,7 +453,7 @@ python3 "$MIG_TOOL" \
 
 ## 附录 B　已有旧版 Rust 目录库升级至 `verify-only`（DBA 专用）
 
-> **仅当已存在旧版 Rust 目录库（如早期测试库或非 `utf8mb4_bin` 旧库）时执行；全新建库直接走第 1.4 节即可。**
+> **仅当已存在旧版 Rust 目录库（如早期测试库或非 `utf8mb4_bin` 旧库）时执行；全新建库直接走第 1.3 节即可。**
 
 1. **停写并备份**：暂停所有旧服务与发布写者，备份整库和表结构。
 2. **补齐增量列与回执表**：按 `migrations/catalog_v2_schema.sql` 顶部注释，给 `engine_catalog_views` 补齐缺失的 `publish_gen`、`definition_digest`、`manifest_digest`、`allowed_manifest_uris` 列，再执行 `catalog_v2_schema.sql` 创建 `engine_catalog_publish_receipts` 等缺失表。
